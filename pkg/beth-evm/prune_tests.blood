@@ -106,6 +106,11 @@ priv fn sibling_kept(keep: u64) -> bool needs { beth.db.Store, std.tasks.Tasks }
     let first = add(keeper_chain()?, 12, [send(0, 7000, 100000, words_of(5, 1))?, send(1, 7000, 100000, words_of(9, 1))?], mut recent)?
     set_head(first)?
     let sibling = add(first, 13, [send(2, 7000, 100000, words_of(5, 2))?], mut recent)?
+    let next = Attributes {
+        timestamp: 26, prev_randao: beth.primitives.B256.ZERO, beneficiary: who(1077), withdrawals: .Some([])
+        parent_beacon_root: .Some(beth.primitives.B256.ZERO)
+    }
+    let .Ok(child) = build_block(sibling, next, [send(3, 7000, 100000, words_of(11, 1))?], chain_rules(), 30_000_000, CHAIN_KEY, mut recent)? else { fail .Missing(.Block) }
     let head = add(first, 24, [send(2, 7000, 100000, words_of(9, 2))?], mut recent)?
     set_head(head)?
     for t in 3..8 {
@@ -121,6 +126,8 @@ priv fn sibling_kept(keep: u64) -> bool needs { beth.db.Store, std.tasks.Tasks }
         let s = World.new(h.state_root, CHAIN_KEY)
         assert s.storage(who(7000), n(9))? == n(1)
     }
+    let taken = import_block(child.block, Known {}, chain_rules(), CHAIN_KEY, mut recent)?
+    assert if kept { taken is .Ok(_) } else { taken is .Err(.UnknownParent) }
     kept
 }
 

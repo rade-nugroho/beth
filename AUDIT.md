@@ -5,10 +5,20 @@ It was produced by Claude (Opus 4.8) reading the code and writing/running target
 tests. It can miss issues an independent audit would find, and its "confirmed"
 findings should still be re-checked by a human before relying on them.
 
-> **What this covers.** There were two reviews, both on 1 January 2027. The first, below, came before the Amsterdam
+> **What this covers.** There were three reviews, all on 1 January 2027. The first, below, came before the Amsterdam
 > fork, parallel block import, state pruning, blob transactions and KZG cell proofs, concurrent RPC and peer fetching,
-> constant-time signing, and the faster interpreter. The second covers those; its results come first. Line numbers in
+> constant-time signing, and the faster interpreter. The second covers those, and the third peer discovery; their results come first. Line numbers in
 > the first refer to the code as it was then. Calls to precompiles no longer copy their input either.
+
+## Third review: peer discovery
+
+**No confirmed finding.** It read the discovery packets, node records, node table and lookups, the dialler, the changes to
+sessions and downloads, compressed keys, and the EIP-2124 fork rules. It looked for packets that trap, unbounded work or
+memory, answers to unproven or forged addresses, and ways for a discovered peer to hold up sync or named peers. It also
+tried to break the fix of F1 below, and could not.
+
+**Not covered:** the RLPx handshake, the RLP reader that discovery relies on to refuse bad input, and any run with several
+nodes; `apps/beth-cli/devnet/live.py` does the last, with 20,000 damaged packets.
 
 ## Second review: what was added since the first
 
@@ -29,7 +39,7 @@ Engine API; secp256k1, modular inverse and KZG, by reading.
 
 **Not covered:** EIP-7702 together with Amsterdam's state gas, EIP-8024 deep stacks and EIP-7708 logs beyond the official
 fixtures; the disk engine's own crash safety; the elliptic curve and FFT arithmetic against independent vectors; and
-anything written after this review.
+anything written after it.
 
 ## Scope and commit state
 
