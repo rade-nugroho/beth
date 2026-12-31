@@ -1,0 +1,160 @@
+namespace beth.evm
+
+/// The state plus the code analysed so far.
+pub struct Machine {
+    pub world: World
+    priv codes: Codes
+    /// Init code of the creations now running, innermost last.
+    priv init: Vec<Code>
+}
+
+pub fn Machine.new(root: beth.primitives.B256, key: std.crypto.SipKey) -> Machine {
+    let codes = Codes { list: [analyse([])], index: std.SecureMap.with_key(key) }
+    codes.index.insert(beth.trie.EMPTY_CODE, 0)
+    Machine { world: World.new(root, key), codes, init: [] }
+}
+
+/// How a call or creation ended.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Success
+    Reverted
+    Halted(Halt)
+}
+
+pub struct Outcome { pub status: Status, pub gas_left: u64, pub output: Vec<u8> }
+
+priv const MAX_DEPTH: u64 = 1024
+
+priv fn failed(why: Halt) -> Outcome { Outcome { status: .Halted(why), gas_left: 0, output: [] } }
+
+priv enum Started { Running(Frame), Ended(Outcome) }
+
+/// Moves value and finds the code. Precompiles, empty code and collisions end at once.
+priv fn start(mut m: Machine, env: BlockEnv, move msg: Message) -> Started needs { beth.db.Store } fails { beth.db.Error } {
+    let checkpoint = m.world.checkpoint()
+    let code: Option<u64> = .None
+    if msg.creates {
+        let _ = m.world.warm_account(msg.address)?
+        if !m.world.can_create(msg.address)? { return .Ended(failed(.CreateCollision)) }
+        checkpoint = m.world.checkpoint()
+        m.world.mark_created(msg.address)?
+        m.world.set_nonce(msg.address, 1)?
+    }
+    // The caller's balance was checked before the message was made.
+    if msg.moves_value { let _ = m.world.transfer(msg.caller, msg.address, msg.value)? }
+    if !msg.creates {
+        // A delegation to a precompile runs its empty code instead (EIP-7702).
+        if !msg.delegated && precompile_at(msg.code_from, env.fork) is .Some(n) {
+            if run_precompile(n, msg.input, msg.gas, env.fork) is .Some(ran) {
+                return .Ended(Outcome { status: .Success, gas_left: msg.gas - ran.gas, output: ran.output.clone() })
+            }
+            m.world.revert(checkpoint)
+            return .Ended(failed(.PrecompileFailed))
+        }
+        let id = need_code(mut m.codes, m.world, m.world.code_hash(msg.code_from)?)?
+        if m.codes.list[id].bytes.is_empty() {
+            return .Ended(Outcome { status: .Success, gas_left: msg.gas, output: [] })
+        }
+        code = .Some(id)
+    }
+    if msg.creates { m.init.push(analyse(std.mem.take(mut msg.input))) }
+    .Running(Frame {
+        address: msg.address, caller: msg.caller, value: msg.value, is_static: msg.is_static
+        input_at: msg.input_at, input_len: msg.input_len
+        code, creates: msg.creates, checkpoint, out_at: msg.out_at, out_len: msg.out_len
+        pc: 0, gas: msg.gas, stack: Vec.with_capacity(32), memory: [], returned: []
+    })
+}
+
+/// Stores the deployed code, or fails the creation.
+priv fn deploy(mut m: Machine, f: Frame, gas: u64, code: Vec<u8>) -> Outcome needs { beth.db.Store } fails { beth.db.Error } {
+    let cost = 200 * code.len()
+    let bad: Option<Halt> = .None
+    if code.len() > 0 && code[0] == 0xef { bad = .Some(.InvalidCode) }
+    if code.len() > MAX_CODE || gas < cost { bad = .Some(.OutOfGas) }
+    if bad is .Some(why) {
+        m.world.revert(f.checkpoint)
+        return failed(why)
+    }
+    m.world.set_code(f.address, code)?
+    Outcome { status: .Success, gas_left: gas - cost, output: [] }
+}
+
+/// Hands a finished child's result to its parent.
+priv fn resume(mut f: Frame, move o: Outcome, created: Option<beth.primitives.Address>, out_at: u64, out_len: u64) {
+    f.gas += o.gas_left
+    let ok = o.status is .Success
+    if created is .Some(a) {
+        f.stack.push(if ok { a.to_word() } else { uint.U256.ZERO })
+    } else {
+        f.stack.push(bool_word(ok))
+        let n = std.num.min(out_len, o.output.len())
+        for i in 0..n { f.memory[out_at + i] = o.output[i] }
+    }
+    f.returned = o.output
+}
+
+/// Runs a message and everything it calls.
+priv fn execute(mut m: Machine, env: BlockEnv, tx: TxEnv, move msg: Message) -> Outcome needs { beth.db.Store } fails { beth.db.Error } {
+    let parents: Vec<Frame> = []
+    // The top-level call data; a sub-call reads its own from the caller's memory.
+    let root_input = msg.input.clone()
+    let f = match move start(mut m, env, move msg)? {
+        .Ended(o) => return o
+        .Running(x) => x
+    }
+    while true {
+        let input: [u8] = if f.creates { b"" }
+            else if parents.is_empty() { root_input.view_of() }
+            else if f.input_len == 0 { b"" }
+            else { parents[parents.len() - 1].memory.view_of()[f.input_at..f.input_at + f.input_len] }
+        let step = if f.code is .Some(id) {
+            run(mut f, m.codes.list[id], m.codes, mut m.world, env, tx, input)?
+        } else {
+            run(mut f, m.init[m.init.len() - 1], m.codes, mut m.world, env, tx, input)?
+        }
+        let done = match move step {
+            .NeedCode(hash) => {
+                let _ = need_code(mut m.codes, m.world, hash)?
+                continue
+            }
+            .Start(next) => {
+                let made: Option<beth.primitives.Address> = if next.creates { .Some(next.address) } else { .None }
+                let at = next.out_at
+                let len = next.out_len
+                let too_poor = next.moves_value && m.world.balance(next.caller)?.lt(next.value)
+                if parents.len() + 1 > MAX_DEPTH || too_poor {
+                    // Nothing ran, so all of its gas comes back.
+                    resume(mut f, Outcome { status: .Reverted, gas_left: next.gas, output: [] }, made, at, len)
+                    continue
+                }
+                if made is .Some(_) { m.world.set_nonce(next.caller, m.world.nonce(next.caller)? + 1)? }
+                match move start(mut m, env, move next)? {
+                    .Ended(o) => resume(mut f, o, made, at, len)
+                    .Running(child) => parents.push(std.mem.replace(mut f, child))
+                }
+                continue
+            }
+            .Return(out) => if f.creates { deploy(mut m, f, f.gas, out)? } else {
+                Outcome { status: .Success, gas_left: f.gas, output: out }
+            }
+            .Revert(out) => {
+                m.world.revert(f.checkpoint)
+                Outcome { status: .Reverted, gas_left: f.gas, output: out }
+            }
+            .Halt(why) => {
+                m.world.revert(f.checkpoint)
+                failed(why)
+            }
+        }
+        if f.creates { m.init.truncate(m.init.len() - 1) }
+        let .Some(parent) = parents.try_pop() else { return done }
+        let made: Option<beth.primitives.Address> = if f.creates { .Some(f.address) } else { .None }
+        let at = f.out_at
+        let len = f.out_len
+        f = parent
+        resume(mut f, done, made, at, len)
+    }
+    failed(.OutOfGas)
+}

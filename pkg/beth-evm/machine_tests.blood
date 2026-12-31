@@ -1,0 +1,96 @@
+namespace beth.evm
+
+// Regression guard for the zero-copy CALL input path (see `begin_call` /
+// `execute`): a regular CALL reads its call data as a view into the caller's
+// memory, never a per-call copy. Each test runs a contract that issues many
+// CALLs reusing a large memory buffer as input until it runs out of gas. The
+// assertion only checks the workload executes correctly (large nested inputs,
+// no trap). The amplification itself is checked by comparing run times:
+//
+//     blood test pkg/beth-evm -k "AMP call input copy" --slowest 10
+//
+// With the view, execution time is ~flat across N (the input size). If the
+// per-call copy is reintroduced, time climbs with N while gas is held constant.
+
+priv const RK: std.crypto.SipKey = std.crypto.SipKey.from_bytes([3; 16])
+
+priv fn raddr(x: u64) -> beth.primitives.Address { beth.primitives.Address.from_low_u64(x) }
+
+priv fn amp_env() -> BlockEnv {
+    BlockEnv {
+        fork: .Cancun, chain_id: 1, number: 1, timestamp: 1
+        beneficiary: raddr(0xc0), gas_limit: 30_000_000, base_fee: uint.U256.ZERO
+        prev_randao: beth.primitives.B256.ZERO, blob_base_fee: uint.U256.ONE
+        blobs: beth.primitives.BlobParams.CANCUN, ancestors: []
+    }
+}
+
+priv fn push8(mut code: Vec<u8>, v: u64) {
+    code.push(0x67) // PUSH8
+    code.push_u64_be(v)
+}
+
+/// A contract that repeatedly CALLs the empty account 0 with `in_len` bytes of
+/// input, looping until out of gas. When `in_len` > 0 it first grows memory to
+/// that size, so every CALL reuses one large buffer as its input.
+priv fn copy_loop(in_len: u64) -> Vec<u8> {
+    let c: Vec<u8> = []
+    if in_len > 0 {
+        push8(mut c, 0)              // value to store
+        push8(mut c, in_len - 32)    // offset -> grows memory to in_len
+        c.push(0x52)                 // MSTORE
+    }
+    let loop_at = c.len()
+    c.push(0x5b)                     // JUMPDEST
+    push8(mut c, 0)                  // out_len
+    push8(mut c, 0)                  // out_at
+    push8(mut c, in_len)             // in_len
+    push8(mut c, 0)                  // in_at
+    push8(mut c, 0)                  // value
+    push8(mut c, 0)                  // to = address 0 (empty, not a precompile)
+    push8(mut c, 0)                  // gas forwarded
+    c.push(0xf1)                     // CALL
+    c.push(0x50)                     // POP success flag
+    push8(mut c, loop_at)            // jump target
+    c.push(0x56)                     // JUMP
+    c
+}
+
+priv fn run_contract(code: Vec<u8>, gas: u64) -> Outcome needs { beth.db.Store } fails { beth.db.Error } {
+    let m = Machine.new(beth.trie.EMPTY_ROOT, RK)
+    m.world.set_code(raddr(100), code)?
+    let _ = m.world.finish_tx()
+    let msg = Message {
+        caller: raddr(1), address: raddr(100), code_from: raddr(100), value: uint.U256.ZERO
+        moves_value: false, input: [], gas, is_static: false, creates: false
+    }
+    execute(mut m, amp_env(), TxEnv { origin: raddr(1), gas_price: uint.U256.ZERO, blob_hashes: [] }, move msg)?
+}
+
+test "AMP call input copy N=0 baseline" {
+    provide { beth.db.Store.Memory } {
+        let out = run_contract(copy_loop(0), 30_000_000)?
+        assert out.status is .Halted(.OutOfGas)
+    }
+}
+
+test "AMP call input copy N=50000" {
+    provide { beth.db.Store.Memory } {
+        let out = run_contract(copy_loop(50000), 30_000_000)?
+        assert out.status is .Halted(.OutOfGas)
+    }
+}
+
+test "AMP call input copy N=100000" {
+    provide { beth.db.Store.Memory } {
+        let out = run_contract(copy_loop(100000), 30_000_000)?
+        assert out.status is .Halted(.OutOfGas)
+    }
+}
+
+test "AMP call input copy N=200000" {
+    provide { beth.db.Store.Memory } {
+        let out = run_contract(copy_loop(200000), 30_000_000)?
+        assert out.status is .Halted(.OutOfGas)
+    }
+}
