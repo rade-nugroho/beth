@@ -1,0 +1,231 @@
+namespace beth.net
+
+/// A network in memory: datagrams on their way, and one clock for everyone.
+priv struct Air { now: u64, sent: Vec<Flying> }
+priv struct Flying { from: u32, to: u32, port: u16, packet: Vec<u8> }
+
+priv const EPOCH: u64 = 1_800_000_000
+priv const PORT: u16 = 30303
+
+priv layer Radio(air: view Shared<Mutex<Air>>, me: u32): Datagrams {
+    fn send(ip: u32, port: u16, packet: [u8]) {
+        let p = packet.to_vec()
+        Shared.with_mutex(air) { mut a => a.sent.push(Flying { from: me, to: ip, port, packet: p.clone() }) }
+    }
+    fn now() -> u64 { Shared.with_mutex(air) { mut a => a.now } }
+    fn unix() -> u64 { Shared.with_mutex(air) { mut a => EPOCH + a.now / 1000 } }
+}
+
+priv fn settings(n: u64, ip: u32, move boot: Vec<Node>) -> Settings {
+    Settings {
+        secret: uint.U256.from_u64(1000 + n), config: beth.primitives.ChainConfig.hoodi(), genesis: beth.primitives.HOODI_GENESIS, genesis_time: 1742212800
+        external: .Some(ip), port: PORT, boot, seed: beth.primitives.keccak([n.to_u8(), (n >> 8).to_u8()]).bytes, key: KEY
+    }
+}
+
+/// An address in a /24 of its own.
+priv fn home_of(n: u64) -> u32 { 0x08000001 + (n << 8).to_u32() }
+
+priv fn index_of(ip: u32) -> u64 { (ip - 0x08000001).to_u64() >> 8 }
+
+/// Lets `ms` pass, 50 at a time. Datagrams arrive one step later. Those from `down` on hear and say nothing.
+priv fn pass(air: view Shared<Mutex<Air>>, mut nodes: Vec<Discovery>, down: u64, ms: u64) {
+    for _ in 0..ms / 50 {
+        let flying = Shared.with_mutex(air) { mut a =>
+            a.now += 50
+            std.mem.take(mut a.sent)
+        }
+        for f in flying {
+            let i = index_of(f.to)
+            if i < down && i < nodes.len() { provide { Radio(air, f.to) } { nodes[i].receive(f.from, PORT, f.packet) catch { _ => {} } } }
+        }
+        for i in 0..std.num.min(down, nodes.len()) { provide { Radio(air, home_of(i)) } { nodes[i].tick() } }
+    }
+}
+
+test "nodes that know one node find each other, and those that vanish are forgotten" {
+    let air = Shared.new_mutex(Air { now: 5000, sent: [] })
+    defer Shared.release_mutex(move air)
+    let first = Node.new(beth.crypto.public_key(uint.U256.from_u64(1000))?, home_of(0), PORT, PORT)
+    let nodes: Vec<Discovery> = []
+    for i in 0..14u64 {
+        let s = settings(i, home_of(i), [first])
+        if i == 13 {
+            s.config.prague = .Some(1742999999)
+            s.config.blobs = []
+        }
+        provide { Radio(air, home_of(i)) } { nodes.push(Discovery.new(s)?) }
+    }
+    // The last one is on another chain, which has forked differently.
+    nodes[13].follow(1742999999)
+    pass(air, mut nodes, 14, 40_000)
+    for i in 0..14u64 {
+        assert nodes[i].table.len() == 13
+        let ids: Vec<beth.primitives.B256> = []
+        for n in nodes[i].take_found() {
+            assert n.tcp == PORT && n.ip == home_of(index_of(n.ip))
+            if !ids.contains(n.id) { ids.push(n.id) }
+        }
+        // All of the twelve others on its chain, and not the stranger, who finds nobody.
+        assert ids.len() == (if i == 13 { 0 } else { 12 }) && !ids.contains(nodes[13].me.id)
+        provide { Radio(air, home_of(i)) } { assert nodes[i].census() == Census { table: 13, answered: 13, records: 13, fitting: if i == 13 { 0 } else { 12 } } }
+    }
+    pass(air, mut nodes, 8, 120_000)
+    for i in 0..8u64 {
+        assert nodes[i].table.len() == 7
+        assert nodes[i].asks.len() < 20 && nodes[i].steps.len() <= MAX_STEPS
+    }
+    // Once peers are enough, there is little to say: a check every three seconds and no lookups.
+    for i in 0..8u64 { nodes[i].hungry = false }
+    pass(air, mut nodes, 8, 10_000)
+    Shared.with_mutex(air) { mut a => a.sent.clear() }
+    let before = nodes[0].lookups
+    pass(air, mut nodes, 8, 60_000)
+    assert nodes[0].lookups == before && nodes[0].table.len() == 7
+}
+
+/// What one node sent in answer to a packet, in bytes, and why it dropped it if it did.
+priv fn hit(air: view Shared<Mutex<Air>>, mut d: Discovery, ip: u32, p: [u8]) -> (u64, Option<Refused>) {
+    Shared.with_mutex(air) { mut a => a.sent.clear() }
+    let why: Option<Refused> = .None
+    provide { Radio(air, home_of(0)) } { d.receive(ip, PORT, p) catch { e => why = .Some(e) } }
+    let bytes: u64 = 0
+    for n in Shared.with_mutex(air, { mut a => a.sent.map({ f => f.packet.len() }) }) { bytes += n }
+    (bytes, why)
+}
+
+test "a stranger gets a pong and a ping, and more only after answering" {
+    let air = Shared.new_mutex(Air { now: 5000, sent: [] })
+    defer Shared.release_mutex(move air)
+    let d = provide { Radio(air, home_of(0)) } { Discovery.new(settings(0, home_of(0), []))? }
+    provide { Radio(air, home_of(0)) } { d.tick() }
+    let key = uint.U256.from_u64(77)
+    let who = Node.new(beth.crypto.public_key(key)?, home_of(7), PORT, PORT)
+    let soon = EPOCH + 5 + 20
+
+    let (find, _) = seal_packet(key, FIND_PACKET, find_body(who.key.bytes, soon))?
+    assert hit(air, mut d, who.ip, find) == (0, .Some(.Unproven))
+    let (enr, _) = seal_packet(key, ENR_REQUEST_PACKET, enr_request_body(soon))?
+    assert hit(air, mut d, who.ip, enr) == (0, .Some(.Unproven))
+
+    let (ping, _) = seal_packet(key, PING_PACKET, ping_body(who, d.me, soon, 1))?
+    let (bytes, why) = hit(air, mut d, who.ip, ping)
+    assert why is .None && bytes < 3 * ping.len()
+    let back = Shared.with_mutex(air) { mut a => a.sent.map({ f => f.packet.clone() }) }
+    assert back.len() == 2 && back[0][97] == PONG_PACKET && back[1][97] == PING_PACKET
+    // The same packet again, a packet that is too old and one that claims to last.
+    assert hit(air, mut d, who.ip, ping) == (0, .Some(.Replayed))
+    for at in [EPOCH + 4, EPOCH + 5 + MAX_VALIDITY + 1, std.u64.MAX, 0] {
+        let (p, _) = seal_packet(key, PING_PACKET, ping_body(who, d.me, at, 1))?
+        assert hit(air, mut d, who.ip, p) == (0, .Some(.Expired))
+    }
+    // While our ping is out, more pings bring only pongs.
+    let (again, _) = seal_packet(key, PING_PACKET, ping_body(who, d.me, soon, 2))?
+    let (bytes, _) = hit(air, mut d, who.ip, again)
+    assert bytes > 0 && bytes < 3 * ping.len() / 2
+
+    // Pongs for another ping, from elsewhere or by someone else prove nothing.
+    let asked = beth.primitives.B256.from_slice(back[1].slice(0, 32))
+    let (wrong, _) = seal_packet(key, PONG_PACKET, pong_body(d.me.ip, PORT, PORT, beth.primitives.B256.ZERO, soon, 1))?
+    assert hit(air, mut d, who.ip, wrong) == (0, .Some(.Unsolicited))
+    let (pong, _) = seal_packet(key, PONG_PACKET, pong_body(d.me.ip, PORT, PORT, asked, soon, 1))?
+    assert hit(air, mut d, home_of(8), pong) == (0, .Some(.Unsolicited))
+    let (forged, _) = seal_packet(uint.U256.from_u64(78), PONG_PACKET, pong_body(d.me.ip, PORT, PORT, asked, soon, 1))?
+    assert hit(air, mut d, who.ip, forged) == (0, .Some(.Unsolicited))
+    assert hit(air, mut d, who.ip, find) == (0, .Some(.Unproven))
+    assert hit(air, mut d, who.ip, pong) == (0, .None) && hit(air, mut d, who.ip, pong) == (0, .Some(.Unsolicited))
+
+    // Now it may ask, but not from another address, nor twice with one packet.
+    let (find, _) = seal_packet(key, FIND_PACKET, find_body(who.key.bytes, soon + 1))?
+    assert hit(air, mut d, home_of(8), find) == (0, .Some(.Unproven))
+    let (find, _) = seal_packet(key, FIND_PACKET, find_body(who.key.bytes, soon + 2))?
+    assert hit(air, mut d, who.ip, find).1 is .None && hit(air, mut d, who.ip, find) == (0, .Some(.Replayed))
+    let (enr, _) = seal_packet(key, ENR_REQUEST_PACKET, enr_request_body(soon + 1))?
+    assert hit(air, mut d, who.ip, enr).1 is .None
+    // Answers nobody asked for.
+    for x in [seal_packet(key, NEIGHBORS_PACKET, neighbors_body([who], soon))?, seal_packet(key, ENR_RESPONSE_PACKET, enr_response_body(asked, d.record))?] {
+        assert hit(air, mut d, who.ip, x.0) == (0, .Some(.Unsolicited))
+    }
+    // Ourselves, and addresses that are nobody's.
+    let (own, _) = seal_packet(d.s.secret, PING_PACKET, ping_body(d.me, d.me, soon, 1))?
+    assert hit(air, mut d, who.ip, own) == (0, .Some(.Unsolicited))
+    assert hit(air, mut d, 0xe0000001, again) == (0, .Some(.Malformed))
+}
+
+test "a flood is dropped above a limit for each address and for all" {
+    let air = Shared.new_mutex(Air { now: 5000, sent: [] })
+    defer Shared.release_mutex(move air)
+    let d = provide { Radio(air, home_of(0)) } { Discovery.new(settings(0, home_of(0), []))? }
+    let key = uint.U256.from_u64(77)
+    let who = Node.new(beth.crypto.public_key(key)?, home_of(7), PORT, PORT)
+    let accepted: u64 = 0
+    for n in 0..50u64 {
+        let (p, _) = seal_packet(key, PING_PACKET, ping_body(who, d.me, EPOCH + 30, n))?
+        if hit(air, mut d, who.ip, p).1 is .None { accepted += 1 }
+    }
+    assert accepted == PER_ADDRESS
+    for n in 0..400u64 {
+        let (p, _) = seal_packet(key, PING_PACKET, ping_body(who, d.me, EPOCH + 30, 100 + n))?
+        if hit(air, mut d, home_of(100 + n), p).1 is .None { accepted += 1 }
+    }
+    // What the first address sent too much was counted before it was refused.
+    assert accepted == PER_SECOND - 30 && d.asks.len() <= MAX_RETURN_PINGS
+    Shared.with_mutex(air) { mut a => a.now += 1000 }
+    let (p, _) = seal_packet(key, PING_PACKET, ping_body(who, d.me, EPOCH + 30, 1000))?
+    assert hit(air, mut d, who.ip, p).1 is .None
+}
+
+test "contacts stay within their limits" {
+    let air = Shared.new_mutex(Air { now: 5000, sent: [] })
+    defer Shared.release_mutex(move air)
+    let d = provide { Radio(air, home_of(0)) } { Discovery.new(settings(0, home_of(0), []))? }
+    let c = Contact { node: Node.new(d.me.key, 0, PORT, PORT), answered: 0, pinged_us: .None, record_asked: .None, seq: 0, fits: false }
+    for n in 0..MAX_CONTACTS + 50 {
+        let ip = if n < 40 { 0x09090900 + n.to_u32() } else { home_of(n) }
+        make_room(mut d, ip)
+        let id = beth.primitives.keccak([n.to_u8(), (n >> 8).to_u8()])
+        d.contacts.insert(id, Contact { node: Node { id, ip, ..c.node }, answered: n, ..c })
+    }
+    assert d.contacts.len() == MAX_CONTACTS
+    let near: u64 = 0
+    for x in d.contacts.values_view() { if x.node.ip >> 8 == 0x090909 { near += 1 } }
+    assert near < CONTACTS_PER_SUBNET
+}
+
+test "a record is taken only from the node it describes" {
+    let air = Shared.new_mutex(Air { now: 5000, sent: [] })
+    defer Shared.release_mutex(move air)
+    let d = provide { Radio(air, home_of(0)) } { Discovery.new(settings(0, home_of(0), []))? }
+    let key = uint.U256.from_u64(77)
+    let who = Node.new(beth.crypto.public_key(key)?, home_of(7), PORT, PORT)
+    d.contacts.insert(who.id, Contact { node: who, answered: 5000, pinged_us: .Some(5000), record_asked: .None, seq: 0, fits: false })
+    let other = uint.U256.from_u64(78)
+    let good = Record { seq: 3, key: who.key, ip: .Some(home_of(9)), udp: PORT, tcp: 30304, fork: .Some(d.fork) }
+    let answers = [
+        (write_record(other, Record { key: beth.crypto.public_key(other)?, ..good })?, Option<Refused>.Some(.BadSignature)), (b"\xc1\x80", .Some(.Malformed))
+        (write_record(key, Record { fork: .None, ..good })?, .None), (write_record(key, Record { tcp: 0, ..good })?, .None)
+        (write_record(key, Record { fork: .Some((1, 0)), ..good })?, .None), (write_record(key, good)?, .None)
+    ]
+    for i in 0..answers.len() {
+        assert d.take_found().is_empty()
+        provide { Radio(air, home_of(0)) } { assert ask(mut d, who, .Record, false) }
+        let (p, _) = seal_packet(key, ENR_RESPONSE_PACKET, enr_response_body(d.asks[0].hash, answers[i].0))?
+        assert hit(air, mut d, who.ip, p) == (0, answers[i].1) && d.asks.is_empty()
+    }
+    // The address is where the node answered, not where its record points.
+    let found = d.take_found()
+    assert found.len() == 1 && found[0].ip == who.ip && found[0].tcp == 30304
+}
+
+test "our record follows our chain across forks" {
+    let air = Shared.new_mutex(Air { now: 5000, sent: [] })
+    defer Shared.release_mutex(move air)
+    let d = provide { Radio(air, home_of(0)) } { Discovery.new(settings(0, home_of(0), []))? }
+    let before = read_record(d.record)?
+    assert before.fork == .Some((0xbef71d30, 1742999832)) && before.ip == .Some(home_of(0)) && before.udp == PORT && before.tcp == PORT
+    d.follow(1742999831)
+    assert read_record(d.record)?.seq == before.seq
+    d.follow(1797361944)
+    let after = read_record(d.record)?
+    assert after.fork == .Some((0x3ae0b2e6, 0)) && after.seq == before.seq + 1
+}

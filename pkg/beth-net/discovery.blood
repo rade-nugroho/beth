@@ -1,0 +1,549 @@
+namespace beth.net
+
+// Node discovery: who to ask, whom to answer and what to remember. Every packet comes from a stranger who
+// may have forged its address, so a node is told more than a pong only once it has answered a ping there.
+
+/// Datagrams and time. The program provides it over a UDP socket.
+pub service Datagrams {
+    /// Sends one datagram, or loses it: nothing here relies on its arrival.
+    fn send(ip: u32, port: u16, packet: [u8]);
+    /// Milliseconds on a clock that never goes back.
+    fn now() -> u64;
+    /// Seconds since 1970.
+    fn unix() -> u64;
+}
+
+priv const SECONDS: u64 = 1000
+priv const MINUTES: u64 = 60 * SECONDS
+/// How long an answered ping proves that a node receives what is sent to its address.
+priv const PROOF_LASTS: u64 = 12 * 60 * MINUTES
+/// Wait for an answer.
+priv const ANSWER_IN: u64 = 1 * SECONDS
+/// Wait, after a node answered a ping, for its own ping, without which it will not answer more.
+priv const RETURN_PING_IN: u64 = SECONDS / 2
+/// Seconds our packets are valid, and the longest validity accepted. Those whose clock is further ahead
+/// would take our packets for expired anyway.
+priv const VALID_FOR: u64 = 20
+priv const MAX_VALIDITY: u64 = 120
+/// Packets dealt with each second: from one address, and in all without counting answers we wait for.
+priv const PER_ADDRESS: u64 = 20
+priv const PER_SECOND: u64 = 300
+/// Requests waiting for an answer, and how many of them strangers' pings may cause.
+priv const MAX_ASKS: u64 = 256
+priv const MAX_RETURN_PINGS: u64 = 128
+/// Nodes remembered, and how many of them in one /24.
+priv const MAX_CONTACTS: u64 = 4096
+priv const CONTACTS_PER_SUBNET: u64 = 32
+/// Questions a lookup keeps open, asks in all, and the nodes of one /24 it considers.
+priv const ALPHA: u64 = 3
+priv const MAX_QUESTIONS: u64 = 48
+priv const LOOKUP_PER_SUBNET: u64 = 4
+/// Nodes a lookup keeps in mind.
+priv const MAX_STEPS: u64 = 64
+/// Pause between lookups while peers are wanted; it doubles while lookups find nobody new.
+priv const LOOKUP_EVERY: u64 = 4 * SECONDS
+priv const LOOKUP_AT_LEAST_EVERY: u64 = 60 * SECONDS
+/// Pause between lookups when there are peers enough.
+priv const REFRESH_EVERY: u64 = 30 * MINUTES
+/// Pause between pings to the table's nodes, and how long one that was heard from is left alone.
+priv const CHECK_EVERY: u64 = 3 * SECONDS
+priv const CHECK_AFTER: u64 = 30 * SECONDS
+/// How often a node's record is asked for, and how soon again if it has changed.
+priv const RECORD_EVERY: u64 = 30 * MINUTES
+priv const RECORD_AGAIN: u64 = 1 * MINUTES
+
+pub struct Settings {
+    pub secret: uint.U256
+    pub config: beth.primitives.ChainConfig
+    pub genesis: beth.primitives.B256
+    pub genesis_time: u64
+    /// The address to tell others, if it is known. Without one they use the address packets come from.
+    pub external: Option<u32>
+    /// Our port, for both UDP and TCP.
+    pub port: u16
+    pub boot: Vec<Node>
+    /// Secret random bytes to draw lookup targets from.
+    pub seed: [u8; 32]
+    /// Seeds the hash tables.
+    pub key: std.crypto.SipKey
+}
+
+/// A node that answered a ping.
+priv struct Contact {
+    node: Node
+    answered: u64
+    /// When it last pinged us; our pong to that lets it answer our questions.
+    pinged_us: Option<u64>
+    record_asked: Option<u64>
+    /// Number of the record we have read.
+    seq: u64
+    /// Whether its record names a fork of our chain.
+    fits: bool
+}
+
+@derive(Copy, Eq)
+priv enum Want { Pong, Neighbors, Record }
+
+@derive(Copy)
+priv struct Ask {
+    node: Node
+    want: Want
+    /// Hash of our packet.
+    hash: beth.primitives.B256
+    until: u64
+    /// Whether a stranger's ping caused it, and when that came.
+    inbound: bool
+    pinged_us: Option<u64>
+    /// For `Neighbors`: whether anything came, and how many nodes.
+    answered: bool
+    got: u64
+}
+
+@derive(Copy, Eq)
+priv enum Stage { New, Proving, Asked, Done, Dead }
+
+@derive(Copy)
+priv struct Step { node: Node, stage: Stage }
+
+pub struct Discovery {
+    priv s: Settings
+    priv me: Node
+    priv fork: (u32, u64)
+    priv head_time: u64
+    priv seq: u64
+    priv record: Vec<u8>
+    priv table: Table
+    priv contacts: std.SecureMap<beth.primitives.B256, Contact>
+    priv asks: Vec<Ask>
+    /// Contacts whose record to ask for, and from when on even if they have not pinged us.
+    priv records: Vec<(beth.primitives.B256, u64)>
+    priv target: [u8; 64]
+    priv steps: Vec<Step>
+    priv questions: u64
+    priv looking: bool
+    /// Contacts made since the last lookup began.
+    priv met: u64
+    priv lookups: u64
+    priv ended: u64
+    priv pause: u64
+    priv checked: u64
+    priv found: Vec<Node>
+    priv second: u64
+    priv total: u64
+    priv by_address: std.SecureMap<u32, u64>
+    /// Hashes of requests answered in this span of `MAX_VALIDITY` and in the one before.
+    priv seen: std.SecureMap<beth.primitives.B256, ()>
+    priv seen_before: std.SecureMap<beth.primitives.B256, ()>
+    priv seen_since: u64
+    priv drawn: u64
+    /// Whether more peers are wanted, which makes lookups frequent.
+    pub hungry: bool
+}
+
+/// What discovery knows, for a log.
+@derive(Copy, Eq, Show)
+pub struct Census {
+    /// Nodes in the table.
+    pub table: u64
+    /// Nodes that answered a ping within the last twelve hours.
+    pub answered: u64
+    /// Of those, nodes whose record was read, and nodes on our chain.
+    pub records: u64
+    pub fitting: u64
+}
+
+/// Fails when `s.secret` is not a valid key. The record's first number comes from the clock, so that it
+/// grows from one run to the next.
+pub fn Discovery.new(move s: Settings) -> Discovery needs { Datagrams } fails { beth.crypto.KeyError } {
+    let me = Node.new(beth.crypto.public_key(s.secret)?, s.external ?? 0, s.port, s.port)
+    let key = s.key
+    let head_time = s.genesis_time
+    let now = Datagrams.now()
+    let d = Discovery {
+        fork: fork_id(s.config, s.genesis, s.genesis_time, head_time), head_time, seq: Datagrams.unix() * 1000, record: [], me
+        table: Table.new(me.id), contacts: std.SecureMap.with_key(key), asks: [], records: [], target: me.key.bytes, steps: [], questions: 0
+        looking: false, met: 0, lookups: 0, ended: now, pause: LOOKUP_EVERY, checked: now, found: [], second: 0, total: 0
+        by_address: std.SecureMap.with_key(key), seen: std.SecureMap.with_key(key), seen_before: std.SecureMap.with_key(key), seen_since: now
+        drawn: 0, hungry: true, s
+    }
+    d.sign_record()?
+    d
+}
+
+priv fn Discovery.sign_record(mut d: Discovery) fails { beth.crypto.KeyError } {
+    d.seq += 1
+    d.record = write_record(d.s.secret, Record { seq: d.seq, key: d.me.key, ip: d.s.external, udp: d.me.udp, tcp: d.me.tcp, fork: .Some(d.fork) })?
+}
+
+/// Tells discovery how far our chain is, which decides who fits and what our record says.
+pub fn Discovery.follow(mut d: Discovery, head_time: u64) {
+    d.head_time = head_time
+    let fork = fork_id(d.s.config, d.s.genesis, d.s.genesis_time, head_time)
+    if fork != d.fork {
+        d.fork = fork
+        d.sign_record() ?? ()
+    }
+}
+
+/// Nodes on our chain that take connections, since the last call. Whether they behave is not known.
+pub fn Discovery.take_found(mut d: Discovery) -> Vec<Node> { std.mem.take(mut d.found) }
+
+/// Whether answers are awaited, so that `tick` should be called again soon.
+pub fn Discovery.is_waiting(d: Discovery) -> bool { d.looking || !d.asks.is_empty() || !d.records.is_empty() }
+
+pub fn Discovery.census(d: Discovery) -> Census needs { Datagrams } {
+    let now = Datagrams.now()
+    let c = Census { table: d.table.len(), answered: 0, records: 0, fitting: 0 }
+    for x in d.contacts.values_view() {
+        if now < x.answered + PROOF_LASTS { c.answered += 1 }
+        if x.seq != 0 { c.records += 1 }
+        if x.fits { c.fitting += 1 }
+    }
+    c
+}
+
+priv fn recently(at: Option<u64>, span: u64, now: u64) -> bool { at is .Some(t) && now < t + span }
+
+// ---- sending ----
+
+priv fn Discovery.send(d: Discovery, to: Node, kind: u8, body: Vec<u8>) -> beth.primitives.B256 needs { Datagrams } {
+    // The key was checked when `d` was made.
+    let (packet, hash) = seal_packet(d.s.secret, kind, body) catch { _ => return beth.primitives.B256.ZERO }
+    Datagrams.send(to.ip, to.udp, packet)
+    hash
+}
+
+/// Sends a request and waits for its answer, unless too many are waiting.
+priv fn ask(mut d: Discovery, node: Node, want: Want, inbound: bool) -> bool needs { Datagrams } {
+    if d.asks.len() >= MAX_ASKS { return false }
+    let expires = Datagrams.unix() + VALID_FOR
+    let hash = match want {
+        .Pong => d.send(node, PING_PACKET, ping_body(d.me, node, expires, d.seq))
+        .Neighbors => d.send(node, FIND_PACKET, find_body(d.target, expires))
+        .Record => d.send(node, ENR_REQUEST_PACKET, enr_request_body(expires))
+    }
+    let now = Datagrams.now()
+    d.asks.push(Ask { node, want, hash, until: now + ANSWER_IN, inbound, pinged_us: if inbound { .Some(now) } else { .None }, answered: false, got: 0 })
+    true
+}
+
+priv fn Discovery.asked(d: Discovery, id: beth.primitives.B256, ip: u32, want: Want) -> Option<u64> {
+    d.asks.find_index({ a => a.want == want && a.node.id == id && a.node.ip == ip })
+}
+
+// ---- receiving ----
+
+/// Whether this second still has room for a packet from `ip`.
+priv fn Discovery.admits(mut d: Discovery, ip: u32, awaited: bool, now: u64) -> bool {
+    if d.second != now / SECONDS {
+        d.second = now / SECONDS
+        d.total = 0
+        d.by_address.clear()
+    }
+    if !awaited {
+        if d.total >= PER_SECOND { return false }
+        d.total += 1
+    }
+    // This machine's own processes share an address.
+    if !is_loopback(ip) {
+        let n = d.by_address.get_cloned(ip) ?? 0
+        if n >= PER_ADDRESS { return false }
+        d.by_address.insert(ip, n + 1)
+    }
+    true
+}
+
+/// Whether a request is new. Packets are valid for `MAX_VALIDITY` at most, so older ones need no memory.
+priv fn Discovery.is_new(mut d: Discovery, hash: beth.primitives.B256, now: u64) -> bool {
+    if now >= d.seen_since + MAX_VALIDITY * SECONDS {
+        d.seen_before = std.mem.replace(mut d.seen, std.SecureMap.with_key(d.s.key))
+        d.seen_since = now
+    }
+    if d.seen.contains(hash) || d.seen_before.contains(hash) { return false }
+    d.seen.insert(hash, ())
+    true
+}
+
+priv fn check_expiry(at: u64) needs { Datagrams } fails { Refused } {
+    let now = Datagrams.unix()
+    if at < now || at > now + MAX_VALIDITY { fail .Expired }
+}
+
+/// Whether a node has answered a ping at this address in the last twelve hours.
+priv fn Discovery.is_proven(d: Discovery, id: beth.primitives.B256, ip: u32, now: u64) -> bool {
+    d.contacts.get_view(id) is .Some(c) && c.node.ip == ip && now < c.answered + PROOF_LASTS
+}
+
+/// Deals with one datagram.
+pub fn Discovery.receive(mut d: Discovery, ip: u32, port: u16, p: [u8]) needs { Datagrams } fails { Refused } {
+    // Cheap checks come first and the signature last, which costs the most.
+    let hash = packet_hash(p)?
+    if port == 0 || is_special(ip) { fail .Malformed }
+    let now = Datagrams.now()
+    let kind = p[97]
+    let is_request = kind == PING_PACKET || kind == FIND_PACKET || kind == ENR_REQUEST_PACKET
+    if !d.admits(ip, !is_request && d.asks.find_index({ a => a.node.ip == ip }) is .Some(_), now) { fail .TooMany }
+    let m = read_message(p)?
+    match m {
+        .Ping { expires, .. } | .Pong { expires, .. } | .FindNode { expires, .. } | .Neighbors { expires, .. } | .EnrRequest { expires } => check_expiry(expires)?
+        .EnrResponse { .. } => {}
+    }
+    let from = Node.new(packet_signer(p)?, ip, port, 0)
+    if from.id == d.me.id { fail .Unsolicited }
+    if (kind == FIND_PACKET || kind == ENR_REQUEST_PACKET) && !d.is_proven(from.id, ip, now) { fail .Unproven }
+    if is_request && !d.is_new(hash, now) { fail .Replayed }
+    match move m {
+        .Ping { tcp, seq, .. } => d.on_ping(Node { tcp, ..from }, hash, seq, now)
+        .Pong { ping, seq, .. } => d.on_pong(from, ping, seq, now)?
+        .FindNode { target, .. } => d.tell_neighbors(from, target)
+        .Neighbors { nodes, .. } => d.on_neighbors(from, nodes, now)?
+        .EnrRequest { .. } => { let _ = d.send(from, ENR_RESPONSE_PACKET, enr_response_body(hash, d.record)) }
+        .EnrResponse { request, record } => d.on_record(from, request, record)?
+    }
+}
+
+priv fn Discovery.on_ping(mut d: Discovery, from: Node, hash: beth.primitives.B256, seq: u64, now: u64) needs { Datagrams } {
+    let _ = d.send(from, PONG_PACKET, pong_body(from.ip, from.udp, from.tcp, hash, Datagrams.unix() + VALID_FOR, d.seq))
+    if d.asked(from.id, from.ip, .Pong) is .Some(i) { d.asks[i].pinged_us = .Some(now) }
+    if d.is_proven(from.id, from.ip, now) {
+        if d.contacts.get_cloned(from.id) is .Some(c) {
+            c.pinged_us = .Some(now)
+            d.contacts.insert(from.id, c)
+        }
+        d.want_record(from.id, seq, now)
+        return
+    }
+    // One ping back at a time for each address and port, so a forged source is not sent many.
+    if d.asks.len() < MAX_RETURN_PINGS && d.asks.find_index({ a => a.want == .Pong && a.node.ip == from.ip && a.node.udp == from.udp }) is .None {
+        let _ = ask(mut d, from, .Pong, true)
+    }
+}
+
+priv fn Discovery.on_pong(mut d: Discovery, from: Node, ping: beth.primitives.B256, seq: u64, now: u64) needs { Datagrams } fails { Refused } {
+    let .Some(i) = d.asked(from.id, from.ip, .Pong) else { fail .Unsolicited }
+    let a = d.asks[i]
+    if a.hash != ping { fail .Unsolicited }
+    let _ = d.asks.swap_remove(i) ?? a
+    let c = Contact { node: a.node, answered: now, pinged_us: a.pinged_us, record_asked: .None, seq: 0, fits: false }
+    if d.contacts.get_cloned(from.id) is .Some(old) {
+        if c.pinged_us is .None { c.pinged_us = old.pinged_us }
+        if old.node.ip == from.ip {
+            c.record_asked = old.record_asked
+            c.seq = old.seq
+            c.fits = old.fits
+        }
+    } else {
+        make_room(mut d, from.ip)
+        d.met += 1
+    }
+    d.contacts.insert(from.id, c)
+    // Until the first lookup is over, only nodes we went looking for get in, so that strangers cannot be first.
+    if !a.inbound || d.lookups > 0 { let _ = d.table.add(a.node, now) }
+    d.want_record(from.id, seq, now)
+}
+
+/// Forgets the contact heard from longest ago in the same /24, if that has its share, or else in all, if there are too many.
+priv fn make_room(mut d: Discovery, ip: u32) {
+    let neighbours: u64 = 0
+    for c in d.contacts.values_view() { if c.node.ip >> 8 == ip >> 8 { neighbours += 1 } }
+    let near = !is_local(ip) && neighbours >= CONTACTS_PER_SUBNET
+    if !near && d.contacts.len() < MAX_CONTACTS { return }
+    let oldest: Option<(beth.primitives.B256, u64)> = .None
+    for c in d.contacts.values_view() {
+        if near && c.node.ip >> 8 != ip >> 8 { continue }
+        if oldest is .None || (oldest is .Some(o) && c.answered < o.1) { oldest = .Some((c.node.id, c.answered)) }
+    }
+    if oldest is .Some(o) { let _ = d.contacts.remove(o.0) }
+}
+
+/// Plans to ask a contact for its record, if we have none, a newer one is out or ours is old.
+priv fn Discovery.want_record(mut d: Discovery, id: beth.primitives.B256, seq: u64, now: u64) {
+    let .Some(c) = d.contacts.get_view(id) else { return }
+    if recently(c.record_asked, if seq > c.seq { RECORD_AGAIN } else { RECORD_EVERY }, now) { return }
+    let due = c.answered + RETURN_PING_IN
+    if d.records.len() < MAX_ASKS && d.records.find_index({ r => r.0 == id }) is .None { d.records.push((id, due)) }
+}
+
+/// Sends the closest nodes we know, which all have answered us.
+priv fn Discovery.tell_neighbors(d: Discovery, to: Node, target: [u8; 64]) needs { Datagrams } {
+    let near: Vec<Node> = []
+    for n in d.table.closest(beth.primitives.keccak(target), BUCKET_SIZE) { if n.id != to.id && may_relay(to.ip, n.ip) { near.push(n) } }
+    let expires = Datagrams.unix() + VALID_FOR
+    let at: u64 = 0
+    while true {
+        let end = std.num.min(at + NEIGHBORS_EACH, near.len())
+        let _ = d.send(to, NEIGHBORS_PACKET, neighbors_body(near.view_of()[at..end], expires))
+        at = end
+        if at >= near.len() { break }
+    }
+}
+
+priv fn Discovery.on_neighbors(mut d: Discovery, from: Node, nodes: Vec<Node>, now: u64) fails { Refused } {
+    let .Some(i) = d.asked(from.id, from.ip, .Neighbors) else { fail .Unsolicited }
+    d.asks[i].answered = true
+    let _ = d.table.add(d.asks[i].node, now)
+    for n in nodes {
+        if d.asks[i].got >= BUCKET_SIZE { break }
+        d.asks[i].got += 1
+        // Ports below 1024 belong to services that a discovery packet could disturb.
+        if n.udp > 1024 && may_relay(from.ip, n.ip) { d.consider(n) }
+    }
+    if nodes.is_empty() || d.asks[i].got >= BUCKET_SIZE {
+        let a = d.asks[i]
+        let _ = d.asks.swap_remove(i) ?? a
+        d.table.looked_up(from.id, true)
+        d.mark(from.id, .Done)
+    }
+}
+
+priv fn Discovery.on_record(mut d: Discovery, from: Node, request: beth.primitives.B256, raw: [u8]) fails { Refused } {
+    let .Some(i) = d.asked(from.id, from.ip, .Record) else { fail .Unsolicited }
+    let a = d.asks[i]
+    if a.hash != request { fail .Unsolicited }
+    let _ = d.asks.swap_remove(i) ?? a
+    let r = read_record(raw) catch { _ => fail .Malformed }
+    if r.key != from.key { fail .BadSignature }
+    let .Some(c) = d.contacts.get_cloned(from.id) else { return }
+    c.seq = r.seq
+    c.fits = r.fork is .Some(f) && accepts_fork(d.s.config, d.s.genesis, d.s.genesis_time, d.head_time, f)
+    let fits = c.fits
+    d.contacts.insert(from.id, c)
+    // The address is the one that answers, whatever the record says: a record may name someone else's.
+    if fits && r.tcp != 0 && d.found.len() < MAX_ASKS { d.found.push(Node { tcp: r.tcp, ..a.node }) }
+}
+
+// ---- lookups ----
+
+priv fn Discovery.mark(mut d: Discovery, id: beth.primitives.B256, stage: Stage) {
+    if d.steps.find_index({ s => s.node.id == id }) is .Some(i) { d.steps[i].stage = stage }
+}
+
+/// Adds a node to the lookup in its place by distance.
+priv fn Discovery.consider(mut d: Discovery, node: Node) {
+    if !d.looking || node.id == d.me.id || d.steps.find_index({ s => s.node.id == node.id }) is .Some(_) { return }
+    if !is_local(node.ip) && d.steps.count({ s => s.node.ip >> 8 == node.ip >> 8 }) >= LOOKUP_PER_SUBNET { return }
+    let target = beth.primitives.keccak(d.target)
+    let at = d.steps.len()
+    while at > 0 && nearer(target, node.id, d.steps[at - 1].node.id) is .Less { at -= 1 }
+    if at >= MAX_STEPS { return }
+    d.steps.insert(at, Step { node, stage: .New }) ?? ()
+    d.steps.truncate(MAX_STEPS)
+}
+
+/// The next 32 bytes that nobody else can guess.
+priv fn Discovery.draw(mut d: Discovery) -> [u8; 32] {
+    let b: Vec<u8> = d.s.seed.to_vec()
+    b.push_u64_be(d.drawn)
+    d.drawn += 1
+    std.crypto.sha256(b)
+}
+
+priv fn Discovery.begin_lookup(mut d: Discovery) {
+    // The first one is for ourselves, to meet the neighbours; the others go anywhere.
+    if d.lookups > 0 {
+        let (a, b) = (d.draw(), d.draw())
+        for i in 0..32 {
+            d.target[i] = a[i]
+            d.target[32 + i] = b[i]
+        }
+    }
+    d.steps.clear()
+    d.questions = 0
+    d.met = 0
+    d.looking = true
+    for n in d.table.closest(beth.primitives.keccak(d.target), BUCKET_SIZE) { d.consider(n) }
+    if d.table.len() < BUCKET_SIZE { for i in 0..d.s.boot.len() { d.consider(d.s.boot[i]) } }
+}
+
+/// Whether both sides have proof of the other's address, or the other had its time to ask for ours.
+priv fn Discovery.may_question(d: Discovery, n: Node, now: u64) -> bool {
+    d.is_proven(n.id, n.ip, now) && d.contacts.get_view(n.id) is .Some(c) && (recently(c.pinged_us, PROOF_LASTS, now) || now < c.answered + ANSWER_IN && now >= c.answered + RETURN_PING_IN)
+}
+
+/// Asks the closest nodes that have not been asked, a few at a time, and ends when the sixteen closest that live have answered.
+priv fn Discovery.advance_lookup(mut d: Discovery, now: u64) needs { Datagrams } {
+    let busy = d.steps.count({ s => s.stage == .Proving || s.stage == .Asked })
+    let live: u64 = 0
+    for i in 0..d.steps.len() {
+        if live == BUCKET_SIZE { break }
+        let n = d.steps[i].node
+        match d.steps[i].stage {
+            .Dead => continue
+            .New => if busy < ALPHA && d.questions < MAX_QUESTIONS {
+                let ready = d.may_question(n, now)
+                let sent = if ready { ask(mut d, n, .Neighbors, false) } else { d.asked(n.id, n.ip, .Pong) is .Some(_) || ask(mut d, n, .Pong, false) }
+                if sent {
+                    d.steps[i].stage = if ready { .Asked } else { .Proving }
+                    d.questions += 1
+                    busy += 1
+                }
+            }
+            .Proving => if d.asked(n.id, n.ip, .Pong) is .None {
+                if d.may_question(n, now) {
+                    if ask(mut d, n, .Neighbors, false) { d.steps[i].stage = .Asked }
+                } else if !d.is_proven(n.id, n.ip, now) || !(d.contacts.get_view(n.id) is .Some(c) && now < c.answered + ANSWER_IN) {
+                    // Its place among the contacts went to another, or we came too late.
+                    d.steps[i].stage = .Dead
+                    busy -= 1
+                }
+            }
+            .Asked | .Done => {}
+        }
+        live += 1
+    }
+    if busy > 0 { return }
+    d.looking = false
+    // Now those who came to us in the meantime may have the places that are left.
+    if d.lookups == 0 { for c in d.contacts.values_view() { let _ = d.table.add(c.node, c.answered) } }
+    d.lookups += 1
+    d.ended = now
+    d.pause = if d.met > 0 { LOOKUP_EVERY } else { std.num.min(2 * d.pause, LOOKUP_AT_LEAST_EVERY) }
+}
+
+// ---- time ----
+
+/// Gives up on answers that are late, and sends what is due.
+pub fn Discovery.tick(mut d: Discovery) needs { Datagrams } {
+    let now = Datagrams.now()
+    let i: u64 = 0
+    while i < d.asks.len() {
+        let a = d.asks[i]
+        if now < a.until {
+            i += 1
+            continue
+        }
+        let _ = d.asks.swap_remove(i) ?? a
+        match a.want {
+            .Pong => {
+                d.table.missed(a.node.id)
+                d.mark(a.node.id, .Dead)
+            }
+            // Fewer than sixteen nodes came, or none did.
+            .Neighbors => {
+                d.table.looked_up(a.node.id, a.answered)
+                d.mark(a.node.id, if a.answered { .Done } else { .Dead })
+            }
+            .Record => {}
+        }
+    }
+    let k: u64 = 0
+    while k < d.records.len() {
+        let (id, due) = d.records[k]
+        let c = d.contacts.get_cloned(id)
+        if c is .Some(x) && now < due && !recently(x.pinged_us, PROOF_LASTS, now) {
+            k += 1
+            continue
+        }
+        let _ = d.records.swap_remove(k) ?? (id, due)
+        if c is .Some(x) && ask(mut d, x.node, .Record, false) {
+            x.record_asked = .Some(now)
+            d.contacts.insert(id, x)
+        }
+    }
+    if !d.looking && (d.lookups == 0 || now >= d.ended + (if d.hungry { d.pause } else { REFRESH_EVERY })) { d.begin_lookup() }
+    if d.looking { d.advance_lookup(now) }
+    if now >= d.checked + CHECK_EVERY {
+        d.checked = now
+        if now > CHECK_AFTER && d.table.stalest(now - CHECK_AFTER) is .Some(n) && d.asked(n.id, n.ip, .Pong) is .None { let _ = ask(mut d, n, .Pong, false) }
+    }
+}
