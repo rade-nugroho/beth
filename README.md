@@ -84,6 +84,7 @@ The unit tests pass under AddressSanitizer, UBSan and Blood's guard pages, a liv
 ```sh
 blood test                                       # unit tests, also with --asan, --guard or --ubsan
 python3 apps/beth-cli/devnet/live.py ./beth      # several nodes on this machine, about a minute
+python3 apps/beth-cli/devnet/lighthouse.py ./beth lighthouse   # under Lighthouse, about eight minutes
 tests/execution-spec-tests/fetch.sh              # official fixtures: 945 MB, 12 GB unpacked
 blood build beth.eest.main -o beth-eest
 ./beth-eest tests/execution-spec-tests/fixtures/state_tests
@@ -133,7 +134,7 @@ python3 tests/bench/blocks.py http://127.0.0.1:8545/ beth-data/jwt.hex http://12
 ## Limits
 
 - **No mainnet sync.** There is no peer discovery and no snap sync, and blocks before the merge are not supported. Beth follows a chain from a post-merge genesis, with peers you name.
-- **Not run with a consensus client yet.** The Engine API is tested with the official fixtures and with scripts, not with a client such as Lighthouse.
+- **Run with one consensus client, on private chains only.** Under Lighthouse 9.0.0, Beth builds and follows a chain from Prague through Osaka to Amsterdam, with blobs from Osaka on and with finality, and an empty node catches up from its peer. It has not followed a public network, and no other consensus client has been tried.
 - **`beth sync` without `--head` trusts its peer to pick the chain.** It checks that every block is valid, not that it is the canonical one. With `--head HASH`, or under `beth node --peer`, a peer can only withhold blocks.
 - **Old states go, blocks stay.** The states of the last 1,024 blocks are kept, or as many as `--keep-states` says; 0 keeps all of them. Blocks and receipts are never deleted, nor is state that only a reorged-out block wrote.
 - **Blobs are kept in memory only.** The pool holds up to 128 MiB of blobs waiting for a block and 64 MiB from recent blocks, and a restart loses them. Transactions arrive by `eth_sendRawTransaction` alone, since Beth does not gossip them.

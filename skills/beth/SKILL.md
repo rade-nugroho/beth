@@ -94,6 +94,6 @@ blood build beth.eest.main -o beth-eest
 python3 tests/execution-spec-tests/reorg.py ./beth tests/execution-spec-tests/fixtures/blockchain_tests_engine_reorg
 ```
 
-Expect `0 failed`. Skipped cases are pre-merge forks. After a change to networking or RPC, run `python3 apps/beth-cli/devnet/live.py ./beth`. For speed, compare before and after with `blood build beth.bench.main -o beth-bench && ./beth-bench`.
+Expect `0 failed`. Skipped cases are pre-merge forks. After a change to networking or RPC, run `python3 apps/beth-cli/devnet/live.py ./beth`; after one to the Engine API, also `lighthouse.py` beside it, which needs a Lighthouse binary. For speed, compare before and after with `blood build beth.bench.main -o beth-bench && ./beth-bench`.
 
 Commit with `git commit -s`, on a branch from `main`.
