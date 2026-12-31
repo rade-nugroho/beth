@@ -186,8 +186,8 @@ pub fn Node.fill(mut n: Node, target: beth.primitives.B256, b: beth.primitives.B
             if n.awaited is .Some(c) && c.head == hash {
                 n.awaited = .None
                 // A choice that breaks the rules is refused when the consensus client next repeats it.
-                try { let _ = choose(mut n, c, b.header)? } catch {
-                    jsonrpc.RpcError { code: _, message: _, data: _ } => {}
+                let _ = try { choose(mut n, c, b.header)? } catch {
+                    jsonrpc.RpcError { code: _, message: _, data: _ } => false
                     beth.db.Error.Backend(e) => fail beth.db.Error.Backend(e)
                     beth.db.Error.Missing(e) => fail beth.db.Error.Missing(e)
                     beth.db.Error.Corrupt(e) => fail beth.db.Error.Corrupt(e)
