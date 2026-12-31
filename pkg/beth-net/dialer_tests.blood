@@ -1,0 +1,86 @@
+namespace beth.net
+
+priv fn prospect(n: u64, ip: u32) -> Node {
+    Node { key: beth.crypto.PublicKey { bytes: [0; 64] }, id: beth.primitives.keccak([n.to_u8(), (n >> 8).to_u8()]), ip, udp: 30303, tcp: 30303 }
+}
+
+test "an address range gets no more than its share of sessions" {
+    let me = prospect(9999, 0x01010101)
+    let named = prospect(9998, 0x05050501)
+    let d = Dialer.new([me, named], KEY)
+    d.offer(me, 1)
+    d.offer(named, 1)
+    d.offer(Node { tcp: 0, ..prospect(9997, 0x01020304) }, 1)
+    d.offer(prospect(9996, 0xe0000001), 1)
+    assert d.next(1) is .None
+    // One /24, then one /16, then the /24 of a named peer.
+    for n in 0..20u64 { d.offer(prospect(n, 0x08080800 + n.to_u32()), 1) }
+    assert d.prospects.len() == PROSPECTS_PER_SUBNET
+    assert d.next(1) is .Some(_) && d.next(1) is .Some(_) && d.next(1) is .None
+    for n in 100..120u64 { d.offer(prospect(n, 0x08090000 + (n << 8).to_u32()), 1) }
+    for _ in 0..OPEN_PER_16 { assert d.next(1) is .Some(p) && p.ip >> 16 == 0x0809 }
+    assert d.next(1) is .None
+    d.offer(prospect(200, 0x05050502), 1)
+    d.offer(prospect(201, 0x05050503), 1)
+    assert d.next(1) is .Some(_) && d.next(1) is .None
+    // Processes of this machine are not a range.
+    for n in 300..312u64 { d.offer(prospect(n, 0x7f000001), 1) }
+    for _ in 0..12 { assert d.next(1) is .Some(_) }
+    assert d.next(1) is .None
+}
+
+test "a node that fails waits longer each time" {
+    let d = Dialer.new([], KEY)
+    let n = prospect(1, 0x08080801)
+    d.offer(n, 0)
+    let now: u64 = 0
+    for wait in [1u64, 2, 4, 8, 16, 32, 60, 60] {
+        assert d.next(now) is .Some(_) && d.next(now) is .None
+        d.done(n.id, .Failed, now)
+        // Hearing of it again does not shorten the wait.
+        d.offer(n, now)
+        assert d.next(now + wait * MINUTES - 1) is .None
+        now += wait * MINUTES
+    }
+    assert d.next(now) is .Some(_)
+    d.done(n.id, .Served, now)
+    assert d.next(now + MINUTES) is .Some(_)
+    d.done(n.id, .Useless, now)
+    assert d.next(now + REDIAL_USELESS - 1) is .None && d.next(now + REDIAL_USELESS) is .Some(_)
+    // Nodes that have not failed come first.
+    d.done(n.id, .Failed, now)
+    d.offer(prospect(2, 0x08080901), now)
+    assert d.next(now + 600 * MINUTES) is .Some(p) && p.ip == 0x08080901
+}
+
+test "the list of prospects is bounded, and those that failed make way" {
+    let d = Dialer.new([], KEY)
+    for n in 0..MAX_PROSPECTS { d.offer(prospect(n, 0x0a000000 + n.to_u32()), n) }
+    let first = d.next(5000) ?? fail std.NotFound {}
+    let second = d.next(5000) ?? fail std.NotFound {}
+    d.done(second.id, .Failed, 5000)
+    d.offer(prospect(5000, 0x0b000001), 6000)
+    assert d.prospects.len() == MAX_PROSPECTS && d.prospects.contains(first.id) && !d.prospects.contains(second.id)
+    assert d.prospects.contains(prospect(5000, 0).id)
+}
+
+test "more nodes are wanted until the sessions are filled" {
+    let d = Dialer.new([], KEY)
+    assert d.is_short(2, 1) && !d.is_short(0, 1)
+    for n in 0..4u64 { d.offer(prospect(n, 0x7f000001), 1) }
+    assert !d.is_short(2, 1) && d.is_short(3, 1)
+    let a = d.next(1) ?? fail std.NotFound {}
+    let _ = d.next(1)
+    assert !d.is_short(2, 1)
+    d.done(a.id, .Failed, 1)
+    assert d.is_short(2, 1)
+}
+
+test "the built-in nodes to start from are sound" {
+    for g in [beth.primitives.MAINNET_GENESIS, beth.primitives.HOODI_GENESIS] {
+        let all = bootnodes(g)
+        assert all.len() >= 8
+        for s in all { assert !is_special(parse_node(s)?.ip) }
+    }
+    assert bootnodes(beth.primitives.B256.ZERO).is_empty()
+}

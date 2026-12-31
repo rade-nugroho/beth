@@ -194,9 +194,11 @@ priv fn read_hello(body: [u8]) -> (str, u64) fails { Error } {
     (std.text.from_utf8_lossy(name), best)
 }
 
-priv struct ChainTip { genesis: beth.primitives.B256, genesis_time: u64, head: beth.primitives.B256, number: u64, time: u64 }
+/// Where our chain starts and how far it goes.
+@derive(Copy)
+pub struct ChainTip { pub genesis: beth.primitives.B256, pub genesis_time: u64, pub head: beth.primitives.B256, pub number: u64, pub time: u64 }
 
-priv fn chain_tip() -> ChainTip needs { beth.db.Store } fails { beth.db.Error } {
+pub fn chain_tip() -> ChainTip needs { beth.db.Store } fails { beth.db.Error } {
     let genesis = beth.evm.pointer(.Genesis)? ?? fail beth.db.Error.Missing(.Meta)
     let head = beth.evm.pointer(.Head)? ?? fail beth.db.Error.Missing(.Meta)
     let g = beth.evm.header(genesis)? ?? fail beth.db.Error.Missing(.Header)
@@ -511,13 +513,13 @@ priv fn ancestors(mut p: Peer, from: beth.primitives.B256, amount: u64) -> Vec<b
     out
 }
 
-/// The blocks belonging to `headers`; a peer may return only the first few.
+/// The blocks belonging to `headers`; a peer may return only the first few, or none if it no longer keeps them.
 priv fn bodies(mut p: Peer, headers: Vec<beth.primitives.Header>) -> Vec<beth.primitives.Block> needs { Wire, beth.db.Store } fails { Error } {
     let q: Vec<u8> = []
     for h in headers { beth.rlp.put_bytes(mut q, beth.rlp.header_hash(h).bytes) }
     beth.rlp.wrap_list(mut q, 0)
     let raw = request(mut p, GET_BODIES, BODIES, q)?
-    if raw.is_empty() || raw.len() > headers.len() { fail .Malformed }
+    if raw.len() > headers.len() { fail .Malformed }
     let out: Vec<beth.primitives.Block> = []
     for i in 0..raw.len() { out.push(beth.rlp.decode_body(headers[i], raw[i]) catch { e => fail from_rlp(e) }) }
     out
@@ -560,6 +562,7 @@ pub fn sync(mut p: Peer, config: beth.primitives.ChainConfig, key: std.crypto.Si
         let headers = p.headers(at + 1, 128)?
         if headers.is_empty() { break }
         let blocks = bodies(mut p, headers)?
+        if blocks.is_empty() { fail Error.Malformed }
         let last = beth.primitives.B256.ZERO
         for b in blocks {
             match beth.evm.import_block(b, beth.evm.Known {}, config, key, mut recent)? {

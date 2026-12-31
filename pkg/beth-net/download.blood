@@ -64,6 +64,7 @@ pub fn Download.fetch(mut d: Download, mut p: Peer) -> Fetched needs { Wire, bet
 
     let headers = d.next.slice(0, std.num.min(BATCH, d.next.len()))
     let blocks = bodies(mut p, headers)?
+    if blocks.is_empty() { return .Lacking }
     for b in blocks { if !is_whole(b) { fail .Malformed } }
     .Blocks(blocks)
 }
