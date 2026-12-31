@@ -48,6 +48,33 @@ priv fn import_point(k: PublicKey) -> (uint.U256, uint.U256) fails { KeyError } 
     (secp_word(x), secp_word(y))
 }
 
+/// The SEC 1 compressed form: whether y is odd, then x.
+pub fn PublicKey.compress(k: PublicKey) -> [u8; 33] {
+    let out: [u8; 33] = [0; 33]
+    out[0] = 2 + (k.bytes[63] & 1)
+    for i in 0..32 { out[1 + i] = k.bytes[i] }
+    out
+}
+
+/// The key a compressed form stands for.
+pub fn decompress(b: [u8]) -> PublicKey fails { KeyError } {
+    if b.len() != 33 || (b[0] != 2 && b[0] != 3) { fail .InvalidPoint }
+    let .Some(x) = secp_from(uint.U256.from_be_slice(b[1..33]) ?? uint.U256.ZERO) else { fail .InvalidPoint }
+    let yy: SecpFe = Field.add(Field.mul(Field.square(x), x), seven())
+    let root = root_of(yy)
+    while root.left > 0 { advance(mut root) }
+    if !same(Field.square(root.r), yy) { fail .InvalidPoint }
+    let y = if (secp_canonical(root.r)[0] & 1).to_u8() == b[0] & 1 { root.r } else { neg(root.r) }
+    key_of(secp_word(x), secp_word(y))
+}
+
+/// Whether `key` made the signature `r`, `s` over `hash`. A high `s` is refused, as go-ethereum does.
+pub fn verify(hash: beth.primitives.B256, r: uint.U256, s: uint.U256, key: PublicKey) -> bool {
+    if is_high_s(s) { return false }
+    // Recovery gives the two keys that fit, one for each y.
+    recover(hash, Signature { r, s, y_parity: 0 }) == .Some(key) || recover(hash, Signature { r, s, y_parity: 1 }) == .Some(key)
+}
+
 /// The key that produced `sig` over `hash`, or `None` when no key could have.
 pub fn recover(hash: beth.primitives.B256, sig: Signature) -> Option<PublicKey> {
     let n = secp_order()

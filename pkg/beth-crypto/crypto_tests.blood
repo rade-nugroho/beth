@@ -31,6 +31,36 @@ test "secp256k1 refuses out-of-range values" {
     assert (try { ecdh(uint.U256.ONE, PublicKey { bytes: [1; 64] })? }) is .Err(.InvalidPoint)
 }
 
+test "compressed keys come back whole" {
+    for n in 1..40u64 {
+        let k = public_key(uint.U256.from_u64(n))?
+        assert decompress(k.compress())? == k
+    }
+    let g = public_key(uint.U256.ONE)?.compress()
+    assert g[0] == 2 && g[1..33] == hx("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+    g[0] = 4
+    assert (try { decompress(g)? }) is .Err(.InvalidPoint) && (try { decompress([])? }) is .Err(.InvalidPoint)
+    // 5 is not the x of any point, and the last value is not below the field's modulus.
+    let bad: [u8; 33] = [0; 33]
+    bad[0] = 2
+    bad[32] = 5
+    assert (try { decompress(bad)? }) is .Err(.InvalidPoint)
+    assert (try { decompress([255; 33])? }) is .Err(.InvalidPoint)
+    let high: [u8; 33] = [255; 33]
+    high[0] = 3
+    assert (try { decompress(high)? }) is .Err(.InvalidPoint)
+}
+
+test "signatures are verified without a recovery id" {
+    let hash = beth.primitives.keccak(b"record")
+    let key = uint.U256.from_u64(77)
+    let sig = sign(hash, key)?
+    let k = public_key(key)?
+    assert verify(hash, sig.r, sig.s, k) && !verify(beth.primitives.B256.ZERO, sig.r, sig.s, k)
+    assert !verify(hash, sig.r, sig.s, public_key(uint.U256.ONE)?) && !verify(hash, sig.r, secp_order().wrapping_sub(sig.s), k)
+    assert !verify(hash, uint.U256.ZERO, uint.U256.ZERO, k)
+}
+
 // x coordinates that only the curve's twist has, of points with order 3, 13 and 3319 there. The
 // multiplication starts before the root shows this, and meets equal points and infinity on the way.
 test "recovery refuses an x that is not on the curve" {
