@@ -121,6 +121,29 @@ priv fn block_of(payload: str) -> beth.primitives.Block needs { std.tasks.Tasks 
     b
 }
 
+test "a fork choice takes effect once a peer has given its head" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (first, second) = two_payloads()?
+        let (one, two) = (block_of(first)?, block_of(second)?)
+        let target = beth.rlp.header_hash(two.header)
+        provide { beth.db.Store.Memory } {
+            let n = small_chain()?
+            assert engine(mut n, "forkchoiceUpdatedV3", "[${choice(part(second, "blockHash")?, ZERO_HEX)}]")?.contains("SYNCING")
+            assert n.fill(target, one)? is .Stored && ask(mut n, "eth_blockNumber", "[]").contains("\"0x0\"")
+            assert n.fill(target, two)? is .Stored && ask(mut n, "eth_blockNumber", "[]").contains("\"0x2\"")
+        }
+        provide { beth.db.Store.Memory } {
+            // A later choice replaces the one that waited.
+            let n = small_chain()?
+            let genesis = "\"${head_hash()?.hex()}\""
+            assert engine(mut n, "forkchoiceUpdatedV3", "[${choice(part(second, "blockHash")?, ZERO_HEX)}]")?.contains("SYNCING")
+            assert engine(mut n, "forkchoiceUpdatedV3", "[${choice(genesis, ZERO_HEX)}]")?.contains("\"VALID\"")
+            assert part(deliver(mut n, first)?, "status")? == "\"VALID\"" && part(deliver(mut n, second)?, "status")? == "\"VALID\""
+            assert n.fill(target, two)? is .Moved && ask(mut n, "eth_blockNumber", "[]").contains("\"0x0\"")
+        }
+    }
+}
+
 test "a missing ancestor is wanted until it is stored or found invalid" {
     provide { std.tasks.Tasks.Deterministic } {
         let (first, second) = two_payloads()?

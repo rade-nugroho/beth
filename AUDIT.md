@@ -5,11 +5,31 @@ It was produced by Claude (Opus 4.8) reading the code and writing/running target
 tests. It can miss issues an independent audit would find, and its "confirmed"
 findings should still be re-checked by a human before relying on them.
 
-> **What this covers.** The review was made on 1 January 2027, before the following were added, and says
-> nothing about them: the Amsterdam fork, parallel block import, state pruning, blob transactions and KZG
-> cell proofs, concurrent RPC and peer fetching, constant-time signing, and the faster interpreter. Line
-> numbers refer to the code as it was then. Calls to precompiles no longer copy their input either; see
-> `pkg/beth-evm/call_tests.blood`.
+> **What this covers.** There were two reviews, both on 1 January 2027. The first, below, came before the Amsterdam
+> fork, parallel block import, state pruning, blob transactions and KZG cell proofs, concurrent RPC and peer fetching,
+> constant-time signing, and the faster interpreter. The second covers those; its results come first. Line numbers in
+> the first refer to the code as it was then. Calls to precompiles no longer copy their input either.
+
+## Second review: what was added since the first
+
+**One confirmed finding, fixed.**
+
+- **F1, medium: pruning could leave a half-deleted state that looked whole.** `prune_states` deletes the trie nodes that
+  a block on the chain replaced. A branch left behind by a reorg can share such a node without ever having written it,
+  so it lost the node while its root stayed, and `has_state` looks only at the root. Reading that state then failed with
+  a store error instead of "no longer kept". It took a branch leaving the chain more than `--keep-states` blocks
+  below the head with no finalized block above it: out of reach with the default of 1,024 and a consensus client that
+  finalizes. `keeps_state` in `pkg/beth-evm/chain.blood` now treats the state of a branch that left the chain below the
+  pruned blocks as gone, for imports, fork choice and reads. The test is in `prune_tests.blood`.
+
+**Looked at, with no finding:** gas in two dimensions (tests in `amsterdam_gas_tests.blood`: no trap, ether conserved and
+the burn exact, on both sides of the 16,777,216 gas limit); block access lists; the interpreter's gas register; the atomic
+head change; hashing on several threads; fork choice around the finalized block; malformed input from peers, RPC and the
+Engine API; secp256k1, modular inverse and KZG, by reading.
+
+**Not covered:** EIP-7702 together with Amsterdam's state gas, EIP-8024 deep stacks and EIP-7708 logs beyond the official
+fixtures; the disk engine's own crash safety; the elliptic curve and FFT arithmetic against independent vectors; and
+anything written after this review.
 
 ## Scope and commit state
 

@@ -97,3 +97,36 @@ test "pruning keeps every recent state whole and drops the older ones" {
         for seed in 1..5 { provide { beth.db.Store.Memory } { grow_and_prune(seed * 7919, seed % 3 * 5)? } }
     }
 }
+
+/// A block beside block 2 shares a storage node with block 1 that block 2 replaces. Returns whether its
+/// state is still kept after pruning to the last `keep` blocks.
+priv fn sibling_kept(keep: u64) -> bool needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error, beth.crypto.KeyError } {
+    let _ = begin_chain()?
+    let recent = Recent.with_journal()
+    let first = add(keeper_chain()?, 12, [send(0, 7000, 100000, words_of(5, 1))?, send(1, 7000, 100000, words_of(9, 1))?], mut recent)?
+    set_head(first)?
+    let sibling = add(first, 13, [send(2, 7000, 100000, words_of(5, 2))?], mut recent)?
+    let head = add(first, 24, [send(2, 7000, 100000, words_of(9, 2))?], mut recent)?
+    set_head(head)?
+    for t in 3..8 {
+        head = add(head, 12 * t, [send(t, 7000, 100000, words_of(10 + t, 1))?], mut recent)?
+        set_head(head)?
+    }
+    while prune_states(keep)? {}
+    let .Some(top) = header(head)? else { fail .Missing(.Header) }
+    let .Some(h) = header(sibling)? else { fail .Missing(.Header) }
+    assert keeps_state(top)?
+    let kept = keeps_state(h)?
+    if kept {
+        let s = World.new(h.state_root, CHAIN_KEY)
+        assert s.storage(who(7000), n(9))? == n(1)
+    }
+    kept
+}
+
+test "a branch that left the chain below the pruned blocks no longer has a state" {
+    provide { std.tasks.PoolTasks } {
+        provide { beth.db.Store.Memory } { assert !sibling_kept(1)? }
+        provide { beth.db.Store.Memory } { assert sibling_kept(100)? }
+    }
+}

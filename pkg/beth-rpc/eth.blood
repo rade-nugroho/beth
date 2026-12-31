@@ -42,7 +42,7 @@ priv struct Pin {
 /// The state root of a block whose state is still kept.
 priv fn need_state(hash: beth.primitives.B256) -> beth.primitives.B256 needs { beth.db.Store } fails { jsonrpc.RpcError, beth.db.Error } {
     let h = need_header(hash)?
-    if !beth.evm.has_state(h.state_root)? { fail jsonrpc.RpcError.new(-32000, "the state of block ${h.number} is no longer kept") }
+    if !beth.evm.keeps_state(h)? { fail jsonrpc.RpcError.new(-32000, "the state of block ${h.number} is no longer kept") }
     h.state_root
 }
 

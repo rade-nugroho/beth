@@ -108,15 +108,17 @@ pub struct Recent {
     priv roots: Vec<(beth.primitives.B256, u32)>
     /// Whether blocks record what they replace, which `prune_states` needs.
     priv journal: bool
+    /// The last block imported and how far states were pruned then; its own state is whole until more are.
+    priv whole: Option<(u64, beth.primitives.B256)>
 }
 
 /// About 200 bytes each.
 priv const MAX_RECENT_NODES: u64 = 400_000
 
-pub fn Recent.new() -> Recent { Recent { trie: .None, roots: [], journal: false } }
+pub fn Recent.new() -> Recent { Recent { trie: .None, roots: [], journal: false, whole: .None } }
 
 /// For a store whose old states are to be pruned.
-pub fn Recent.with_journal() -> Recent { Recent { trie: .None, roots: [], journal: true } }
+pub fn Recent.with_journal() -> Recent { Recent { trie: .None, roots: [], journal: true, whole: .None } }
 
 /// Takes the trie out, opened at `root`. A caller that fails halfway simply does not `keep` it.
 priv fn Recent.open(mut r: Recent, root: beth.primitives.B256) -> beth.trie.Trie {
@@ -144,6 +146,30 @@ priv fn Recent.keep(mut r: Recent, move t: beth.trie.Trie, root: beth.primitives
 /// Whether the store still holds this state.
 pub fn has_state(root: beth.primitives.B256) -> bool needs { beth.db.Store } fails { beth.db.Error } {
     root == beth.trie.EMPTY_ROOT || beth.db.Store.get(.Node, beth.trie.state_root_key(root))?.is_some()
+}
+
+/// Whether the state after this block can still be read whole. A branch that left the chain below the
+/// last pruned block may have lost nodes it shared with the chain, though its root is still there.
+pub fn keeps_state(h: beth.primitives.Header) -> bool needs { beth.db.Store } fails { beth.db.Error } {
+    if !has_state(h.state_root)? { return false }
+    let done = pruned()?
+    if done == 0 { return true }
+    let at = beth.rlp.header_hash(h)
+    let n = h.number
+    let parent = h.parent_hash
+    while canonical_hash(n)? != .Some(at) {
+        if n <= done { return false }
+        let .Some(up) = header(parent)? else { fail .Missing(.Header) }
+        at = parent
+        n = up.number
+        parent = up.parent_hash
+    }
+    true
+}
+
+/// The last block whose replaced nodes are deleted.
+priv fn pruned() -> u64 needs { beth.db.Store } fails { beth.db.Error } {
+    if beth.db.Store.get(.Meta, b"pruned")? is .Some(b) && b.len() == 8 { std.bytes.load_u64_be(b, 0) } else { 0 }
 }
 
 // ---- dropping old states ----
@@ -174,15 +200,14 @@ priv fn note_replaced(hash: beth.primitives.B256, stale: Vec<Vec<u8>>, nodes: Ve
 priv const PRUNE_AT_ONCE: u64 = 16
 
 /// Deletes trie nodes that only states older than the last `keep` blocks need. Never goes past the
-/// finalized block when there is one, since the chain may still be reorganised after it. Nodes of
-/// blocks that a reorg left behind stay. True when there is more to do.
+/// finalized block when there is one, since the chain may still be reorganised after it. A branch
+/// left behind keeps the nodes it wrote but not those it shared; see `keeps_state`. True when there is more to do.
 pub fn prune_states(keep: u64) -> bool needs { beth.db.Store } fails { beth.db.Error } {
     let .Some(head) = pointer(.Head)? else { return false }
     let .Some(top) = header(head)? else { fail .Missing(.Header) }
     let limit = top.number.saturating_sub(keep)
     if pointer(.Finalized)? is .Some(f) && header(f)? is .Some(h) { limit = std.num.min(limit, h.number) }
-    let done: u64 = 0
-    if beth.db.Store.get(.Meta, b"pruned")? is .Some(b) && b.len() == 8 { done = std.bytes.load_u64_be(b, 0) }
+    let done = pruned()?
     let last = std.num.min(limit, done + PRUNE_AT_ONCE)
     if last <= done { return false }
     for n in done + 1..last + 1 {
@@ -213,7 +238,9 @@ pub fn import_block(
     if header(hash)? is .Some(_) { return .Ok(hash) }
     let .Some(parent) = header(b.header.parent_hash)? else { return .Err(.UnknownParent) }
     if (try { check_header(b.header, parent, config)? }) is .Err(why) { return .Err(why) }
-    if !has_state(parent.state_root)? { return .Err(.UnknownParent) }
+    // Pruning happens only between imports, so the block imported last needs no walk down to the chain.
+    let done = pruned()?
+    if recent.whole != .Some((done, b.header.parent_hash)) && !keeps_state(parent)? { return .Err(.UnknownParent) }
     let env = block_env(b.header, config, ancestors(b.header.parent_hash)?)
     let m = Machine.over(recent.open(parent.state_root), key)
     match run_block(mut m, env, b, known, config)? {
@@ -227,6 +254,7 @@ pub fn import_block(
         }
         .Err(why) => return .Err(why)
     }
+    recent.whole = .Some((done, hash))
     .Ok(hash)
 }
 
@@ -324,7 +352,7 @@ pub fn build_block(
         h.parent_beacon_root = a.parent_beacon_root
     }
     h.slot = a.slot
-    if !has_state(parent.state_root)? { return .Err(.UnknownParent) }
+    if !keeps_state(parent)? { return .Err(.UnknownParent) }
     let env = block_env(h, config, ancestors(parent_hash)?)
     let m = Machine.over(recent.open(parent.state_root), key)
     m.begin_block(env, a.parent_beacon_root)?

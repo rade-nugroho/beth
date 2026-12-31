@@ -190,6 +190,35 @@ priv fn fork_point(h: beth.primitives.Header) -> (u64, Vec<beth.primitives.B256>
     (number, above)
 }
 
+/// Moves the head and the checkpoints to what a consensus client chose; `h` is the head's header.
+/// Returns whether the choice took effect: one behind the finalized block changes nothing.
+priv fn choose(mut n: Node, c: Choice, h: beth.primitives.Header) -> bool
+    needs { beth.db.Store, std.tasks.Tasks } fails { jsonrpc.RpcError, beth.db.Error }
+{
+    let old = head_hash()?
+    let (fork, above) = fork_point(h)?
+    let floor: u64 = if beth.evm.pointer(.Finalized)? is .Some(f) { need_header(f)?.number } else { 0 }
+    // An ancestor of the finalized block is valid, but there is no going back to it.
+    if h.number < floor && above.is_empty() { return false }
+    for x in [c.safe, c.final] {
+        let .Some(x) = x else { continue }
+        let known = beth.evm.header(x)?
+        let .Some(there) = known else { fail jsonrpc.RpcError.new(-38002, "Invalid forkchoice state") }
+        let below = there.number <= std.num.min(fork, h.number) && beth.evm.canonical_hash(there.number)? == .Some(x)
+        if !below && !above.contains(x) { fail jsonrpc.RpcError.new(-38002, "Invalid forkchoice state") }
+    }
+    if fork < floor || !beth.evm.keeps_state(h)? { fail jsonrpc.RpcError.new(-38006, "Too deep reorg") }
+    if c.head != old { beth.evm.set_head(c.head)? }
+    if c.safe is .Some(x) { beth.evm.set_pointer(.Safe, x)? }
+    if c.final is .Some(x) { beth.evm.set_pointer(.Finalized, x)? }
+    if c.head != old {
+        let s = beth.evm.World.new(h.state_root, n.key)
+        n.pool.prune(mut s, n.config.fork_at(h.timestamp))?
+        if n.keep_states is .Some(keep) { let _ = beth.evm.prune_states(keep)? }
+    }
+    true
+}
+
 priv fn forkchoice(mut n: Node, method: str, params: std.json.Cursor, mut w: std.json.Writer)
     needs { beth.db.Store, std.tasks.Tasks } fails { jsonrpc.RpcError, BadJson, beth.db.Error }
 {
@@ -205,10 +234,12 @@ priv fn forkchoice(mut n: Node, method: str, params: std.json.Cursor, mut w: std
     let .Some(h) = known_head else {
         w.begin_object()
         w.key("payloadStatus")
+        n.awaited = .None
         if last_valid(n, head) is .Some(latest) {
             put_status(mut w, "INVALID", .Some(latest), "head is an invalid block")
         } else {
             n.wanted = .Some(head)
+            n.awaited = .Some(Choice { head, safe, final })
             put_status(mut w, "SYNCING", .None, "")
         }
         w.field_null("payloadId")
@@ -216,33 +247,14 @@ priv fn forkchoice(mut n: Node, method: str, params: std.json.Cursor, mut w: std
         return
     }
     n.wanted = .None
-    let old = head_hash()?
-    let (fork, above) = fork_point(h)?
-    let floor: u64 = if beth.evm.pointer(.Finalized)? is .Some(f) { need_header(f)?.number } else { 0 }
-    if h.number < floor && above.is_empty() {
-        // An ancestor of the finalized block is valid, but there is no going back to it.
+    n.awaited = .None
+    if !choose(mut n, Choice { head, safe, final }, h)? {
         w.begin_object()
         w.key("payloadStatus")
         put_status(mut w, "VALID", .Some(head), "")
         w.field_null("payloadId")
         w.end_object()
         return
-    }
-    for c in [safe, final] {
-        let .Some(x) = c else { continue }
-        let known = beth.evm.header(x)?
-        let .Some(there) = known else { fail jsonrpc.RpcError.new(-38002, "Invalid forkchoice state") }
-        let below = there.number <= std.num.min(fork, h.number) && beth.evm.canonical_hash(there.number)? == .Some(x)
-        if !below && !above.contains(x) { fail jsonrpc.RpcError.new(-38002, "Invalid forkchoice state") }
-    }
-    if fork < floor || !beth.evm.has_state(h.state_root)? { fail jsonrpc.RpcError.new(-38006, "Too deep reorg") }
-    if head != old { beth.evm.set_head(head)? }
-    if safe is .Some(x) { beth.evm.set_pointer(.Safe, x)? }
-    if final is .Some(x) { beth.evm.set_pointer(.Finalized, x)? }
-    if head != old {
-        let s = beth.evm.World.new(h.state_root, n.key)
-        n.pool.prune(mut s, n.config.fork_at(h.timestamp))?
-        if n.keep_states is .Some(keep) { let _ = beth.evm.prune_states(keep)? }
     }
 
     let id: Option<u64> = .None
