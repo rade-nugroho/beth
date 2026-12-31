@@ -296,7 +296,7 @@ pub fn Discovery.receive(mut d: Discovery, ip: u32, port: u16, p: [u8]) needs { 
         .Ping { tcp, seq, .. } => d.on_ping(Node { tcp, ..from }, hash, seq, now)
         .Pong { ping, seq, .. } => d.on_pong(from, ping, seq, now)?
         .FindNode { target, .. } => d.tell_neighbors(from, target)
-        .Neighbors { nodes, .. } => d.on_neighbors(from, nodes, now)?
+        .Neighbors { nodes, .. } => on_neighbors(mut d, from, nodes, now)?
         .EnrRequest { .. } => { let _ = d.send(from, ENR_RESPONSE_PACKET, enr_response_body(hash, d.record)) }
         .EnrResponse { request, record } => d.on_record(from, request, record)?
     }
@@ -378,7 +378,7 @@ priv fn Discovery.tell_neighbors(d: Discovery, to: Node, target: [u8; 64]) needs
     }
 }
 
-priv fn Discovery.on_neighbors(mut d: Discovery, from: Node, nodes: Vec<Node>, now: u64) fails { Refused } {
+priv fn on_neighbors(mut d: Discovery, from: Node, nodes: Vec<Node>, now: u64) fails { Refused } {
     let .Some(i) = d.asked(from.id, from.ip, .Neighbors) else { fail .Unsolicited }
     d.asks[i].answered = true
     let _ = d.table.add(d.asks[i].node, now)
@@ -386,7 +386,7 @@ priv fn Discovery.on_neighbors(mut d: Discovery, from: Node, nodes: Vec<Node>, n
         if d.asks[i].got >= BUCKET_SIZE { break }
         d.asks[i].got += 1
         // Ports below 1024 belong to services that a discovery packet could disturb.
-        if n.udp > 1024 && may_relay(from.ip, n.ip) { d.consider(n) }
+        if n.udp > 1024 && may_relay(from.ip, n.ip) { consider(mut d, n) }
     }
     if nodes.is_empty() || d.asks[i].got >= BUCKET_SIZE {
         let a = d.asks[i]
@@ -419,7 +419,7 @@ priv fn Discovery.mark(mut d: Discovery, id: beth.primitives.B256, stage: Stage)
 }
 
 /// Adds a node to the lookup in its place by distance.
-priv fn Discovery.consider(mut d: Discovery, node: Node) {
+priv fn consider(mut d: Discovery, node: Node) {
     if !d.looking || node.id == d.me.id || d.steps.find_index({ s => s.node.id == node.id }) is .Some(_) { return }
     if !is_local(node.ip) && d.steps.count({ s => s.node.ip >> 8 == node.ip >> 8 }) >= LOOKUP_PER_SUBNET { return }
     let target = beth.primitives.keccak(d.target)
@@ -438,7 +438,7 @@ priv fn Discovery.draw(mut d: Discovery) -> [u8; 32] {
     std.crypto.sha256(b)
 }
 
-priv fn Discovery.begin_lookup(mut d: Discovery) {
+priv fn begin_lookup(mut d: Discovery) {
     // The first one is for ourselves, to meet the neighbours; the others go anywhere.
     if d.lookups > 0 {
         let (a, b) = (d.draw(), d.draw())
@@ -451,8 +451,8 @@ priv fn Discovery.begin_lookup(mut d: Discovery) {
     d.questions = 0
     d.met = 0
     d.looking = true
-    for n in d.table.closest(beth.primitives.keccak(d.target), BUCKET_SIZE) { d.consider(n) }
-    if d.table.len() < BUCKET_SIZE { for i in 0..d.s.boot.len() { d.consider(d.s.boot[i]) } }
+    for n in d.table.closest(beth.primitives.keccak(d.target), BUCKET_SIZE) { consider(mut d, n) }
+    if d.table.len() < BUCKET_SIZE { for i in 0..d.s.boot.len() { consider(mut d, d.s.boot[i]) } }
 }
 
 /// Whether both sides have proof of the other's address, or the other had its time to ask for ours.
@@ -461,15 +461,14 @@ priv fn Discovery.may_question(d: Discovery, n: Node, now: u64) -> bool {
 }
 
 /// Asks the closest nodes that have not been asked, a few at a time, and ends when the sixteen closest that live have answered.
-priv fn Discovery.advance_lookup(mut d: Discovery, now: u64) needs { Datagrams } {
+priv fn advance_lookup(mut d: Discovery, now: u64) needs { Datagrams } {
     let busy = d.steps.count({ s => s.stage == .Proving || s.stage == .Asked })
     let live: u64 = 0
     for i in 0..d.steps.len() {
-        if live == BUCKET_SIZE { break }
         let n = d.steps[i].node
         match d.steps[i].stage {
             .Dead => continue
-            .New => if busy < ALPHA && d.questions < MAX_QUESTIONS {
+            .New => if live < BUCKET_SIZE && busy < ALPHA && d.questions < MAX_QUESTIONS {
                 let ready = d.may_question(n, now)
                 let sent = if ready { ask(mut d, n, .Neighbors, false) } else { d.asked(n.id, n.ip, .Pong) is .Some(_) || ask(mut d, n, .Pong, false) }
                 if sent {
@@ -478,6 +477,7 @@ priv fn Discovery.advance_lookup(mut d: Discovery, now: u64) needs { Datagrams }
                     busy += 1
                 }
             }
+            // Nearer nodes may have pushed it out of the sixteen since, but what was begun has to end.
             .Proving => if d.asked(n.id, n.ip, .Pong) is .None {
                 if d.may_question(n, now) {
                     if ask(mut d, n, .Neighbors, false) { d.steps[i].stage = .Asked }
@@ -540,8 +540,8 @@ pub fn Discovery.tick(mut d: Discovery) needs { Datagrams } {
             d.contacts.insert(id, x)
         }
     }
-    if !d.looking && (d.lookups == 0 || now >= d.ended + (if d.hungry { d.pause } else { REFRESH_EVERY })) { d.begin_lookup() }
-    if d.looking { d.advance_lookup(now) }
+    if !d.looking && (d.lookups == 0 || now >= d.ended + (if d.hungry { d.pause } else { REFRESH_EVERY })) { begin_lookup(mut d) }
+    if d.looking { advance_lookup(mut d, now) }
     if now >= d.checked + CHECK_EVERY {
         d.checked = now
         if now > CHECK_AFTER && d.table.stalest(now - CHECK_AFTER) is .Some(n) && d.asked(n.id, n.ip, .Pong) is .None { let _ = ask(mut d, n, .Pong, false) }

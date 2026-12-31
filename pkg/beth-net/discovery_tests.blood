@@ -2,7 +2,7 @@ namespace beth.net
 
 /// A network in memory: datagrams on their way, and one clock for everyone.
 priv struct Air { now: u64, sent: Vec<Flying> }
-priv struct Flying { from: u32, to: u32, port: u16, packet: Vec<u8> }
+priv struct Flying { from: u32, to: u32, port: u16, packet: Vec<u8>, due: u64 }
 
 priv const EPOCH: u64 = 1_800_000_000
 priv const PORT: u16 = 30303
@@ -10,7 +10,7 @@ priv const PORT: u16 = 30303
 priv layer Radio(air: view Shared<Mutex<Air>>, me: u32): Datagrams {
     fn send(ip: u32, port: u16, packet: [u8]) {
         let p = packet.to_vec()
-        Shared.with_mutex(air) { mut a => a.sent.push(Flying { from: me, to: ip, port, packet: p.clone() }) }
+        Shared.with_mutex(air) { mut a => a.sent.push(Flying { from: me, to: ip, port, packet: p.clone(), due: a.now + delay(me, ip) }) }
     }
     fn now() -> u64 { Shared.with_mutex(air) { mut a => a.now } }
     fn unix() -> u64 { Shared.with_mutex(air) { mut a => EPOCH + a.now / 1000 } }
@@ -28,12 +28,18 @@ priv fn home_of(n: u64) -> u32 { 0x08000001 + (n << 8).to_u32() }
 
 priv fn index_of(ip: u32) -> u64 { (ip - 0x08000001).to_u64() >> 8 }
 
-/// Lets `ms` pass, 50 at a time. Datagrams arrive one step later. Those from `down` on hear and say nothing.
+/// Milliseconds from one address to another: up to 400, and different for each pair.
+priv fn delay(from: u32, to: u32) -> u64 { 25 + index_of(std.num.min(from, to)) * 7 % 5 * 50 + index_of(std.num.max(from, to)) * 11 % 4 * 50 }
+
+/// Lets `ms` pass, 50 at a time. Those from `down` on hear and say nothing.
 priv fn pass(air: view Shared<Mutex<Air>>, mut nodes: Vec<Discovery>, down: u64, ms: u64) {
     for _ in 0..ms / 50 {
         let flying = Shared.with_mutex(air) { mut a =>
             a.now += 50
-            std.mem.take(mut a.sent)
+            let (due, rest) = (Vec.new<Flying>(), Vec.new<Flying>())
+            for f in move std.mem.take(mut a.sent) { if f.due <= a.now { due.push(f) } else { rest.push(f) } }
+            a.sent = rest
+            due
         }
         for f in flying {
             let i = index_of(f.to)
@@ -82,6 +88,55 @@ test "nodes that know one node find each other, and those that vanish are forgot
     let before = nodes[0].lookups
     pass(air, mut nodes, 8, 60_000)
     assert nodes[0].lookups == before && nodes[0].table.len() == 7
+}
+
+test "lookups go on in a network larger than one answer, half of it dead" {
+    let air = Shared.new_mutex(Air { now: 5000, sent: [] })
+    defer Shared.release_mutex(move air)
+    // Many to start from, so that those asked first are soon no longer among the closest.
+    let boot: Vec<Node> = []
+    for i in 0..8u64 { if i != 1 { boot.push(Node.new(beth.crypto.public_key(uint.U256.from_u64(1000 + i))?, home_of(i), PORT, PORT)) } }
+    let nodes: Vec<Discovery> = []
+    for i in 0..60u64 { provide { Radio(air, home_of(i)) } { nodes.push(Discovery.new(settings(i, home_of(i), boot.clone()))?) } }
+    // The others know each other already, so the newcomer hears of many at once, dead ones among them.
+    let all = nodes.map({ n => n.me })
+    for i in 0..60u64 {
+        if i != 1 { for n in all { let _ = nodes[i].table.add(n, 5000) } }
+        nodes[i].hungry = i == 1
+    }
+    let lookups: u64 = 0
+    for _ in 0..6 {
+        pass(air, mut nodes, 30, 20_000)
+        assert nodes[1].lookups > lookups && nodes[1].steps.len() <= MAX_STEPS
+        lookups = nodes[1].lookups
+        nodes[1].pause = LOOKUP_EVERY
+    }
+    // All that live, and none of the dead.
+    provide { Radio(air, home_of(1)) } { assert nodes[1].census().answered == 29 }
+}
+
+test "a node that nearer ones push out of a lookup does not hold it up" {
+    let air = Shared.new_mutex(Air { now: 5000, sent: [] })
+    defer Shared.release_mutex(move air)
+    provide { Radio(air, home_of(0)) } {
+        let d = Discovery.new(settings(0, home_of(0), []))?
+        begin_lookup(mut d)
+        let goal = beth.primitives.keccak(d.target)
+        let nodes: Vec<Node> = []
+        for i in 1..18u64 {
+            let n = Node.new(beth.crypto.public_key(uint.U256.from_u64(i))?, home_of(i), PORT, PORT)
+            let _ = insert_near(mut nodes, goal, n, 17)
+            d.contacts.insert(n.id, Contact { node: n, answered: 5000, pinged_us: .Some(5000), record_asked: .None, seq: 0, fits: false })
+        }
+        // The farthest was pinged first and has just answered; sixteen nearer ones have done all they should.
+        for n in nodes { consider(mut d, n) }
+        for i in 0..17 { d.steps[i].stage = if i < 16 { .Done } else { .Proving } }
+        advance_lookup(mut d, 5000)
+        assert d.steps[16].stage == .Asked && d.looking
+        on_neighbors(mut d, nodes[16], [], 5000)?
+        advance_lookup(mut d, 5000)
+        assert !d.looking && d.lookups == 1
+    }
 }
 
 /// What one node sent in answer to a packet, in bytes, and why it dropped it if it did.
