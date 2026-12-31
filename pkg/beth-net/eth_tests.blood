@@ -8,7 +8,55 @@ test "mainnet fork ids" {
     assert fork_id(c, g, 0, 15050000) == (0xf0afd0e3, 1681338455)
     assert fork_id(c, g, 0, 1681338455) == (0xdce96c2d, 1710338135)
     assert fork_id(c, g, 0, 1710338135) == (0x9f3d2254, 1746612311)
-    assert knows_fork(c, g, 0, 0xdce96c2d) && !knows_fork(c, g, 0, 1)
+    assert fork_id(c, g, 0, 1767747671) == (0x07c9462e, 1800974423) && fork_id(c, g, 0, 2000000000) == (0xb58019c7, 0)
+}
+
+// The header `eth-clients/hoodi` starts from, and the fork ids of go-ethereum's `forkid_test.go`.
+test "Hoodi's genesis hash and fork ids" {
+    let zero = beth.primitives.B256.ZERO
+    let h = beth.primitives.Header {
+        parent_hash: zero, ommers_hash: beth.evm.EMPTY_OMMERS, beneficiary: beth.primitives.Address.ZERO
+        state_root: beth.primitives.b256_from_hex("0xda87d7f5f91c51508791bbcbd4aa5baf04917830b86985eeb9ad3d5bfb657576")?
+        transactions_root: beth.trie.EMPTY_ROOT, receipts_root: beth.trie.EMPTY_ROOT, bloom: Vec.filled(beth.primitives.BLOOM_LEN, 0)
+        difficulty: uint.U256.ONE, number: 0, gas_limit: 0x2255100, gas_used: 0, timestamp: 1742212800, extra_data: [], prev_randao: zero
+        nonce: [0, 0, 0, 0, 0, 0, 0x12, 0x34], base_fee: uint.U256.from_u64(1_000_000_000), withdrawals_root: .Some(beth.trie.EMPTY_ROOT)
+        blob_gas_used: .Some(0), excess_blob_gas: .Some(0), parent_beacon_root: .Some(zero)
+    }
+    let g = beth.primitives.HOODI_GENESIS
+    assert beth.rlp.header_hash(h) == g
+    let c = beth.primitives.ChainConfig.hoodi()
+    let want: [(u64, u32, u64); 6] = [
+        (1742999831, 0xbef71d30, 1742999832), (1742999832, 0x0929e24e, 1761677592), (1761677592, 0xe7e0e7ff, 1762365720)
+        (1762365720, 0x3893353e, 1762955544), (1762955544, 0x23aa1351, 1797361944), (1797361944, 0x3ae0b2e6, 0)
+    ]
+    for w in want { assert fork_id(c, g, h.timestamp, w.0) == (w.1, w.2) }
+    // From genesis every later stage is a chain to catch up with, and they take us for a node that is behind.
+    for w in want {
+        assert accepts_fork(c, g, h.timestamp, h.timestamp, (w.1, w.2))
+        assert accepts_fork(c, g, h.timestamp, w.0, fork_id(c, g, h.timestamp, h.timestamp))
+    }
+    assert c.fork_at(1797361943) is .Osaka && c.fork_at(1797361944) is .Amsterdam && c.blobs_at(1797361944).max == 21
+}
+
+// From `TestValidation` in go-ethereum's `forkid_test.go`.
+test "fork ids are validated as EIP-2124 says" {
+    let c = beth.primitives.ChainConfig.mainnet()
+    let g = beth.primitives.MAINNET_GENESIS
+    let max = std.u64.MAX
+    let cases: [(u64, u32, u64, bool); 17] = [
+        // The same stage, with and without a fork only the peer knows.
+        (1681338455, 0xdce96c2d, 0, true), (1681338455, 0xdce96c2d, max, true), (1700000000, 0xdce96c2d, 1710338135, true)
+        // The peer is behind and knows, or does not know, what comes next.
+        (1710338135, 0xdce96c2d, 1710338135, true), (1710338136, 0xdce96c2d, 1710338135, true), (1710338135, 0xdce96c2d, 0, false)
+        (1681338455, 0xf0afd0e3, 0, false), (15050000, 0x20c327fc, 15050000, true)
+        // We are behind.
+        (1700000000, 0x9f3d2254, 0, true), (1678000000, 0xc376cf8b, 0, true), (13773000, 0xf0afd0e3, 0, true)
+        // Forks we do not know, or that passed without us.
+        (1681338455, 0x12345678, 0, false), (1660000000, 0xf0afd0e3, 1660000000, false), (1667999999, 0xf0afd0e3, 1667999999, false)
+        (8888888888, 0xb58019c7, 8888888888, false), (1699999999, 0x71147644, 1700000000, false)
+        (1681338455, add_fork(0xdce96c2d, max), 0, false)
+    ]
+    for x in cases { assert accepts_fork(c, g, 0, x.0, (x.1, x.2)) == x.3 }
 }
 
 priv const KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([5; 16])

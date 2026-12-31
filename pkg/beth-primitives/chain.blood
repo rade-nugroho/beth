@@ -76,6 +76,28 @@ pub fn ChainConfig.mainnet() -> ChainConfig {
     }
 }
 
+pub const MAINNET_GENESIS: B256 = B256 { bytes: b"\xd4\xe5\x67\x40\xf8\x76\xae\xf8\xc0\x10\xb8\x6a\x40\xd5\xf5\x67\x45\xa1\x18\xd0\x90\x6a\x34\xe6\x9a\xec\x8c\x0d\xb1\xcb\x8f\xa3" }
+pub const HOODI_GENESIS: B256 = B256 { bytes: b"\xbb\xe3\x12\x86\x8b\x37\x6a\x30\x01\x69\x2a\x64\x6d\xd2\xd7\xd1\xe4\x40\x63\x80\xdf\xd8\x6b\x98\xaa\x8a\x34\xd1\x55\x7c\x97\x1b" }
+
+/// The Hoodi testnet, as in `eth-clients/hoodi` and go-ethereum's `chainspecs/hoodi.json`.
+pub fn ChainConfig.hoodi() -> ChainConfig {
+    ChainConfig {
+        chain_id: 560048
+        shanghai: .Some(0)
+        cancun: .Some(0)
+        prague: .Some(1742999832)
+        osaka: .Some(1761677592)
+        amsterdam: .Some(1797361944)
+        deposit_contract: DEPOSIT_CONTRACT
+        blobs: [
+            BlobUpdate { time: 0, params: BlobParams.CANCUN },
+            BlobUpdate { time: 1742999832, params: BlobParams.PRAGUE },
+            BlobUpdate { time: 1762365720, params: BlobParams { target: 10, max: 15, update_fraction: 8346193 } },
+            BlobUpdate { time: 1762955544, params: BlobParams { target: 14, max: 21, update_fraction: 11684671 } },
+        ]
+    }
+}
+
 priv fn started(at: Option<u64>, time: u64) -> bool { if at is .Some(t) { t <= time } else { false } }
 
 pub fn ChainConfig.fork_at(c: ChainConfig, time: u64) -> Fork {
