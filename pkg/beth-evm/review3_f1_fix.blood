@@ -1,0 +1,50 @@
+namespace beth.evm
+
+// Third review: stress the F1 fix (keeps_state + the Recent.whole shortcut in import_block).
+// The fix must refuse to build a child on a parent whose state lost shared nodes to pruning,
+// while still accepting a child on a whole parent.
+
+priv fn build_on(parent: beth.primitives.B256, time: u64, txs: Vec<(beth.primitives.Transaction, beth.primitives.Address)>)
+    -> beth.primitives.Block needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
+{
+    let a = Attributes {
+        timestamp: time, prev_randao: beth.primitives.B256.ZERO, beneficiary: who(1077)
+        withdrawals: .Some([]), parent_beacon_root: .Some(beth.primitives.B256.ZERO)
+    }
+    let .Ok(b) = build_block(parent, a, txs, chain_rules(), 30_000_000, CHAIN_KEY, mut Recent.new())? else { fail .Missing(.Block) }
+    b.block
+}
+
+priv fn f1_fix_guards_nonwhole_parent() needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error, beth.crypto.KeyError } {
+    let _ = begin_chain()?
+    let recent = Recent.with_journal()
+    let fork = keeper_chain()?
+    let b1 = add(fork, 12, [send(0, 7000, 100000, words_of(5, 1))?, send(1, 7000, 100000, words_of(9, 1))?], mut recent)?
+    set_head(b1)?
+    let sib = add(b1, 13, [send(2, 7000, 100000, words_of(5, 2))?], mut recent)?
+    // Build (not import) a child on the sibling now, while the sibling's state is still whole.
+    let child = build_on(sib, 26, [send(3, 7000, 100000, words_of(11, 1))?])?
+    // Canonical orphans the slot-9 node the sibling inherited, then extends past the prune window.
+    let head = add(b1, 24, [send(2, 7000, 100000, words_of(9, 2))?], mut recent)?
+    set_head(head)?
+    let nonce: u64 = 3
+    for t in 3..8 {
+        head = add(head, 12 * t, [send(nonce, 7000, 100000, words_of(10 + t, 1))?], mut recent)?
+        set_head(head)?
+        nonce += 1
+    }
+    while prune_states(1)? {}
+    // The sibling is no longer whole, so the fix must reject building its child.
+    let .Some(sh) = header(sib)? else { fail .Missing(.Header) }
+    assert !keeps_state(sh)?
+    assert import_block(child, Known {}, chain_rules(), CHAIN_KEY, mut Recent.new())? is .Err(.UnknownParent)
+    // Positive control: a child on the whole canonical head still imports.
+    let good = build_on(head, 200, [send(nonce, 7000, 100000, words_of(12, 1))?])?
+    let .Some(hh) = header(head)? else { fail .Missing(.Header) }
+    assert keeps_state(hh)?
+    assert import_block(good, Known {}, chain_rules(), CHAIN_KEY, mut Recent.new())? is .Ok(_)
+}
+
+test "F1 fix: import refuses a child on a parent pruning left non-whole" {
+    provide { std.tasks.PoolTasks } { provide { beth.db.Store.Memory } { f1_fix_guards_nonwhole_parent()? } }
+}
