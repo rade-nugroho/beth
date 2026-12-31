@@ -127,8 +127,8 @@ class Speaker:
     def send(self, port, packet):
         self.socket.sendto(packet, ("127.0.0.1", port))
 
-    def hear(self, seconds):
-        """Every packet that comes in within `seconds`."""
+    def hear(self, seconds, until=None):
+        """Every packet that comes in within `seconds`, or up to the first of type `until`."""
         out, end = [], time.time() + seconds
         while (left := end - time.time()) > 0:
             self.socket.settimeout(left)
@@ -138,4 +138,6 @@ class Speaker:
                 break
             assert keccak(p[32:]) == p[:32] and len(p) <= 1280, "a packet with a wrong hash or size"
             out.append(p)
+            if p[97] == until:
+                break
         return out

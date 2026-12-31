@@ -315,9 +315,8 @@ def discover():
     s.hear(1)
     # The proof: a ping of theirs, answered. Then questions are answered too.
     s.send(port, s.ping(port))
-    got = s.hear(1)
-    theirs = next(p for p in got if p[97] == discv4.PING)
-    s.send(port, s.pong(port, theirs))
+    # At once, as they wait no longer than a second.
+    s.send(port, s.pong(port, s.hear(1, until=discv4.PING)[-1]))
     time.sleep(0.2)
     s.send(port, s.seal(discv4.FIND, [s.key, s.soon()]))
     s.send(port, s.seal(discv4.ENR_REQUEST, [s.soon(), b"extra"]))
