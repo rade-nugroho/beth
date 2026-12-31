@@ -29,12 +29,13 @@ Known limits listed in the [README](README.md#limits) are not vulnerabilities, b
 | --- | --- |
 | Consensus client | Chooses the head and asks for blocks. It must hold the JWT secret. Every block it sends is still executed and checked. |
 | devp2p peers | None for validity, and none for the choice of chain when it comes from the Engine API or `beth sync --head`: headers must hash to the named block and bodies must match their headers. A peer can only withhold or delay. `beth sync` without `--head` takes its peer's word, so use it only between your own nodes. |
+| Discovered nodes | None. Until one proves its address it gets a pong and one ping. It can waste a session or slow a download, but not choose the chain. |
 | JSON-RPC callers | Can read public chain data and submit signed transactions. They cannot use the Engine API without the secret. |
 | The machine | Trusted. Anyone who can read the data directory can read the node key and the secret. |
 
 ## Running a node
 
 - JSON-RPC and the Engine API listen on `127.0.0.1` only. Do not forward that port to the internet: there is no TLS and no limit per caller, only one for all callers together.
-- `--p2p-port` listens on every address. It serves at most 25 peers, three per address, and drops silent ones. Leave it off unless you need it.
+- `--p2p-port` listens on every address, over TCP and, while discovery is on, UDP. Discovery makes your IP address and node key public; `--discovery off` prevents that. The node serves at most 25 peers, three per address, and drops silent ones. Leave it off unless you need it.
 - `jwt.hex` and `nodekey` are created readable only by your user. Keep them that way in backups.
 - Beth never asks for or stores account private keys. Sign transactions in your wallet.
