@@ -1,0 +1,198 @@
+:root {
+  color-scheme: light dark;
+  --red: #dc1f3a;
+  --bg: #fff;
+  --ink: #0d1117;
+  --muted: #4d5661;
+  --line: #d5d9de;
+  --link: #b9142d;
+  --slab: #0d1117;
+  --cut: 14px;
+  --pad: clamp(1rem, 5vw, 4rem);
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --ink: #f0f6fc;
+    --muted: #a9b3be;
+    --line: #30363d;
+    --link: #ff7a86; /* #dc1f3a is only 3.9:1 on #0d1117 */
+    --slab: #1b222b;
+  }
+}
+
+* { box-sizing: border-box }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100% }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 1.0625rem/1.6 "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+h2, h3, p, pre, dl, dd, ol { margin: 0; padding: 0 }
+h2 { font-size: clamp(1.75rem, 1.2rem + 2.2vw, 2.75rem); line-height: 1.1; letter-spacing: -.025em; text-wrap: balance }
+h3 { font-size: 1.0625rem; line-height: 1.4 }
+p { max-width: 68ch; text-wrap: pretty }
+a { color: var(--link); text-underline-offset: .18em }
+a:hover { text-decoration-thickness: 2px }
+code, pre { font-family: var(--mono); font-size: .9em }
+:focus-visible { outline: 3px solid var(--link); outline-offset: 3px }
+.skip { position: absolute; left: 1rem; top: -4rem; z-index: 1; padding: .6rem 1rem; background: #0d1117; color: #fff }
+.skip:focus { top: .5rem; outline-color: #fff }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+
+/* Hero: the ground is the drop's own red, cut at the corner like its base. */
+.hero {
+  background: var(--red);
+  color: #fff;
+  padding: 1rem var(--pad) clamp(2.5rem, 5vw, 4rem);
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 5vw), calc(100% - 5vw) 100%, 0 100%);
+}
+.hero :focus-visible { outline-color: #fff }
+nav, .hero-body, main, footer { max-width: 72rem; margin-inline: auto }
+nav { display: flex; flex-wrap: wrap }
+nav a { color: #fff; text-decoration: none; padding: .6rem clamp(.5rem, 2vw, 1rem) }
+nav a:first-child { margin-left: calc(-1 * clamp(.5rem, 2vw, 1rem)) }
+nav a:hover { text-decoration: underline }
+nav .gh { font-weight: 700; margin-left: auto; margin-right: calc(-1 * clamp(.5rem, 2vw, 1rem)) }
+.hero-body {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 1.5rem 1rem;
+  align-items: end;
+  margin-top: 1.5rem;
+}
+.drop { height: clamp(6rem, 26vw, 9rem); display: block }
+h1 { margin: 0; line-height: 0 }
+h1 svg { width: 100%; max-width: 15rem }
+.lede, .warning, .actions { grid-column: 1 / -1 }
+.lede { font-size: clamp(1.375rem, 1.1rem + 1.4vw, 2rem); line-height: 1.25; letter-spacing: -.015em; max-width: 26em; text-wrap: balance }
+.warning {
+  background: #0d1117;
+  padding: 1rem 1.5rem 1.1rem 1.25rem;
+  max-width: 40rem;
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, var(--cut) 100%, 0 calc(100% - var(--cut)));
+}
+.warning strong { display: block; font-size: 1.1875rem }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem }
+.actions a { color: #fff; padding-block: .75rem }
+.actions .button {
+  background: #fff;
+  color: #0d1117;
+  font-weight: 700;
+  text-decoration: none;
+  padding: .75rem 1.75rem;
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
+}
+.button:hover { text-decoration: underline }
+.hero .button:focus-visible { outline-color: #0d1117; outline-offset: -6px }
+
+main { padding-inline: var(--pad); box-sizing: content-box }
+section { padding-block: clamp(3rem, 7vw, 6rem) 0; display: grid; gap: 1.5rem }
+section > *, .split > * { min-width: 0 }
+.split > div { display: grid; gap: 1rem; align-content: start }
+
+/* Commands. The prompt is the chevron cut from the drop. */
+.steps { display: grid; gap: 2.25rem; padding-left: 1.5rem }
+.steps li::marker { font-weight: 700 }
+.steps li > * + * { margin-top: .5rem }
+.split ul { margin: -.75rem 0 0; padding-left: 1.2rem }
+.steps p { color: var(--muted); font-size: 1rem }
+.cmd, .excerpt {
+  background: var(--slab);
+  color: #f0f6fc;
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, var(--cut) 100%, 0 calc(100% - var(--cut)));
+}
+.cmd { display: grid; grid-template-columns: 1fr auto; align-items: center }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55 }
+.cmd pre { padding: 1rem 0 1.1rem 1.1rem }
+pre span { display: inline-block; width: 100% }
+.cmd pre span { position: relative; padding-left: 1.4rem }
+.cmd pre span::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: .38em;
+  width: .58em;
+  height: .82em;
+  background: #ff5a68;
+  clip-path: polygon(30% 0, 100% 50%, 30% 100%, 0 79%, 40% 50%, 0 21%);
+}
+.cmd button {
+  font: 700 .9375rem/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+  color: #fff;
+  background: #3a434f;
+  border: 0;
+  min-width: 6.5rem;
+  min-height: 2.75rem;
+  margin: .5rem 1.25rem .5rem .75rem;
+  cursor: pointer;
+}
+.cmd button:hover { text-decoration: underline; text-underline-offset: .2em }
+.cmd button:focus-visible { outline-color: #fff; outline-offset: 2px }
+
+/* Tables */
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums }
+th, td { text-align: right; padding: .7rem 0 .7rem 1rem; border-bottom: 1px solid var(--line); vertical-align: baseline }
+th:first-child { text-align: left; padding-left: 0 }
+thead th, caption { color: var(--muted); font-size: .9375rem; font-weight: 400 }
+caption { text-align: left; padding-bottom: .25rem }
+.results { align-self: start }
+.results tbody td:nth-child(2), .results tbody td:nth-child(3) { font-size: clamp(1.25rem, .9rem + 1.6vw, 2rem); font-weight: 700; letter-spacing: -.02em }
+.bench th[scope=row] { font-weight: 400 }
+.bench td:nth-child(2) { font-weight: 700 }
+.bench th:nth-child(4), .bench td:nth-child(4) { text-align: left; width: 34% }
+.track { display: block; position: relative; height: .75rem; margin-top: .35rem }
+.track::before { content: ""; position: absolute; left: var(--zero); inset-block: -.2rem; width: 1px; background: var(--muted) }
+.bar { position: absolute; inset-block: 0; background: var(--red); clip-path: polygon(0 0, calc(100% - 4px) 0, 100% 4px, 100% 100%, 0 100%) }
+.bar.slower { background: var(--ink); clip-path: polygon(4px 0, 100% 0, 100% 100%, 0 100%, 0 4px) }
+
+/* Design */
+.excerpt { padding: 1.4rem 1.5rem 1.5rem; color: #a9b3be; line-height: 1.7 }
+.excerpt span { padding-left: 4ch; text-indent: -4ch }
+i { font-style: normal; white-space: nowrap } /* keeps a flag and its value on one line */
+.path { white-space: normal }
+mark { white-space: nowrap; background: none; color: #fff; font-weight: 700 }
+.notes, .limits { display: grid; gap: 2rem 2.5rem }
+.limits > div { border-top: 3px solid var(--ink); padding-top: .75rem }
+.limits h3 { font-size: 1.375rem }
+.limits dt { margin-top: 1rem }
+.group > p { margin-top: .25rem }
+.blocks { margin-top: 1.5rem; display: grid; gap: 1.5rem }
+.blocks tbody th { font-weight: 400 }
+.blocks td { font-weight: 700; white-space: nowrap }
+dt { font-weight: 700 }
+dt code { font-size: 1em }
+dd { color: var(--muted); max-width: 60ch }
+
+footer { padding: clamp(3rem, 7vw, 6rem) var(--pad) 3rem; box-sizing: content-box; display: grid; gap: 1.25rem }
+footer ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem 1.75rem }
+footer li a { display: inline-block; padding-block: .35rem }
+footer p { color: var(--muted); font-size: 1rem }
+
+@media (max-width: 30rem) {
+  .bench { font-size: .9375rem }
+  .bench th, .bench td { padding-left: .6rem }
+  .bench th:first-child { padding-left: 0 }
+  .cmd { grid-template-columns: 1fr }
+  .cmd pre { padding-right: 1rem; padding-bottom: .5rem }
+  .cmd button { margin: 0 1.1rem 1rem }
+}
+@media (min-width: 48rem) {
+  .path { white-space: nowrap }
+  .bench th:nth-child(4), .bench td:nth-child(4) { width: 50%; padding-left: 3rem }
+  .track { display: inline-block; width: calc(100% - 7rem); margin: 0; vertical-align: -.05em }
+  .bench td > span:first-child { display: inline-block; width: 7rem }
+}
+@media (min-width: 60rem) {
+  .notes, .limits { grid-template-columns: repeat(3, 1fr) }
+  .split { grid-template-columns: 5fr 7fr; gap: 4rem }
+  .hero-body { grid-template-columns: 1fr auto; column-gap: clamp(2rem, 5vw, 5rem); align-items: start; margin-top: 3rem }
+  .drop { grid-area: 1 / 2 / 5 / 3; height: clamp(22rem, 37.8vw, 34rem); margin-block: -1rem -7rem }
+  h1 svg { max-width: 27rem }
+  h1 { padding-bottom: .5rem }
+  .lede, .warning, .actions { grid-column: 1 }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
+@media (forced-colors: active) { .bar, .cmd pre span::before { forced-color-adjust: none } }

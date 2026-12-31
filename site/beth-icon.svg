@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Beth</title>
+  <rect width="64" height="64" rx="14" fill="#dc1f3a"/>
+  <g transform="translate(4 4) scale(0.875)">
+    <path fill="#ffffff" d="M32 2 54 35V46L40 60H31V52L43 40 31 28V4Z"/>
+    <path fill="#ffd6da" d="M32 2V29L29 26 23 32 31 40 23 48 29 54 32 51V60H24L10 46V35Z"/>
+  </g>
+</svg>

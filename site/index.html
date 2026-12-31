@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beth: an Ethereum execution client written in Blood</title>
+<meta name="description" content="Beth is an experimental, open-source Ethereum execution client written in Blood. It runs post-merge Ethereum, from Paris to Amsterdam. Not audited; no mainnet sync.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#dc1f3a">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Beth: an Ethereum execution client written in Blood">
+<meta property="og:description" content="Experimental and open source. Runs post-merge Ethereum, from Paris to Amsterdam. Not audited; no mainnet sync.">
+<!-- Link previews need an absolute address. Change it if the site is served elsewhere. -->
+<meta property="og:image" content="https://rade-nugroho.github.io/beth/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="The Beth logo: a faceted drop with a chevron cut out of it">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="beth-icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="hero">
+  <nav aria-label="Main">
+    <a href="#run">Run</a>
+    <a href="#tests">Tests</a>
+    <a href="#speed">Speed</a>
+    <a href="#limits">Limits</a>
+    <a class="gh" href="https://github.com/rade-nugroho/beth">GitHub</a>
+  </nav>
+  <div class="hero-body">
+    <svg class="drop" viewBox="10 2 44 58" aria-hidden="true">
+      <path fill="#fff" d="M32 2 54 35V46L40 60H31V52L43 40 31 28V4Z"/>
+      <path fill="#ffc9cf" d="M32 2V29L29 26 23 32 31 40 23 48 29 54 32 51V60H24L10 46V35Z"/>
+    </svg>
+    <h1>
+      <svg viewBox="72 18 106 36" role="img" aria-label="Beth" fill="#fff" fill-rule="evenodd">
+        <path d="M72 18H91L97 24V31.500L93.500 35.500 99 41V48L93 54H72ZM80 25V32H88L89.500 30.500V26.500L88 25ZM80 39V47H89.500L91 45.500V40.500L89.500 39Z"/>
+        <path d="M110 28H121L127 34V44H112V45.500L113.500 47H125V54H110L104 48V34ZM112 38.500H119V36.500L117.500 35H113.500L112 36.500Z"/>
+        <path d="M135 20H143V28H149V35H143V45.500L144.500 47H149V54H141L135 48V35H131V28H135Z"/>
+        <path d="M154 18H162V28H172L178 34V54H170V36.500L168.500 35H162V54H154Z"/>
+      </svg>
+    </h1>
+    <p class="lede">An Ethereum execution client written in Blood. It runs post-merge Ethereum, from Paris to Amsterdam.</p>
+    <p class="warning"><strong>Experimental. Do not put real funds behind Beth.</strong> It has had no independent audit, cannot sync mainnet, and is written in a language that is still pre-alpha.</p>
+    <p class="actions"><a class="button" href="#run">Run a node</a> <a href="#limits">Read the limits</a></p>
+  </div>
+</header>
+
+<main id="main">
+
+<section id="run" class="split">
+  <div>
+    <h2>Run a node</h2>
+    <p>You need:</p>
+    <ul>
+      <li><a href="https://github.com/anomalyco/blood">Blood</a> 0.0.28</li>
+      <li>Clang 16 or newer</li>
+      <li>a clone of <a href="https://github.com/rade-nugroho/beth">the Beth repository</a></li>
+    </ul>
+    <p>The node answers JSON-RPC and the Engine API on <code>127.0.0.1:8545</code>. It keeps its data and keys in <code>beth-data/</code>.</p>
+  </div>
+  <ol class="steps">
+    <li>
+      <h3>Build Beth and start a devnet node</h3>
+      <div class="cmd"><pre><code><span>blood build beth.cli.main -o beth</span>
+<span>./beth node <i>--genesis</i> <i class="path">apps/beth-cli/devnet/genesis.json</i> <i>--p2p-port 30303</i></span></code></pre></div>
+    </li>
+    <li>
+      <h3>Make five blocks</h3>
+      <p>Use a second terminal. This script stands in for a consensus client.</p>
+      <div class="cmd"><pre><code><span>python3 apps/beth-cli/devnet/drive.py <i>--blocks 5</i></span></code></pre></div>
+    </li>
+    <li>
+      <h3>Optional: copy the chain to a second node</h3>
+      <p>Replace <code>enode://...</code> with the address the first node printed.</p>
+      <div class="cmd"><pre><code><span>./beth sync <i>--genesis</i> <i class="path">apps/beth-cli/devnet/genesis.json</i> <i>--datadir other</i> <i>--peer enode://...</i></span></code></pre></div>
+    </li>
+  </ol>
+</section>
+
+<section id="tests" class="split">
+  <div>
+    <h2>No failures on the official <i>post-merge</i> tests</h2>
+    <p>These are Ethereum’s <a href="https://github.com/ethereum/execution-specs">execution-spec-tests</a>, version 21.0.3. Every skipped case is for a fork before the merge, which Beth does not support.</p>
+  </div>
+  <table class="results">
+    <thead><tr><th scope="col">Tests</th><th scope="col">Passed</th><th scope="col">Failed</th><th scope="col">Skipped</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">State</th><td>65,045</td><td>0</td><td>18,514</td></tr>
+      <tr><th scope="row">Blockchain</th><td>83,611</td><td>0</td><td>21,290</td></tr>
+      <tr><th scope="row">Engine</th><td>83,694</td><td>0</td><td>0</td></tr>
+      <tr><th scope="row">Reorg</th><td>416</td><td>0</td><td>0</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="speed">
+  <h2>Interpreter speed next to revm</h2>
+  <p><strong>These are interpreter loops, not whole-client speed.</strong> Beth and Foundry’s anvil 1.8.4, which runs <a href="https://github.com/bluealloy/revm">revm</a>, got the same bytecode through <code>eth_call</code>. Both ran on an Apple M5. Each figure is the median of three rounds and includes whatever anvil adds around revm.</p>
+
+  <!--
+    BENCHMARK NUMBERS: this table is the only place they live.
+    Edit the Beth and revm cells (Mgas/s). The script at the end of this file
+    works out the last column, its bars and their scale from these cells.
+  -->
+  <table class="bench" id="bench">
+    <caption>Mgas/s, higher is faster</caption>
+    <thead><tr><th scope="col">Loop</th><th scope="col">Beth</th><th scope="col">revm</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">CALL to an empty account</th><td>1,758</td><td>944</td></tr>
+      <tr><th scope="row">SLOAD, warm</th><td>11,407</td><td>7,145</td></tr>
+      <tr><th scope="row">DUP, SWAP, POP</th><td>2,095</td><td>1,315</td></tr>
+      <tr><th scope="row">DIV, MULMOD</th><td>1,837</td><td>1,216</td></tr>
+      <tr><th scope="row">ecrecover precompile</th><td>299</td><td>214</td></tr>
+      <tr><th scope="row">MSTORE, MLOAD</th><td>1,849</td><td>1,367</td></tr>
+      <tr><th scope="row">ADD, MUL</th><td>2,132</td><td>1,678</td></tr>
+      <tr><th scope="row">KECCAK256 of 32 bytes</th><td>319</td><td>336</td></tr>
+    </tbody>
+  </table>
+
+  <div class="split blocks">
+    <div>
+      <h3>Whole blocks</h3>
+      <p>These steps are not equal work. anvil recovers senders when transactions arrive, and keeps state in memory. Beth reuses the senders its pool has recovered, recovers the others, and syncs the disk once a block.</p>
+      <p>Contract-heavy blocks and large states have not been compared with another client.</p>
+    </div>
+    <table>
+      <caption>One block of 2,000 transfers, lower is faster</caption>
+      <thead><tr><th scope="col">Step</th><th scope="col">Time</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Beth builds it</th><td>4.1 ms</td></tr>
+        <tr><th scope="row">Beth checks it, transactions known</th><td>6.7 ms</td></tr>
+        <tr><th scope="row">Beth checks it, nothing known</th><td>11.3 ms</td></tr>
+        <tr><th scope="row">Beth writes it to disk</th><td>7.1 ms</td></tr>
+        <tr><th scope="row">anvil mines it</th><td>9.0 ms</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The README has <a href="https://github.com/rade-nugroho/beth/blob/main/README.md#speed">the commands to repeat both measurements</a>.</p>
+</section>
+
+<section id="design">
+  <h2>A function’s type shows what it can touch</h2>
+  <p><a href="https://github.com/rade-nugroho/beth/blob/main/pkg/beth-evm/transaction.blood">This function</a> runs one transaction. Its last line names the only service it can reach and the way it can fail.</p>
+  <pre class="excerpt"><code><span>pub fn Machine.apply(mut m: Machine, env: BlockEnv, tx: beth.primitives.Transaction, from: beth.primitives.Address, <i>gas_available: u64)</i></span>
+<span>    -&gt; Result&lt;Applied, Invalid&gt; <mark>needs { beth.db.Store }</mark> <mark>fails { beth.db.Error }</mark></span></code></pre>
+  <dl class="notes">
+    <div>
+      <dt>One way to reach state</dt>
+      <dd><code>needs</code> names the store. Tests supply one in memory, the node supplies one on disk, and the code between stays the same.</dd>
+    </div>
+    <div>
+      <dt>Errors kept apart</dt>
+      <dd>An unreadable database is a failure, listed after <code>fails</code>. An invalid transaction is an ordinary result, so a disk error never passes for a bad transaction.</dd>
+    </div>
+    <div>
+      <dt>No access by default</dt>
+      <dd>Every library package except the disk store declares <code>caps: []</code>. The compiler refuses it files, sockets, clocks and randomness.</dd>
+    </div>
+  </dl>
+  <div class="group">
+    <h3>Memory safety</h3>
+    <p>Beth has no garbage collector and no C code. The unit tests pass under AddressSanitizer, UBSan and Blood’s guard pages. A live two-node chain runs clean under AddressSanitizer, and <code>leaks</code> finds nothing after 30 full blocks.</p>
+  </div>
+</section>
+
+<section id="limits">
+  <h2>Limits</h2>
+  <div class="limits">
+    <div>
+      <h3>Safety</h3>
+      <dl>
+        <dt>No independent audit</dt><dd>Nobody outside the project has audited Beth. That includes its cryptography, and Blood’s own is unaudited too.</dd>
+        <dt>Sync without a head trusts its peer</dt><dd><code>beth sync</code> checks every block, but only <code>--head</code> or a consensus client decides which chain is the right one.</dd>
+        <dt>Signing is constant time in software only</dt><dd>Blood cannot set the CPU’s own timing mode. This affects the node’s devp2p key; Beth holds no account keys.</dd>
+      </dl>
+    </div>
+    <div>
+      <h3>Network</h3>
+      <dl>
+        <dt>No mainnet sync</dt><dd>There is no peer discovery and no snap sync. Beth follows a chain from a post-merge genesis, with peers you name.</dd>
+        <dt>No consensus client yet</dt><dd>The Engine API passes the official tests, but Beth has not run with a client such as Lighthouse.</dd>
+        <dt>Bounded concurrency</dt><dd>Four public requests run at once and 25 peers are served.</dd>
+      </dl>
+    </div>
+    <div>
+      <h3>Features</h3>
+      <dl>
+        <dt>Blobs in memory only</dt><dd>The pool keeps up to 128 MiB of them, and a restart loses them.</dd>
+        <dt>No transaction gossip</dt><dd>Transactions arrive through <code>eth_sendRawTransaction</code>.</dd>
+        <dt>Old states are dropped</dt><dd>The last 1,024 stay readable by default. Blocks and receipts are kept for good.</dd>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section id="contribute">
+  <h2>Contribute</h2>
+  <p>Anyone can contribute code, tests, bug reports or reviews. If you want something to work on, start with the <a href="#limits">limits</a>.</p>
+  <dl class="notes">
+    <div><dt>Bugs</dt><dd><a href="https://github.com/rade-nugroho/beth/issues">Open an issue</a> with the smallest input that shows it.</dd></div>
+    <div><dt>Code</dt><dd>Read the <a href="https://github.com/rade-nugroho/beth/blob/main/README.md#contributing">contributing rules</a> before you open a pull request.</dd></div>
+    <div><dt>Security problems</dt><dd>Do not open an issue. Follow the <a href="https://github.com/rade-nugroho/beth/blob/main/SECURITY.md">security policy</a>.</dd></div>
+  </dl>
+</section>
+
+</main>
+
+<footer>
+  <img src="beth-logo-red.svg" alt="Beth" width="129" height="48">
+  <ul>
+    <li><a href="https://github.com/rade-nugroho/beth">Source on GitHub</a></li>
+    <li><a href="https://github.com/rade-nugroho/beth/blob/main/README.md">README</a></li>
+    <li><a href="https://github.com/rade-nugroho/beth/blob/main/SECURITY.md">Security policy</a></li>
+    <li><a href="https://github.com/rade-nugroho/beth/blob/main/LICENSE">MIT license</a></li>
+  </ul>
+  <p><strong>Beth is experimental. Do not put real funds behind it.</strong></p>
+  <p>Beth is an independent project. The Blood, Ethereum and Foundry projects do not endorse it.</p>
+</footer>
+
+<p class="sr" role="status" id="status"></p>
+
+<script>
+// Copy buttons. Without JavaScript or clipboard access there is no button, and the text can be selected.
+if (navigator.clipboard) for (const cmd of document.querySelectorAll('.cmd')) {
+  const button = document.createElement('button')
+  const status = document.getElementById('status')
+  let timer
+  button.type = 'button'
+  button.textContent = 'Copy'
+  button.setAttribute('aria-label', 'Copy command')
+  button.onclick = async () => {
+    let result = 'Copied'
+    try { await navigator.clipboard.writeText(cmd.querySelector('code').textContent) }
+    catch { result = 'Not copied' }
+    button.textContent = status.textContent = result
+    clearTimeout(timer)
+    timer = setTimeout(() => { button.textContent = 'Copy'; status.textContent = '' }, 2000)
+  }
+  cmd.append(button)
+}
+
+// Benchmark column: Beth's difference from revm, drawn on one scale either side of zero.
+{
+  const table = document.getElementById('bench')
+  const rows = [...table.tBodies[0].rows].map(row => {
+    const [beth, revm] = [...row.cells].slice(1).map(cell => Number(cell.textContent.replaceAll(',', '')))
+    return { row, diff: (beth / revm - 1) * 100 }
+  })
+  const low = Math.min(0, ...rows.map(r => r.diff))
+  const span = Math.max(0, ...rows.map(r => r.diff)) - low || 1
+  const head = table.tHead.rows[0].appendChild(document.createElement('th'))
+  head.scope = 'col'
+  head.textContent = 'Beth against revm'
+  for (const { row, diff } of rows) {
+    const cell = row.insertCell()
+    const label = cell.appendChild(document.createElement('span'))
+    const percent = Math.abs(Math.round(diff))
+    label.textContent = percent ? `${percent}% ${diff < 0 ? 'slower' : 'faster'}` : 'same'
+    const track = cell.appendChild(document.createElement('span'))
+    track.className = 'track'
+    track.style.setProperty('--zero', `${-low / span * 100}%`)
+    const bar = track.appendChild(document.createElement('span'))
+    bar.className = diff < 0 ? 'bar slower' : 'bar'
+    bar.style.left = `${(Math.min(0, diff) - low) / span * 100}%`
+    bar.style.width = `${Math.abs(diff) / span * 100}%`
+  }
+}
+</script>
+</body>
+</html>
