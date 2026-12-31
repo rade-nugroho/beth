@@ -19,10 +19,16 @@ pub struct NodeArgs {
     datadir: str,
     @cli.Command(help: "Port for JSON-RPC and the Engine API, on 127.0.0.1", default: "8545")
     http_port: u64,
-    @cli.Command(help: "Port for devp2p peers, on every address; 0 turns it off", default: "0")
+    @cli.Command(help: "Port for devp2p peers, TCP and UDP, on every address; 0 turns both off", default: "0")
     p2p_port: u64,
     @cli.Command(help: "Peer to fetch missing blocks from: enode://KEY@IP:PORT; may be repeated")
     peer: Vec<str>,
+    @cli.Command(help: "Node to start looking for peers from, instead of the built-in ones: enode://KEY@IP:PORT or enr:RECORD; may be repeated")
+    bootnode: Vec<str>,
+    @cli.Command(help: "Whether to look for peers, on or off; without a bootnode for the chain it stays off", default: "on")
+    discovery: str,
+    @cli.Command(help: "IPv4 address at which others reach this node, to tell them", default: "")
+    external_ip: str,
     @cli.Command(help: "File with the 32-byte hex secret shared with the consensus client", default: "")
     jwt_secret: str,
     @cli.Command(help: "Recent blocks whose state stays readable; 0 keeps every state", default: "1024")
@@ -49,7 +55,7 @@ priv const USAGE: str = """
     usage:
       beth init --genesis FILE [--datadir DIR]     write the genesis block and print its hash
       beth node --genesis FILE [--datadir DIR] [--http-port N] [--p2p-port N] [--peer ENODE]... [--jwt-secret FILE]
-                [--keep-states N]
+                [--bootnode ENODE_OR_ENR]... [--discovery on|off] [--external-ip IP] [--keep-states N]
                                                   serve JSON-RPC, the Engine API and peers
       beth sync --genesis FILE [--datadir DIR] --peer ENODE [--head HASH] [--keep-states N]
                                                   copy and verify a peer's chain, then exit
@@ -154,6 +160,13 @@ priv fn run_node(a: NodeArgs)
     let peers: Vec<Enode> = []
     if a.peer.len() > MAX_GUESTS { fail Problem { text: "at most $MAX_GUESTS --peer options" } }
     for p in a.peer { peers.push(parse_enode(p)?) }
+    let external: Option<u32> = if a.external_ip.is_empty() { .None } else {
+        let ip = std.sys.IpAddr.parse(a.external_ip) catch { _ => fail Problem { text: "--external-ip must be an IPv4 address" } }
+        let .V4(v4) = ip else { fail Problem { text: "--external-ip must be an IPv4 address" } }
+        .Some(v4.addr)
+    }
+    if a.discovery != "on" && a.discovery != "off" { fail Problem { text: "--discovery must be on or off" } }
+    if p2p_port == 0 && !a.bootnode.is_empty() { fail Problem { text: "--bootnode needs --p2p-port" } }
     let node = Shared.new_mutex(if kept_states(a.keep_states)? is .Some(k) { beth.rpc.Node.pruned(g.config, key, k) } else { beth.rpc.Node.new(g.config, key) })
     defer Shared.release_mutex(move node)
     let urgent = Shared.new_atomic<u64>(0)
@@ -161,11 +174,21 @@ priv fn run_node(a: NodeArgs)
     let id = beth.net.Identity { secret, client: beth.rpc.VERSION.clone(), config: g.config.clone() }
     let public = beth.crypto.public_key(secret) catch { _ => fail Problem { text: "nodekey is not a valid key" } }
     provide { beth.db.disk.Disk(dir) } {
-        say("genesis ${open_chain(bytes, g, key)?.hex()}")
+        let genesis = open_chain(bytes, g, key)?
+        say("genesis ${genesis.hex()}")
+        let boot = boot_nodes(a.bootnode, genesis)?
         say("json-rpc http://127.0.0.1:$http_port (engine api secret: $jwt_path)")
-        if p2p_port != 0 { say("enode://${std.enc.hex_str(public.bytes)}@127.0.0.1:$p2p_port") }
+        if p2p_port != 0 { say("enode://${std.enc.hex_str(public.bytes)}@${if a.external_ip.is_empty() { "127.0.0.1" } else { a.external_ip.clone() }}:$p2p_port") }
+        // A private chain has no bootnodes, so its nodes never send a packet that nobody asked for.
+        let search: Option<beth.net.Settings> = if p2p_port == 0 || a.discovery == "off" || boot.is_empty() { .None } else {
+            say("looking for peers from ${boot.len()} bootnodes, on UDP port $p2p_port")
+            .Some(beth.net.Settings {
+                secret, config: g.config.clone(), genesis, genesis_time: g.header.timestamp, external, port: p2p_port, boot
+                seed: entropy()?.nonce, key
+            })
+        }
         // Either server failing stops the other.
-        let _ = all { serve_peers(node, urgent, id, p2p_port, peers)?, serve_rpc(node, urgent, jwt, http_port)? }
+        let _ = all { serve_peers(node, urgent, id, p2p_port, peers, search)?, serve_rpc(node, urgent, jwt, http_port)? }
     }
 }
 
@@ -179,13 +202,8 @@ priv fn kept_states(n: u64) -> Option<u64> fails { Problem } {
 priv struct Enode { key: beth.crypto.PublicKey, addr: std.sys.SocketAddr }
 
 priv fn parse_enode(s: str) -> Enode fails { Problem } {
-    let bad = Problem { text: "--peer must look like enode://<128 hex digits>@<ip>:<port>" }
-    if !s.starts_with("enode://") || s.len() < 138 || s.byte(136) != '@' { fail bad }
-    let raw = std.enc.hex_decode_vec(s[8..136]) catch { _ => fail bad }
-    let k: [u8; 64] = [0; 64]
-    for i in 0..64 { k[i] = raw[i] }
-    let end = s.find("?") ?? s.len()
-    Enode { key: beth.crypto.PublicKey { bytes: k }, addr: std.sys.SocketAddr.parse(s[137..end]) catch { _ => fail bad } }
+    let (key, addr, _) = beth.net.parse_enode(s) catch { _ => fail Problem { text: "--peer must look like enode://<128 hex digits>@<ip>:<port>" } }
+    Enode { key, addr }
 }
 
 priv fn run_sync(a: SyncArgs) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Problem, beth.db.Error, beth.net.Error } {

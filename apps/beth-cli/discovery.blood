@@ -1,0 +1,79 @@
+namespace beth.cli
+
+// The UDP socket under node discovery, on the same port as devp2p's TCP one, and the way from a node that
+// was found to a session with it.
+
+/// Sessions this node opens itself, those with named peers included.
+priv const OUTGOING: u64 = 16
+/// Datagrams read before anything else gets a turn.
+priv const DATAGRAMS_AT_ONCE: u64 = 64
+/// Largest datagram taken from the socket. Discovery refuses most of that; reading it whole gets it out of the way.
+priv const MAX_DATAGRAM: u64 = 65536
+/// How often the log says how discovery stands, at most.
+priv const REPORT_EVERY: u64 = 10 * SECOND
+
+priv fn millis_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv layer Udp(fd: view std.os.Fd): beth.net.Datagrams needs { std.sys.Net, std.sys.Clock } {
+    fn send(ip: u32, port: u16, packet: [u8]) {
+        // A datagram that cannot be sent now is one that was lost.
+        let _ = std.sys.Net.send_to(fd, .V4 { ip: std.sys.Ipv4Addr { addr: ip }, port }, packet) ?? 0
+    }
+    fn now() -> u64 { millis_now() }
+    fn unix() -> u64 { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+}
+
+/// Nodes to start from: those given, or else the known ones of the chain.
+priv fn boot_nodes(given: Vec<str>, genesis: beth.primitives.B256) -> Vec<beth.net.Node> fails { Problem } {
+    let out: Vec<beth.net.Node> = []
+    for s in if given.is_empty() { beth.net.bootnodes(genesis) } else { given.clone() } {
+        out.push(beth.net.parse_node(s) catch { _ => fail Problem { text: "--bootnode must be enode://KEY@IPV4:PORT or an enr: record with an IPv4 address and a UDP port" } })
+    }
+    out
+}
+
+/// Runs discovery on `fd` and hands the nodes it finds to `dialer`.
+priv fn discover(settings: beth.net.Settings, fd: view std.os.Fd, dialer: view Shared<Mutex<beth.net.Dialer>>, slots: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, beth.db.Store } fails { Problem }
+{
+    provide { Udp(fd) } {
+        let d = beth.net.Discovery.new(settings.clone()) catch { _ => fail Problem { text: "nodekey is not a valid key" } }
+        let buf = std.bytes.Bytes.new()
+        let follow_at: u64 = 0
+        let report_at: u64 = 0
+        let reported: Option<beth.net.Census> = .None
+        while !std.tasks.scope_cancelled() {
+            let now = std.sys.Clock.now()
+            if now >= follow_at {
+                // An unreadable store is for others to report; the last known head serves until then.
+                if (try { beth.net.chain_tip()? }) is .Ok(tip) { d.follow(tip.time) }
+                follow_at = now + 5 * SECOND
+            }
+            let pause = if d.is_waiting() { SECOND / 20 } else { SECOND / 5 }
+            let ready = is_ready(fd, .of(.Readable), now + pause) catch { _ => {
+                std.sys.Clock.sleep(std.time.millis(100))
+                false
+            } }
+            if ready {
+                for _ in 0..DATAGRAMS_AT_ONCE {
+                    buf.clear()
+                    let got = std.sys.Net.recv_from(fd, mut buf, MAX_DATAGRAM) catch { _ => break }
+                    // Anyone can send anything, so a refusal is not worth a line in the log.
+                    if got.addr is .V4 { ip, port } { d.receive(ip.addr, port, buf) catch { _refused => {} } }
+                }
+            }
+            d.tick()
+            let found = d.take_found()
+            d.hungry = Shared.with_mutex(dialer) { mut x =>
+                for n in found { x.offer(n, millis_now()) }
+                x.is_short(slots, millis_now())
+            }
+            let census = d.census()
+            if now >= report_at && reported != .Some(census) {
+                say("discovery: ${census.table} nodes in the table; of ${census.answered} that answered, ${census.fitting} are on this chain")
+                reported = .Some(census)
+                report_at = now + REPORT_EVERY
+            }
+        }
+    }
+}

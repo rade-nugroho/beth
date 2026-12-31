@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Runs real nodes on 127.0.0.1 and checks how they behave together. Prints one line per check.
 
-usage: live.py BETH [CHECK...] [--dir DIR] [--ports 19200]     checks: reads guests follow pull
+usage: live.py BETH [CHECK...] [--dir DIR] [--ports 19200]     checks: reads guests follow pull discover
 """
-import argparse, base64, hashlib, hmac, http.client, json, pathlib, shutil, socket, subprocess, tempfile, threading, time
+import argparse, base64, hashlib, hmac, http.client, json, pathlib, random, re, shutil, socket, subprocess, tempfile, threading, time
+
+import discv4
 
 ap = argparse.ArgumentParser()
 ap.add_argument("beth")
-ap.add_argument("checks", nargs="*", default=["reads", "guests", "follow", "pull"])
+ap.add_argument("checks", nargs="*", default=["reads", "guests", "follow", "pull", "discover"])
 ap.add_argument("--dir")
 ap.add_argument("--ports", type=int, default=19200)
 args = ap.parse_args()
@@ -25,10 +27,10 @@ def b64(b):
 class Node:
     """A `beth node` process and a keep-alive connection to it."""
 
-    def __init__(self, name, slot, peers=(), listen=True):
+    def __init__(self, name, slot, peers=(), listen=True, more=()):
         self.dir, self.port, self.p2p = root / name, args.ports + 2 * slot, args.ports + 2 * slot + 1 if listen else 0
         self.command = [args.beth, "node", "--genesis", genesis, "--datadir", self.dir, "--http-port", str(self.port),
-                        "--p2p-port", str(self.p2p)] + [x for p in peers for x in ("--peer", p)]
+                        "--p2p-port", str(self.p2p)] + [x for p in peers for x in ("--peer", p)] + list(more)
         self.log = root / f"{name}.log"
         self.start()
 
@@ -254,10 +256,91 @@ def pull():
     p.stop()
 
 
+def has_udp(port):
+    """Whether something on this machine listens for datagrams at `port`."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.bind(("0.0.0.0", port))
+        except OSError:
+            return True
+    return False
+
+
+def discover():
+    """Nodes that know one other find the rest, sync from them, shrug off abuse and forget those that vanish."""
+    seed = Node("seed", 0)
+    check(not has_udp(seed.p2p), "without a bootnode, a node opens no UDP port")
+    seed.stop()
+    seed.command += ["--bootnode", seed.enode]
+    seed.start()
+    ring = [seed] + [Node(f"node{i}", i, more=["--bootnode", seed.enode]) for i in range(1, 12)]
+    began = time.time()
+    met = lambda n: set(re.findall(r"connected to \S+ at (\S+)", n.log.read_text()))
+    table = lambda n: int((re.findall(r"discovery: (\d+) nodes in the table", n.log.read_text()) or [0])[-1])
+    wait(lambda: all(len(met(n)) == 11 for n in ring), 60, "twelve nodes find each other")
+    check(True, f"twelve nodes that knew one have sessions with all the others after {time.time() - began:.1f} s")
+    want = ring[3].extend(200)[-1]
+    ring[7].choose(want)
+    wait(lambda: ring[7].choose(want)["payloadStatus"]["status"] == "VALID", 30, "a chain comes from peers that were found")
+    check(ring[7].head()["hash"] == want, "one of them copied a chain from peers nobody named")
+
+    s, port = discv4.Speaker(), seed.p2p
+    find, enr = s.seal(discv4.FIND, [s.key, s.soon()]), s.seal(discv4.ENR_REQUEST, [s.soon()])
+    for p in (find, enr) * 20:
+        s.send(port, p)
+    check(s.hear(1) == [], "a node that has proven nothing gets no answer to its questions")
+    ping = s.ping(port)
+    for _ in range(50):
+        s.send(port, ping)
+    got = s.hear(1)
+    check([p[97] for p in got] == [discv4.PONG, discv4.PING] and discv4.unrlp(got[0][98:])[0][1] == ping[:32],
+          f"one ping sent 50 times brings one pong and one ping: {sum(map(len, got))} bytes for {50 * len(ping)}")
+    flood = [s.ping(port) for _ in range(600)]
+    for p in flood:
+        s.send(port, p)
+    got = s.hear(1.5)
+    sent, back = sum(map(len, flood)), sum(map(len, got))
+    check(0 < len(got) <= 620 and back < 1.5 * sent, f"600 forged pings bring {len(got)} packets, {back / sent:.2f} times what was sent")
+    rng = random.Random(7)
+    for i in range(20000):
+        base = rng.choice((ping, find, enr))
+        junk = rng.randbytes(rng.choice((0, 1, 97, 98, 99, 500, 1280, 1281, 5000))) if i % 2 else bytearray(base)
+        if not i % 2:
+            junk[rng.randrange(len(junk))] ^= 1 << rng.randrange(8)
+            junk = junk[:32] + junk[32:rng.randrange(33, len(junk) + 1)]
+            junk = discv4.keccak(bytes(junk[32:])) + junk[32:] if i % 50 == 0 else junk
+        s.send(port, bytes(junk))
+        if i % 200 == 0:
+            time.sleep(0.005)
+    s.hear(1)
+    # The proof: a ping of theirs, answered. Then questions are answered too.
+    s.send(port, s.ping(port))
+    got = s.hear(1)
+    theirs = next(p for p in got if p[97] == discv4.PING)
+    s.send(port, s.pong(port, theirs))
+    time.sleep(0.2)
+    s.send(port, s.seal(discv4.FIND, [s.key, s.soon()]))
+    s.send(port, s.seal(discv4.ENR_REQUEST, [s.soon(), b"extra"]))
+    got = s.hear(1)
+    told = [n for p in got if p[97] == discv4.NEIGHBORS for n in discv4.unrlp(p[98:])[0][0]]
+    record = [discv4.unrlp(p[98:])[0][1] for p in got if p[97] == discv4.ENR_RESPONSE]
+    check({int.from_bytes(n[1], "big") for n in told} == {n.p2p for n in ring[1:]}, f"after the flood and 20,000 damaged packets, one that answered is told the {len(told)} others")
+    check(len(record) == 1 and b"eth" in record[0], "and gets the node's record")
+    check(all(n.process.poll() is None for n in ring) and seed.head(), "all twelve nodes still run")
+
+    for n in ring[8:]:
+        n.stop()
+    gone = time.time()
+    wait(lambda: all(table(n) == 7 for n in ring[:8]), 150, "nodes that vanished leave the table")
+    check(True, f"the four that were stopped are out of every table after {time.time() - gone:.0f} s")
+    for n in ring[:8]:
+        n.stop()
+
+
 try:
     for name in args.checks:
         began = time.time()
-        {"reads": reads, "guests": guests, "follow": follow, "pull": pull}[name]()
+        {"reads": reads, "guests": guests, "follow": follow, "pull": pull, "discover": discover}[name]()
         print(f"{name}: {time.time() - began:.0f} s", flush=True)
 finally:
     for x in list(nodes):
