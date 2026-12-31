@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="8 0 172 64" role="img" aria-labelledby="title">
+  <title id="title">Beth</title>
+  <style>
+    .word { fill: #1f2328 }
+    @media (prefers-color-scheme: dark) { .word { fill: #f0f6fc } }
+  </style>
+  <path fill="#dc1f3a" d="M32 2 54 35V46L40 60H31V52L43 40 31 28V4Z"/>
+  <path fill="#ff5a68" d="M32 2V29L29 26 23 32 31 40 23 48 29 54 32 51V60H24L10 46V35Z"/>
+  <g class="word" fill-rule="evenodd">
+    <path d="M72 18H91L97 24V31.500L93.500 35.500 99 41V48L93 54H72ZM80 25V32H88L89.500 30.500V26.500L88 25ZM80 39V47H89.500L91 45.500V40.500L89.500 39Z"/>
+    <path d="M110 28H121L127 34V44H112V45.500L113.500 47H125V54H110L104 48V34ZM112 38.500H119V36.500L117.500 35H113.500L112 36.500Z"/>
+    <path d="M135 20H143V28H149V35H143V45.500L144.500 47H149V54H141L135 48V35H131V28H135Z"/>
+    <path d="M154 18H162V28H172L178 34V54H170V36.500L168.500 35H162V54H154Z"/>
+  </g>
+</svg>

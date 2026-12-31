@@ -5,9 +5,15 @@ It was produced by Claude (Opus 4.8) reading the code and writing/running target
 tests. It can miss issues an independent audit would find, and its "confirmed"
 findings should still be re-checked by a human before relying on them.
 
+> **What this covers.** The review was made on 1 January 2027, before the following were added, and says
+> nothing about them: the Amsterdam fork, parallel block import, state pruning, blob transactions and KZG
+> cell proofs, concurrent RPC and peer fetching, constant-time signing, and the faster interpreter. Line
+> numbers refer to the code as it was then. Calls to precompiles no longer copy their input either; see
+> `pkg/beth-evm/call_tests.blood`.
+
 ## Scope and commit state
 
-- Target: `/Users/macbook/BEX` — the Beth execution client (Blood 0.0.28), forks
+- Target: this repository — the Beth execution client (Blood 0.0.28), forks
   Paris → Osaka, ~10.9k lines of Blood across `pkg/`, `apps/`, `tests/`.
 - Commit state: **nothing is committed** beyond the single `Initial commit`
   (`81643af`); the entire source tree is uncommitted working state. The review is
@@ -25,7 +31,7 @@ findings should still be re-checked by a human before relying on them.
    reader/decoders (beth-rlp); secp256k1 recovery / low-s (beth-crypto); the
    transaction pool (beth-rpc).
 2. Worked against a copy of the tree
-   (`/private/tmp/claude-501/s/568874971538/scratchpad/review-48/`, verified
+   (kept outside this repository, verified
    byte-identical to the original for every file cited here except the one cosmetic
    `world.blood` edit noted above). Toolchain `blood 0.0.28 (#43475fb3)`.
 3. Wrote and ran targeted tests driving the private `execute`/`World`/`Pool` APIs
@@ -49,7 +55,7 @@ findings should still be re-checked by a human before relying on them.
 - **Full workspace unit suite** (`blood test`): **87 passed, 0 failed**, including the
   9 tests added by this review.
 - Tests added by this review (kept in the copy, not in the real tree):
-  - `/private/tmp/claude-501/s/568874971538/scratchpad/review-48/pkg/beth-evm/review_tests.blood`
+  - `review copy: pkg/beth-evm/review_tests.blood`
     - `AMP call input copy N=0/50000/100000/200000` — input-copy amplification (Finding 1).
     - `determinism: block hash, state root and gas are independent of the SipHash key`
       — builds + imports the same block under 5 different SipHash keys; block hash,
@@ -59,7 +65,7 @@ findings should still be re-checked by a human before relying on them.
     - `ROBUST decoders never trap on random or near-valid bytes` — 40,000 hostile
       byte strings through `decode_tx`/`decode_header`/`decode_block`/`decode_receipt`;
       all return catchable errors, none traps.
-  - `/private/tmp/claude-501/s/568874971538/scratchpad/review-48/pkg/beth-rpc/review_tests.blood`
+  - `review copy: pkg/beth-rpc/review_tests.blood`
     - `POOL one sender cannot displace another sender's transaction at the same nonce`.
 
 ## Confirmed findings
