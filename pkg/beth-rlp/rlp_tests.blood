@@ -1,0 +1,138 @@
+namespace beth.rlp
+
+priv fn enc(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    put_bytes(mut out, b)
+    beth.primitives.to_hex(out)
+}
+
+priv fn reads(hex: str) -> Result<u64, Error> {
+    let b = beth.primitives.from_hex(hex) ?? []
+    let r = Reader.new(b)
+    try { r.bytes()?.len() }
+}
+
+test "strings from the RLP specification" {
+    assert enc(b"dog") == "0x83646f67"
+    assert enc(b"") == "0x80"
+    assert enc(b"\x00") == "0x00"
+    assert enc(b"\x7f") == "0x7f"
+    let lorem = "Lorem ipsum dolor sit amet, consectetur adipisicing elit"
+    assert enc(std.bytes.of_str(lorem)).starts_with("0xb8384c6f72656d")
+}
+
+test "integers have no leading zeros" {
+    let out: Vec<u8> = []
+    put_u64(mut out, 0)
+    put_u64(mut out, 15)
+    put_u64(mut out, 1024)
+    wrap_list(mut out, 0)
+    assert beth.primitives.to_hex(out) == "0xc5800f820400"
+    let top = Reader.new(out)
+    let r = top.list()?
+    assert r.u64()? == 0 && r.u64()? == 15 && r.u64()? == 1024
+    r.finish()?
+}
+
+test "long lists round-trip" {
+    let out: Vec<u8> = [0xaa]
+    for i in 0..300 { put_u64(mut out, i) }
+    wrap_list(mut out, 1)
+    assert out[0] == 0xaa && out[1] == 0xf9
+    let top = Reader.new(out.view_of()[1..])
+    let r = top.list()?
+    for i in 0..300 { assert r.u64()? == i }
+    r.finish()?
+}
+
+test "non-canonical and truncated input is refused" {
+    assert reads("0x8100") is .Err(.NonCanonical)
+    assert reads("0xb80100") is .Err(.NonCanonical)
+    assert reads("0xb90038") is .Err(.NonCanonical)
+    assert reads("0x83646f") is .Err(.Truncated)
+    assert reads("0xbfffffffffffffffff") is .Err(.Truncated)
+    assert reads("0xc0") is .Err(.ExpectedBytes)
+    assert reads("0x") is .Err(.Truncated)
+}
+
+// EIP-155's worked example.
+test "a legacy transaction decodes, re-encodes and hashes as signed" {
+    let raw = beth.primitives.from_hex("0xf86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83")?
+    let tx = decode_tx(raw)?
+    assert tx.nonce == 9 && tx.gas_limit == 21000 && tx.chain_id == .Some(1) && tx.y_parity == 0
+    assert signing_hash(tx).hex() == "0xdaf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53"
+    assert encode_tx(tx) == raw
+}
+
+test "a header keeps its optional fields" {
+    let z = beth.primitives.B256.ZERO
+    let h = beth.primitives.Header {
+        parent_hash: z, ommers_hash: z, beneficiary: beth.primitives.Address.ZERO, state_root: z,
+        transactions_root: z, receipts_root: z, bloom: Vec.filled(256, 0), difficulty: uint.U256.ZERO,
+        number: 7, gas_limit: 30_000_000, gas_used: 0, timestamp: 12, extra_data: b"beth",
+        prev_randao: z, nonce: [0; 8], base_fee: uint.U256.from_u64(7),
+        withdrawals_root: .Some(z), blob_gas_used: .Some(0), excess_blob_gas: .Some(131072),
+    }
+    let back = decode_header(encode_header(h))?
+    assert back.number == 7 && back.excess_blob_gas == .Some(131072) && back.parent_beacon_root is .None
+    assert header_hash(back) == header_hash(h)
+}
+
+priv fn survives(src: Vec<u8>) -> u64 {
+    let accepted: u64 = 0
+    if (try { decode_tx(src)? }) is .Ok(_) { accepted += 1 }
+    if (try { decode_block(src)? }) is .Ok(_) { accepted += 1 }
+    if (try { decode_receipt(src)? }) is .Ok(_) { accepted += 1 }
+    accepted
+}
+
+test "a legacy transaction must sit in a block as a list, not inside a string" {
+    let raw = beth.primitives.from_hex("0xf86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83")?
+    let h = beth.primitives.Header {
+        parent_hash: beth.primitives.B256.ZERO, ommers_hash: beth.primitives.B256.ZERO, beneficiary: beth.primitives.Address.ZERO
+        state_root: beth.primitives.B256.ZERO, transactions_root: beth.primitives.B256.ZERO, receipts_root: beth.primitives.B256.ZERO
+        bloom: [], difficulty: uint.U256.ZERO, number: 0, gas_limit: 0, gas_used: 0, timestamp: 0, extra_data: []
+        prev_randao: beth.primitives.B256.ZERO, nonce: [0; 8], base_fee: uint.U256.ZERO
+    }
+    for wrapped in [false, true] {
+        let body: Vec<u8> = []
+        if wrapped { put_bytes(mut body, raw) } else { body.push_bytes(raw) }
+        wrap_list(mut body, 0)
+        body.push(0xc0)
+        wrap_list(mut body, 0)
+        assert (try { decode_body(h, body)? }) is .Ok(_) != wrapped
+    }
+}
+
+// A trap would stop the whole node, so malformed input must always come back as an `Error`.
+test "decoders return on every one-byte corruption and every truncation" {
+    let z = beth.primitives.B256.ZERO
+    let to = beth.primitives.Address.ZERO
+    let one = uint.U256.ONE
+    let tx = beth.primitives.Transaction {
+        ty: 4, chain_id: .Some(1), nonce: 3, max_fee: one, priority_fee: one, gas_limit: 21000, to: .Some(to), value: one, data: b"\x01\x02"
+        access_list: [beth.primitives.AccessItem { address: to, keys: [one] }], max_blob_fee: one, blob_hashes: []
+        authorizations: [beth.primitives.Authorization { chain_id: one, address: to, nonce: 1, y_parity: 1, r: one, s: one }]
+        y_parity: 1, r: one, s: one
+    }
+    let block = beth.primitives.Block {
+        header: beth.primitives.Header {
+            parent_hash: z, ommers_hash: z, beneficiary: to, state_root: z, transactions_root: z, receipts_root: z
+            bloom: Vec.filled(256, 0), difficulty: one, number: 1, gas_limit: 1, gas_used: 0, timestamp: 1, extra_data: []
+            prev_randao: z, nonce: [0; 8], base_fee: one, withdrawals_root: .Some(z)
+        }
+        transactions: [tx.clone()]
+        withdrawals: .Some([beth.primitives.Withdrawal { index: 1, validator: 2, address: to, gwei: 3 }])
+    }
+    for good in [encode_tx(tx), encode_block(block)] {
+        assert survives(good) == 1
+        for i in 0..good.len() {
+            for v in [0u8, 0x7f, 0x80, 0xb7, 0xb8, 0xbf, 0xc0, 0xf7, 0xf8, 0xff] {
+                let bad = good.clone()
+                bad[i] = v
+                assert survives(bad) <= 1
+            }
+            assert survives(good.slice(0, i)) == 0
+        }
+    }
+}

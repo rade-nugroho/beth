@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Runs real nodes on 127.0.0.1 and checks how they behave together. Prints one line per check.
+
+usage: live.py BETH [CHECK...] [--dir DIR] [--ports 19200]     checks: reads guests follow pull
+"""
+import argparse, base64, hashlib, hmac, http.client, json, pathlib, shutil, socket, subprocess, tempfile, threading, time
+
+ap = argparse.ArgumentParser()
+ap.add_argument("beth")
+ap.add_argument("checks", nargs="*", default=["reads", "guests", "follow", "pull"])
+ap.add_argument("--dir")
+ap.add_argument("--ports", type=int, default=19200)
+args = ap.parse_args()
+root = pathlib.Path(args.dir or tempfile.mkdtemp(prefix="beth-live-")).resolve()
+root.mkdir(parents=True, exist_ok=True)
+genesis = pathlib.Path(__file__).with_name("genesis.json")
+ZERO = "0x" + "00" * 32
+nodes = []
+
+
+def b64(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=")
+
+
+class Node:
+    """A `beth node` process and a keep-alive connection to it."""
+
+    def __init__(self, name, slot, peers=(), listen=True):
+        self.dir, self.port, self.p2p = root / name, args.ports + 2 * slot, args.ports + 2 * slot + 1 if listen else 0
+        self.command = [args.beth, "node", "--genesis", genesis, "--datadir", self.dir, "--http-port", str(self.port),
+                        "--p2p-port", str(self.p2p)] + [x for p in peers for x in ("--peer", p)]
+        self.log = root / f"{name}.log"
+        self.start()
+
+    def start(self):
+        before = self.log.stat().st_size if self.log.exists() else 0
+        self.process = subprocess.Popen(self.command, stdout=open(self.log, "a"), stderr=subprocess.STDOUT)
+        nodes.append(self)
+        wait(lambda: "json-rpc" in self.log.read_text()[before:], 10, f"{self.dir.name} starts")
+        self.enode = next((l for l in self.log.read_text().splitlines() if l.startswith("enode://")), None)
+        self.secret = bytes.fromhex((self.dir / "jwt.hex").read_text().strip().removeprefix("0x"))
+        self.wire = None
+        wait(self.answers, 10, f"{self.dir.name} answers")
+
+    def answers(self):
+        try:
+            return self.call("eth_chainId")
+        except OSError:
+            self.wire = None
+
+    def stop(self):
+        self.process.kill()
+        self.process.wait()
+        if self in nodes:
+            nodes.remove(self)
+
+    def post(self, body, engine=False, wire=None):
+        headers = {"Content-Type": "application/json"}
+        if engine:
+            signed = b64(b'{"alg":"HS256","typ":"JWT"}') + b"." + b64(json.dumps({"iat": int(time.time())}).encode())
+            headers["Authorization"] = "Bearer " + (signed + b"." + b64(hmac.new(self.secret, signed, hashlib.sha256).digest())).decode()
+        if wire is None:
+            self.wire = wire = self.wire or http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        wire.request("POST", "/", json.dumps(body), headers)
+        r = wire.getresponse()
+        return r.status, r.read()
+
+    def call(self, method, *params):
+        """Asks as the consensus client."""
+        status, body = self.post({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, True)
+        reply = json.loads(body) if status == 200 else {"error": status}
+        if "error" in reply:
+            raise SystemExit(f"{method}: {reply['error']}")
+        return reply["result"]
+
+    def choose(self, head, attributes=None):
+        return self.call("engine_forkchoiceUpdatedV3", {"headBlockHash": head, "safeBlockHash": ZERO, "finalizedBlockHash": ZERO}, attributes)
+
+    def head(self):
+        return self.call("eth_getBlockByNumber", "latest", False)
+
+    def extend(self, count, step=1):
+        """Builds blocks as a consensus client would, and returns their hashes."""
+        head, out = self.head(), []
+        parent, at = head["hash"], int(head["timestamp"], 16)
+        for i in range(count):
+            at += step
+            payout = [{"index": hex(i), "validatorIndex": "0x1", "address": "0x" + f"{i + 4096:040x}", "amount": "0x1"}]
+            job = self.choose(parent, {"timestamp": hex(at), "prevRandao": ZERO, "suggestedFeeRecipient": "0x" + "00" * 19 + "fe",
+                                       "withdrawals": payout, "parentBeaconBlockRoot": ZERO})["payloadId"]
+            built = self.call("engine_getPayloadV5", job)
+            status = self.call("engine_newPayloadV4", built["executionPayload"], [], ZERO, built["executionRequests"])
+            assert status["status"] == "VALID", status
+            parent = built["executionPayload"]["blockHash"]
+            out.append(parent)
+        self.choose(parent)
+        return out
+
+
+def wait(ready, seconds, what):
+    end = time.time() + seconds
+    while time.time() < end:
+        if ready():
+            return
+        time.sleep(0.05)
+    raise SystemExit(f"FAILED: {what} (not within {seconds} s); logs in {root}")
+
+
+def check(ok, what):
+    print(("ok: " if ok else "FAILED: ") + what, flush=True)
+    if not ok:
+        raise SystemExit(f"logs in {root}")
+
+
+def percentiles(ms):
+    ms = sorted(ms)
+    return f"median {ms[len(ms) // 2]:.1f} ms, worst {ms[-1]:.1f} ms of {len(ms)}"
+
+
+def reads():
+    """The Engine API answers while every reader is busy, and callers beyond the limit are told so."""
+    n = Node("reads", 0)
+    hashes = n.extend(50)
+    # ecrecover in a loop until the gas runs out, ten times over: seconds of work in one request.
+    burn = {"input": "0x"
+            "7fdaf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e535f52601b6020527f28ef61340bd939bc2195fe537567"
+            "866003e1a15d3c71ff63e1590620aa6362766040527f67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d8360"
+            "60525b"
+            + "5f5f60805f60015afa50" * 40 + "607056"}
+    batch = [{"jsonrpc": "2.0", "id": i, "method": "eth_call", "params": [burn, "latest"]} for i in range(10)]
+    single = time.time()
+    n.post(batch[:1])
+    single = time.time() - single
+
+    def timed(count):
+        out = []
+        for i in range(count):
+            start = time.time()
+            status = n.choose(hashes[-1 - i % 2])["payloadStatus"]["status"]
+            out.append((time.time() - start) * 1000)
+            assert status == "VALID"
+            time.sleep(0.01)
+        return out
+
+    idle = timed(200)
+    replies, spare = [], []
+
+    def ask(body, into):
+        wire = http.client.HTTPConnection("127.0.0.1", n.port, timeout=120)
+        into.append(n.post(body, wire=wire))
+
+    calls = [threading.Thread(target=ask, args=(batch, replies)) for _ in range(8)]
+    for t in calls:
+        t.start()
+    time.sleep(0.3)
+    busy = timed(200)
+    start = time.time()
+    built = n.extend(20)
+    pace = (time.time() - start) * 1000 / 20
+    going = sum(t.is_alive() for t in calls)
+    more = [threading.Thread(target=ask, args=(batch[:1], spare)) for _ in range(100)]
+    for t in more:
+        t.start()
+    for t in calls + more:
+        t.join()
+    refused = sum(status == 503 for status, _ in spare)
+    print(f"   one eth_call takes {single * 1000:.0f} ms; {going} of 8 batches of 10 were still running afterwards")
+    print(f"   forkchoiceUpdated idle: {percentiles(idle)}")
+    print(f"   forkchoiceUpdated busy: {percentiles(busy)}; a block built, delivered and chosen in {pace:.1f} ms")
+    check(going > 2 and max(busy) < 250, "forkchoiceUpdated is quick while long eth_calls run")
+    check(all(s == 200 for s, _ in replies) and refused >= 40, f"callers over the limit get an error ({refused} of 100)")
+    check(n.head()["hash"] == built[-1], "the head is the last one chosen")
+    n.stop()
+
+
+def guests():
+    """Ten peers are served at once, and peers that say nothing or too little are dropped."""
+    hub = Node("hub", 0)
+    want = hub.extend(300)[-1]
+    quiet, slow = [socket.create_connection(("127.0.0.1", hub.p2p)) for _ in range(2)]
+    began = time.time()
+    ten = [Node(f"guest{i}", 2 + i, [hub.enode], listen=False) for i in range(10)]
+    for g in ten:
+        assert g.choose(want)["payloadStatus"]["status"] == "SYNCING"
+    for g in ten:
+        wait(lambda: g.choose(want)["payloadStatus"]["status"] == "VALID", 30, "a guest copies the chain")
+    joined = hub.log.read_text().count("joined") - hub.log.read_text().count("peer left")
+    check(joined == 10 and all(g.head()["hash"] == want for g in ten), f"ten peers connected at once have the chain after {time.time() - began:.1f} s")
+    dropped = {}
+    while len(dropped) < 2 and time.time() < began + 30:
+        for name, s in (("silent", quiet), ("trickling", slow)):
+            s.settimeout(0.25)
+            try:
+                if name == "trickling":
+                    s.send(b"\x01")
+                if name not in dropped and s.recv(1) == b"":
+                    dropped[name] = time.time() - began
+            except socket.timeout:
+                pass
+            except OSError:
+                dropped.setdefault(name, time.time() - began)
+    check(len(dropped) == 2 and min(dropped.values()) > 10, "dropped: " + ", ".join(f"{k} peer after {v:.0f} s" for k, v in dropped.items()))
+    ten[0].stop()
+    more = hub.extend(5)[-1]
+    ten[1].choose(more)
+    wait(lambda: ten[1].choose(more)["payloadStatus"]["status"] == "VALID", 30, "a session outlives another's end")
+    check(True, "the remaining sessions still work")
+    for x in ten[1:] + [hub]:
+        x.stop()
+
+
+def follow():
+    """An empty node reaches the head its consensus client names, whatever its peers prefer."""
+    a, b = Node("right", 0), Node("other", 1)
+    chain = a.extend(1500)
+    b.extend(400, step=2)
+    n = Node("empty", 2, [b.enode, a.enode], listen=False)
+    began = time.time()
+    check(n.choose(chain[-2])["payloadStatus"]["status"] == "SYNCING", "a head with unknown ancestors is SYNCING")
+    half = lambda: n.call("eth_getBlockByHash", chain[700], False)
+    wait(half, 40, "half the chain arrives")
+    a.stop()
+    later = n.call("eth_getBlockByHash", chain[-2], False)
+    check(later is None and n.call("eth_syncing"), f"the only peer with the chain leaves halfway; eth_syncing {n.call('eth_syncing')}")
+    time.sleep(1)
+    a.start()
+    # The consensus client moves on to a child of its last choice, as it does every slot.
+    wait(lambda: n.choose(chain[-1])["payloadStatus"]["status"] == "VALID", 40, "the chosen head is reached")
+    check(n.head()["hash"] == chain[-1], f"the chosen head is reached after {time.time() - began:.1f} s")
+    check(n.call("eth_syncing") is False, "eth_syncing is false again")
+    for x in (a, b, n):
+        x.stop()
+
+
+def pull():
+    """`beth sync --head` accepts one chain only."""
+    a = Node("source", 0)
+    chain = a.extend(300)
+
+    def sync(name, *more):
+        r = subprocess.run([args.beth, "sync", "--genesis", genesis, "--datadir", root / name, "--peer", a.enode, *more],
+                           capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    code, text = sync("pulled", "--head", chain[199])
+    check(code == 0 and "imported 200 blocks" in text and "word" not in text, "sync --head stops at the block named")
+    code, text = sync("pulled", "--head", "0x" + "11" * 32)
+    check(code == 1 and "does not have block" in text, "sync --head refuses a block the peer does not have")
+    code, text = sync("trusting")
+    check(code == 0 and "imported 300 blocks" in text and "word" in text, "sync without --head follows the peer and says so")
+    a.stop()
+    p = Node("pulled", 1)
+    check(p.head()["hash"] == chain[199], "the block named is the head")
+    p.stop()
+
+
+try:
+    for name in args.checks:
+        began = time.time()
+        {"reads": reads, "guests": guests, "follow": follow, "pull": pull}[name]()
+        print(f"{name}: {time.time() - began:.0f} s", flush=True)
+finally:
+    for x in list(nodes):
+        x.stop()
+if not args.dir:
+    shutil.rmtree(root)

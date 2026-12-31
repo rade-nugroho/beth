@@ -1,0 +1,104 @@
+namespace beth.trie
+
+priv fn root_of(pairs: Vec<(str, str)>) -> str needs { beth.db.Store } fails { beth.db.Error } {
+    let t = Trie.empty()
+    for p in pairs { t.insert(std.bytes.of_str(p.0), std.bytes.of_str(p.1))? }
+    t.commit()?.hex()
+}
+
+// From ethereum/tests TrieTests/trieanyorder.json and trietest.json.
+test "published trie roots" {
+    provide { beth.db.Store.Memory } {
+        assert root_of([("A", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])? == "0xd23786fb4a010da3ce639d66d5e904a11dbc02746d1ce25029e53290cabf28ab"
+        assert root_of([("doe", "reindeer"), ("dog", "puppy"), ("dogglesworth", "cat")])? == "0x8aad789dff2f538bca5d8ea56e8abe10f4c7ba3a5dea95fea4cd6e7c3a1168d3"
+        assert root_of([("do", "verb"), ("horse", "stallion"), ("doge", "coin"), ("dog", "puppy")])? == "0x5991bb8c6514148a29db676a14ac506cd2cd5775ace63c30a4fe457715e9ac84"
+        assert root_of([("foo", "bar"), ("food", "bass")])? == "0x17beaa1648bafa633cda809c90c04af50fc8aed3cb40d16efbddee6fdf63c4c3"
+        assert root_of([
+            ("do", "verb"), ("ether", "wookiedoo"), ("horse", "stallion"), ("shaman", "horse"),
+            ("doge", "coin"), ("ether", ""), ("dog", "puppy"), ("shaman", ""),
+        ])? == "0x5991bb8c6514148a29db676a14ac506cd2cd5775ace63c30a4fe457715e9ac84"
+    }
+    assert Trie.empty().root == 0
+    assert ordered_root([]) == EMPTY_ROOT
+}
+
+priv fn number_key(i: u64) -> [u8; 32] { beth.primitives.keccak(uint.U256.from_u64(i).to_be_bytes()).bytes }
+
+test "a reopened trie reads, changes and shrinks back to the same root" {
+    provide { beth.db.Store.Memory } {
+        let t = Trie.empty()
+        for i in 0..200 { t.set_slot(uint.U256.from_u64(i), uint.U256.from_u64(i + 1))? }
+        let base = t.commit()?
+        let u = Trie.at_root(base)
+        for i in 0..200 { assert u.slot(uint.U256.from_u64(i))? == uint.U256.from_u64(i + 1) }
+        for i in 200..400 { u.set_slot(uint.U256.from_u64(i), uint.U256.from_u64(i))? }
+        assert u.commit()? != base
+        for i in 200..400 { u.set_slot(uint.U256.from_u64(i), uint.U256.ZERO)? }
+        assert u.commit()? == base
+        let v = Trie.at_root(base)
+        for i in 0..200 { v.set_slot(uint.U256.from_u64(199 - i), uint.U256.ZERO)? }
+        assert v.commit()? == EMPTY_ROOT
+    }
+}
+
+test "a proof starts at the root and chains by hash" {
+    provide { beth.db.Store.Memory } {
+        let t = Trie.empty()
+        for i in 0..64 { t.set_slot(uint.U256.from_u64(i), uint.U256.from_u64(i + 7))? }
+        let root = t.commit()?
+        let u = Trie.at_root(root)
+        let proof = u.prove(number_key(9))?
+        assert proof.len() >= 2 && beth.primitives.keccak(proof[0]) == root
+        for i in 1..proof.len() {
+            assert beth.primitives.to_hex(proof[i - 1]).contains(beth.primitives.keccak(proof[i]).hex()[2..])
+        }
+    }
+}
+
+test "a missing node is reported, not guessed" {
+    provide { beth.db.Store.Memory } {
+        let t = Trie.at_root(beth.primitives.B256.from_word(uint.U256.from_u64(5)))
+        assert (try { t.get(b"k")? }) is .Err(.Missing(.Node))
+    }
+}
+
+priv fn word(n: u64) -> Vec<u8> { beth.primitives.keccak(std.bytes.of_str("$n")).bytes.to_vec() }
+
+// Several roots share nodes, some of them read from the store only after the second root exists.
+test "earlier roots survive changes made after reopening them" {
+    provide { beth.db.Store.Memory, std.tasks.PoolTasks } {
+        let first = Trie.empty()
+        for i in 0..400 { first.insert(word(i), std.bytes.of_str("value number $i, long enough to be hashed"))? }
+        let base = first.commit()?
+
+        let t = Trie.at_root(base)
+        let unused: Vec<Encoded> = []
+        assert t.seal(mut unused) == base
+        let at_base = t.mark()
+        let roots: Vec<(beth.primitives.B256, u32)> = []
+        for round in 1..6 {
+            t.reopen(at_base)
+            let alone = Trie.at_root(base)
+            for i in 0..300 {
+                let k = word(i * round)
+                if i % 3 == 0 {
+                    t.remove(k)?
+                    alone.remove(k)?
+                } else {
+                    t.insert(k, std.bytes.of_str("$round and $i"))?
+                    alone.insert(k, std.bytes.of_str("$round and $i"))?
+                }
+            }
+            let fresh: Vec<Encoded> = []
+            let root = t.seal_wide(mut fresh)
+            assert root == alone.commit()?
+            roots.push((root, t.mark()))
+        }
+        roots.push((base, at_base))
+        for r in roots {
+            t.reopen(r.1)
+            let stored = Trie.at_root(r.0)
+            for i in 0..1500 { assert t.get(word(i))? == stored.get(word(i))? }
+        }
+    }
+}

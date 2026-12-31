@@ -1,0 +1,60 @@
+namespace beth.rpc
+
+/// A blob transaction as if admitted, with a sidecar of ten bytes. Fees are in wei and the hash is made up.
+priv fn waiting(sender: u64, nonce: u64, tip: u64, blob_fee: u64) -> Pooled {
+    let who = beth.primitives.Address.from_low_u64(sender)
+    let tx = beth.primitives.Transaction {
+        ty: 3, chain_id: .Some(7), nonce, max_fee: uint.U256.from_u64(1000), priority_fee: uint.U256.from_u64(tip), gas_limit: 21000
+        to: .Some(who), value: uint.U256.ZERO, data: [], access_list: [], max_blob_fee: uint.U256.from_u64(blob_fee), blob_hashes: [beth.primitives.B256.ZERO]
+        authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+    let sidecar = beth.rlp.Sidecar { cells: true, blobs: Vec.filled(10, 0), commitments: [], proofs: [] }
+    Pooled { hash: beth.primitives.B256.from_word(uint.U256.from_u64(sender * 100 + nonce)), from: who, tx, sidecar: .Some(sidecar) }
+}
+
+priv fn hash_no(n: u64) -> beth.primitives.B256 { beth.primitives.B256.from_word(uint.U256.from_u64(n)) }
+
+test "sidecars make room by worth, from the end of a sender's run" {
+    let env = beth.evm.BlockEnv {
+        fork: .Osaka, chain_id: 7, number: 1, timestamp: 12, beneficiary: beth.primitives.Address.ZERO, gas_limit: 30_000_000, base_fee: uint.U256.from_u64(100)
+        prev_randao: beth.primitives.B256.ZERO, blob_base_fee: uint.U256.from_u64(10), blobs: beth.primitives.BlobParams.PRAGUE, ancestors: []
+    }
+    let p = Pool.new()
+    // The second of sender 1 is worth no more than the first; sender 3 cannot pay the blob fee, whatever it promises.
+    p.txs = [waiting(1, 0, 5, 10), waiting(1, 1, 9, 10), waiting(2, 0, 3, 10), waiting(3, 0, 800, 9)]
+    let bid = waiting(4, 0, 4, 10)
+    assert room_for(p, 10, bid.tx, bid.from, env, 50) == .Some([])
+    assert room_for(p, 10, bid.tx, bid.from, env, 40) == .Some([hash_no(300)])
+    assert room_for(p, 10, bid.tx, bid.from, env, 30) == .Some([hash_no(300), hash_no(200)])
+    assert room_for(p, 10, bid.tx, bid.from, env, 20) is .None
+    let high = waiting(4, 0, 6, 10)
+    assert room_for(p, 10, high.tx, high.from, env, 20) == .Some([hash_no(300), hash_no(200), hash_no(101)])
+    // Junk cannot push out junk, and a sender cannot push out its own.
+    let junk = waiting(4, 0, 900, 9)
+    assert room_for(p, 10, junk.tx, junk.from, env, 40) is .None
+    let next = waiting(3, 1, 900, 10)
+    assert room_for(p, 10, next.tx, next.from, env, 40) is .None
+    // A replacement takes the place of what it replaces.
+    let better = waiting(2, 0, 7, 10)
+    assert room_for(p, 10, better.tx, better.from, env, 40) == .Some([])
+}
+
+test "blob transactions leave the pool when their sender cannot pay or the sidecar form is over" {
+    provide { beth.db.Store.Memory } {
+        let w = beth.evm.World.new(beth.trie.EMPTY_ROOT, KEY)
+        let cost = beth.evm.max_cost(waiting(1, 0, 1, 10).tx)
+        w.set_balance(beth.primitives.Address.from_low_u64(1), cost.wrapping_mul(uint.U256.from_u64(2)))?
+        w.set_balance(beth.primitives.Address.from_low_u64(2), cost.wrapping_mul(uint.U256.from_u64(9)))?
+        let p = Pool.new()
+        p.txs = [waiting(1, 2, 1, 10), waiting(1, 0, 1, 10), waiting(1, 1, 1, 10), waiting(2, 0, 1, 10), waiting(2, 2, 1, 10)]
+        // Two are paid for, and a gap in front of the last of sender 2 keeps it from ever running.
+        p.prune(mut w, .Osaka)?
+        assert p.txs.map({ t => t.hash }) == [hash_no(100), hash_no(101), hash_no(200)]
+        // Nonce 0 was used by something else, so its sidecar is of no use to anyone.
+        w.set_nonce(beth.primitives.Address.from_low_u64(1), 1)?
+        p.prune(mut w, .Osaka)?
+        assert p.txs.map({ t => t.hash }) == [hash_no(101), hash_no(200)] && p.taken.is_empty()
+        p.prune(mut w, .Prague)?
+        assert p.len() == 0
+    }
+}

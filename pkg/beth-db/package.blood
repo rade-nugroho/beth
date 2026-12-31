@@ -1,0 +1,7 @@
+/// `beth.db`: the storage effect. Code that touches chain data says `needs { beth.db.Store }`;
+/// only the program's entry point decides whether that means memory or disk.
+Package {
+    name: "beth-db"
+    src: "."
+    caps: []
+}

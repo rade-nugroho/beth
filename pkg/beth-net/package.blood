@@ -1,0 +1,16 @@
+/// `beth.net`: devp2p's RLPx transport and the `eth` protocol, over a `Wire` effect the program supplies.
+Package {
+    name: "beth-net"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "beth-primitives" }
+        Dep { name: "beth-rlp" }
+        Dep { name: "beth-crypto" }
+        Dep { name: "beth-db" }
+        Dep { name: "beth-trie" }
+        Dep { name: "beth-evm" }
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "snappy", source: .Blood }
+    ]
+}

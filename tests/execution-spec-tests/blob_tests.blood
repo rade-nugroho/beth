@@ -1,0 +1,348 @@
+namespace beth.eest
+
+// Blob transactions from submission to a block and back, over the same requests a wallet and a consensus client send.
+
+priv const ZERO_HASH: str = "0x0000000000000000000000000000000000000000000000000000000000000000"
+/// The blob proof of `r1`, from the vector `verify_blob_kzg_proof_case_correct_proof_2`.
+priv const R1_PROOF: str = "0xa2aeea08a9cd37fb0b089b1938bbe7eedd4ea6120dc70f45d59ad077008d08be115b858350b1eff645148fe4470b65c8"
+priv const GWEI: u64 = 1_000_000_000
+
+/// A chain at `fork` from the start, whose accounts with the secrets 1 to 4 hold one ether each.
+priv fn start(fork: beth.primitives.Fork) -> beth.rpc.Node needs { beth.db.Store, std.tasks.Tasks } fails { beth.rpc.BadJson, beth.db.Error, beth.crypto.KeyError } {
+    let times = "\"shanghaiTime\":0,\"cancunTime\":0"
+    if fork.at_least(.Prague) { times.push(",\"pragueTime\":0") }
+    if fork.at_least(.Osaka) { times.push(",\"osakaTime\":0") }
+    if fork.at_least(.Amsterdam) { times.push(",\"amsterdamTime\":0") }
+    let alloc = ""
+    for secret in 1..5 {
+        let who = beth.crypto.public_key(uint.U256.from_u64(secret))?.address().hex()
+        alloc.push("\"$who\":{\"balance\":\"1000000000000000000\"},")
+    }
+    // The contracts a block calls at its end, with code that asks for nothing.
+    for a in ["00000961ef480eb55e80d19ad83579a64c007002", "0000bbddc7ce488642fb579f8b00f3a590007251", "0000bff46984e3725691fa540a8c7589300d8282", "000064d678505ad48f8ccb093bc65613800e8282"] {
+        alloc.push("\"0x$a\":{\"balance\":\"0\",\"nonce\":\"1\",\"code\":\"0x00\"},")
+    }
+    alloc.push("\"0x0000000000000000000000000000000000001234\":{\"balance\":\"1\"}")
+    let text = "{\"config\":{\"chainId\":7,\"terminalTotalDifficulty\":0,$times},\"gasLimit\":\"0x1c9c380\",\"alloc\":{$alloc}}"
+    let doc = std.json.Cursor.new(std.bytes.of_str(text))
+    let g = beth.rpc.read_genesis(doc)?
+    let _ = beth.rpc.init_chain(doc, g, KEY)?
+    beth.rpc.Node.new(g.config, KEY)
+}
+
+priv fn versioned(commitment: [u8]) -> beth.primitives.B256 {
+    let h = std.crypto.sha256(commitment)
+    h[0] = 1
+    beth.primitives.B256 { bytes: h }
+}
+
+/// The versioned hashes of the blobs with these names.
+priv fn hashes_of(names: str) -> Vec<beth.primitives.B256> {
+    let out: Vec<beth.primitives.B256> = []
+    for name in names.split(" ") { out.push(versioned(commitments_of(name))) }
+    out
+}
+
+@derive(Copy)
+priv struct Offer { secret: u64, nonce: u64 = 0, fee: u64 = 20_000_000_000, tip: u64 = GWEI, blob_fee: u64 = GWEI, ty: u8 = 3 }
+
+priv fn signed(o: Offer, names: str) -> beth.primitives.Transaction fails { beth.crypto.KeyError } {
+    let tx = beth.primitives.Transaction {
+        ty: o.ty, chain_id: .Some(7), nonce: o.nonce, max_fee: uint.U256.from_u64(o.fee), priority_fee: uint.U256.from_u64(o.tip), gas_limit: 21000
+        to: .Some(beth.primitives.Address.from_low_u64(4660)), value: uint.U256.ONE, data: [], access_list: []
+        max_blob_fee: if o.ty == 3 { uint.U256.from_u64(o.blob_fee) } else { uint.U256.ZERO }, blob_hashes: if o.ty == 3 { hashes_of(names) } else { [] }
+        authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+    let sig = beth.crypto.sign(beth.rlp.signing_hash(tx), uint.U256.from_u64(o.secret))?
+    tx.y_parity = sig.y_parity
+    tx.r = sig.r
+    tx.s = sig.s
+    tx
+}
+
+priv fn put_split(mut out: Vec<u8>, joined: Vec<u8>, size: u64) {
+    let from = out.len()
+    for i in 0..joined.len() / size { beth.rlp.put_bytes(mut out, joined.view_of()[i * size..(i + 1) * size]) }
+    beth.rlp.wrap_list(mut out, from)
+}
+
+/// The network form, with `version` when there is one. `proofs` lists what `proofs_of` reads.
+priv fn wrapped(tx: beth.primitives.Transaction, version: Option<u64>, names: str, proofs: str) -> str {
+    let out: Vec<u8> = [3]
+    let bare = beth.rlp.encode_tx(tx)
+    out.push_bytes(bare.view_of()[1..])
+    if version is .Some(v) { beth.rlp.put_u64(mut out, v) }
+    put_split(mut out, joined(names) { name => named_blob(name) }, beth.primitives.BLOB_BYTES)
+    put_split(mut out, commitments_of(names), beth.primitives.KZG_BYTES)
+    put_split(mut out, proofs_of(proofs), beth.primitives.KZG_BYTES)
+    beth.rlp.wrap_list(mut out, 1)
+    beth.primitives.to_hex(out)
+}
+
+/// A sidecar whose only blob is one byte.
+priv fn small_blob(tx: beth.primitives.Transaction) -> str {
+    let out: Vec<u8> = [3]
+    let bare = beth.rlp.encode_tx(tx)
+    out.push_bytes(bare.view_of()[1..])
+    out.push_bytes(b"\x01\xc1\x05\xc0\xc0")
+    beth.rlp.wrap_list(mut out, 1)
+    beth.primitives.to_hex(out)
+}
+
+/// The cell proofs of blobs that are `r1`, `r2` or constant.
+priv fn cell_proofs(names: str) -> str {
+    let out: Vec<str> = []
+    for name in names.split(" ") { out.push(if name == "r1" || name == "r2" { name.clone() } else { "inf*128" }) }
+    std.text.join(out, " ")
+}
+
+priv fn request(mut n: beth.rpc.Node, method: str, params: str) -> str needs { beth.db.Store, std.tasks.Tasks } {
+    std.text.from_utf8_lossy(send(mut n, method, std.bytes.of_str(params)))
+}
+
+priv fn submit(mut n: beth.rpc.Node, raw: str) -> str needs { beth.db.Store, std.tasks.Tasks } { request(mut n, "eth_sendRawTransaction", "[\"$raw\"]") }
+
+/// Submits a blob transaction in the form Osaka asks for.
+priv fn offer(mut n: beth.rpc.Node, o: Offer, names: str) -> str needs { beth.db.Store, std.tasks.Tasks } fails { beth.crypto.KeyError } {
+    submit(mut n, wrapped(signed(o, names)?, .Some(1), names, cell_proofs(names)))
+}
+
+/// The JSON at `path` in a response.
+priv fn at(reply: str, path: str) -> str fails { beth.rpc.BadJson } {
+    let out = reply.clone()
+    for key in path.split(".") {
+        let bytes = std.bytes.of_str(out)
+        let c = beth.rpc.need(std.json.Cursor.new(bytes), key)?
+        out = std.text.from_utf8_lossy(c.raw() catch { _ => fail beth.rpc.BadJson { what: path.clone() } })
+    }
+    out
+}
+
+priv fn hex_list(joined: Vec<u8>, size: u64) -> str {
+    let out: Vec<str> = []
+    for i in 0..joined.len() / size { out.push("\"${beth.primitives.to_hex(joined.view_of()[i * size..(i + 1) * size])}\"") }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn hash_list(names: str) -> str {
+    let out: Vec<u8> = []
+    if !names.is_empty() { for h in hashes_of(names) { out.push_bytes(h.bytes) } }
+    hex_list(out, 32)
+}
+
+priv fn head_of(mut n: beth.rpc.Node) -> str needs { beth.db.Store, std.tasks.Tasks } fails { beth.rpc.BadJson } {
+    at(request(mut n, "eth_getBlockByNumber", "[\"latest\",false]"), "result.hash")?
+}
+
+/// Has the node build on `parent` and returns the answer to `engine_getPayload`.
+priv fn build(mut n: beth.rpc.Node, fork: beth.primitives.Fork, parent: str, time: u64) -> str needs { beth.db.Store, std.tasks.Tasks } fails { beth.rpc.BadJson } {
+    let state = "{\"headBlockHash\":$parent,\"safeBlockHash\":\"$ZERO_HASH\",\"finalizedBlockHash\":\"$ZERO_HASH\"}"
+    let more = if fork is .Amsterdam { ",\"slotNumber\":\"0x1\",\"targetGasLimit\":\"0x1c9c380\"" } else { "" }
+    let a = "{\"timestamp\":\"${beth.primitives.quantity_u64(time)}\",\"prevRandao\":\"$ZERO_HASH\",\"suggestedFeeRecipient\":\"0x0000000000000000000000000000000000001077\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$ZERO_HASH\"$more}"
+    let (choice, get) = match fork {
+        .Amsterdam => ("engine_forkchoiceUpdatedV4", "engine_getPayloadV6")
+        .Osaka => ("engine_forkchoiceUpdatedV3", "engine_getPayloadV5")
+        .Prague => ("engine_forkchoiceUpdatedV3", "engine_getPayloadV4")
+        _ => ("engine_forkchoiceUpdatedV3", "engine_getPayloadV3")
+    }
+    let id = at(request(mut n, choice, "[$state,$a]"), "result.payloadId")?
+    request(mut n, get, "[$id]")
+}
+
+/// Delivers a built payload whose blobs have these names, and makes it the head.
+priv fn adopt(mut n: beth.rpc.Node, fork: beth.primitives.Fork, built: str, names: str) -> str needs { beth.db.Store, std.tasks.Tasks } fails { beth.rpc.BadJson } {
+    let method = match fork {
+        .Amsterdam => "engine_newPayloadV5"
+        .Osaka | .Prague => "engine_newPayloadV4"
+        _ => "engine_newPayloadV3"
+    }
+    let requests = if fork.at_least(.Prague) { ",[]" } else { "" }
+    let status = request(mut n, method, "[${at(built, "result.executionPayload")?},${hash_list(names)},\"$ZERO_HASH\"$requests]")
+    if !status.contains("\"VALID\"") { return status }
+    move_to(mut n, at(built, "result.executionPayload.blockHash")?)
+}
+
+priv fn move_to(mut n: beth.rpc.Node, head: str) -> str needs { beth.db.Store, std.tasks.Tasks } {
+    request(mut n, "engine_forkchoiceUpdatedV3", "[{\"headBlockHash\":$head,\"safeBlockHash\":\"$ZERO_HASH\",\"finalizedBlockHash\":\"$ZERO_HASH\"}]")
+}
+
+test "only the sidecar form of the head's fork is taken, and only when it is whole" {
+    provide { std.tasks.PoolTasks } {
+        let tx = signed(Offer { secret: 1 }, "r1 twos")?
+        let good = wrapped(tx, .Some(1), "r1 twos", "r1 inf*128")
+        provide { beth.db.Store.Memory } {
+            let n = start(.Osaka)?
+            for c in [
+                (wrapped(tx, .None, "r1 twos", "$R1_PROOF inf"), "SidecarNeedsCellProofs"),
+                (beth.primitives.to_hex(beth.rlp.encode_tx(tx)), "SidecarMissing"),
+                (wrapped(tx, .Some(2), "r1 twos", "r1 inf*128"), "UnknownType"),
+                (wrapped(tx, .Some(1), "r1 twos", "r1 inf*127"), "SidecarCount"),
+                (wrapped(tx, .Some(1), "r1", "r1"), "SidecarCount"),
+                (wrapped(tx, .Some(1), "twos r1", "inf*128 r1"), "SidecarHash"),
+                (wrapped(tx, .Some(1), "r1 twos", "inf*128 r1"), "SidecarProof"),
+                (small_blob(tx), "WrongLength"),
+                ("${good}00", "TrailingBytes"),
+                (good[..good.len() - 2].clone(), "Truncated"),
+                ("0x03", "Undecodable"),
+                ("0x03c0", "Truncated"),
+                ("0x03c1c0", "Truncated"),
+                ("0x", "Undecodable"),
+            ] {
+                let reply = submit(mut n, c.0)
+                std.test.assert_eq(c.1, reply.contains(c.1) && reply.contains("-32000"), true)
+            }
+            assert n.pool.len() == 0
+            // The hash is that of the transaction alone.
+            assert at(submit(mut n, good), "result")? == "\"${beth.rlp.tx_hash(tx).hex()}\"" && n.pool.len() == 1
+            assert submit(mut n, good).contains("AlreadyKnown")
+            assert at(request(mut n, "eth_getTransactionByHash", "[\"${beth.rlp.tx_hash(tx).hex()}\"]"), "result.blobVersionedHashes")? == hash_list("r1 twos")
+        }
+        provide { beth.db.Store.Memory } {
+            let n = start(.Prague)?
+            assert submit(mut n, good).contains("SidecarNeedsBlobProofs")
+            assert submit(mut n, wrapped(tx, .None, "r1 twos", "inf $R1_PROOF")).contains("SidecarProof")
+            assert submit(mut n, wrapped(tx, .None, "r1 twos", "$R1_PROOF inf")).contains("result")
+        }
+    }
+}
+
+test "the pool's rules for blob transactions" {
+    provide { beth.db.Store.Memory, std.tasks.PoolTasks } {
+        let n = start(.Osaka)?
+        assert offer(mut n, Offer { secret: 1, nonce: 1 }, "twos")?.contains("NonceTooHigh")
+        assert offer(mut n, Offer { secret: 1 }, "twos twos twos twos twos twos twos")?.contains("BlobTooMany")
+        assert offer(mut n, Offer { secret: 1, blob_fee: 0 }, "twos")?.contains("BlobFeeTooLow")
+        assert offer(mut n, Offer { secret: 9 }, "twos")?.contains("InsufficientFunds")
+        assert offer(mut n, Offer { secret: 1 }, "twos")?.contains("result")
+
+        // One account waits with one kind of transaction.
+        let plain = beth.primitives.to_hex(beth.rlp.encode_tx(signed(Offer { secret: 1, nonce: 1, ty: 2 }, "")?))
+        assert submit(mut n, plain).contains("MixedTypes")
+        assert submit(mut n, beth.primitives.to_hex(beth.rlp.encode_tx(signed(Offer { secret: 2, ty: 2 }, "")?))).contains("result")
+        assert offer(mut n, Offer { secret: 2, nonce: 1 }, "twos")?.contains("MixedTypes")
+
+        // A replacement doubles all three fees.
+        for low in [
+            Offer { secret: 1, fee: 40 * GWEI - 1, tip: 2 * GWEI, blob_fee: 2 * GWEI },
+            Offer { secret: 1, fee: 40 * GWEI, tip: 2 * GWEI - 1, blob_fee: 2 * GWEI },
+            Offer { secret: 1, fee: 40 * GWEI, tip: 2 * GWEI, blob_fee: 2 * GWEI - 1 },
+        ] { assert offer(mut n, low, "twos")?.contains("Underpriced") }
+        assert offer(mut n, Offer { secret: 1, fee: 40 * GWEI, tip: 2 * GWEI, blob_fee: 2 * GWEI }, "minus1")?.contains("result") && n.pool.len() == 2
+
+        // Each could be paid for alone, but not both: 0.65 ether of blob gas in each.
+        assert offer(mut n, Offer { secret: 3, blob_fee: 5000 * GWEI }, "twos")?.contains("result")
+        assert offer(mut n, Offer { secret: 3, nonce: 1, blob_fee: 5000 * GWEI }, "twos")?.contains("InsufficientFunds")
+
+        for i in 0..16 { assert offer(mut n, Offer { secret: 4, nonce: i }, "twos")?.contains("result") }
+        assert offer(mut n, Offer { secret: 4, nonce: 16 }, "twos")?.contains("TooManyFromSender")
+    }
+}
+
+test "an Osaka block carries blobs out and in again, and a reorganization returns them" {
+    provide { beth.db.Store.Memory, std.tasks.PoolTasks } {
+        let n = start(.Osaka)?
+        let genesis = head_of(mut n)?
+        let tx = signed(Offer { secret: 1, tip: 2 * GWEI }, "r1 twos")?
+        let hash = "\"${beth.rlp.tx_hash(tx).hex()}\""
+        assert offer(mut n, Offer { secret: 1, tip: 2 * GWEI }, "r1 twos")?.contains("result")
+        // This pays the most, so its six blobs come first and leave room for three of the nine.
+        assert offer(mut n, Offer { secret: 2, tip: 3 * GWEI }, "zeros zeros twos twos minus1 minus1")?.contains("result")
+        assert offer(mut n, Offer { secret: 3, tip: GWEI }, "r2 r2")?.contains("result")
+        let plain = signed(Offer { secret: 4, ty: 2 }, "")?
+        assert submit(mut n, beth.primitives.to_hex(beth.rlp.encode_tx(plain))).contains("result")
+
+        let names = "zeros zeros twos twos minus1 minus1 r1 twos"
+        let built = build(mut n, .Osaka, genesis, 12)?
+        assert at(built, "result.executionPayload.blobGasUsed")? == "\"0x100000\""
+        assert at(built, "result.executionPayload.transactions")?.contains(beth.primitives.to_hex(beth.rlp.encode_tx(tx)))
+        assert at(built, "result.blobsBundle.commitments")? == hex_list(commitments_of(names), 48)
+        assert at(built, "result.blobsBundle.proofs")? == hex_list(proofs_of(cell_proofs(names)), 48)
+        assert at(built, "result.blobsBundle.blobs")? == hex_list(joined(names) { name => named_blob(name) }, 131072)
+
+        // A sibling without transactions, for the reorganization below.
+        let empty = provide { beth.db.Store.Memory } {
+            let other = start(.Osaka)?
+            build(mut other, .Osaka, genesis, 13)?
+        }
+        assert at(empty, "result.blobsBundle")? == "{\"commitments\":[],\"proofs\":[],\"blobs\":[]}"
+
+        assert adopt(mut n, .Osaka, built, names)?.contains("\"VALID\"")
+        assert n.pool.len() == 1
+        let receipt = request(mut n, "eth_getTransactionReceipt", "[$hash]")
+        assert at(receipt, "result.blobGasUsed")? == "\"0x40000\"" && at(receipt, "result.status")? == "\"0x1\""
+        assert request(mut n, "engine_getBlobsV2", "[${hash_list("r1")}]").contains("\"proofs\"")
+
+        assert adopt(mut n, .Osaka, empty, "")?.contains("\"VALID\"")
+        assert n.pool.len() == 3
+        let again = build(mut n, .Osaka, head_of(mut n)?, 25)?
+        assert at(again, "result.blobsBundle.commitments")? == hex_list(commitments_of(names), 48)
+        // And back to the first branch.
+        let first = at(built, "result.executionPayload.blockHash")?
+        assert move_to(mut n, first).contains("\"VALID\"") && n.pool.len() == 1
+
+        // Once its block is final the sidecar goes, and that of the block after it stays.
+        let second = build(mut n, .Osaka, first, 24)?
+        assert at(second, "result.blobsBundle.commitments")? == hex_list(commitments_of("r2 r2"), 48)
+        let status = request(mut n, "engine_newPayloadV4", "[${at(second, "result.executionPayload")?},${hash_list("r2 r2")},\"$ZERO_HASH\",[]]")
+        assert status.contains("\"VALID\"")
+        let state = "{\"headBlockHash\":${at(second, "result.executionPayload.blockHash")?},\"safeBlockHash\":$first,\"finalizedBlockHash\":$first}"
+        assert request(mut n, "engine_forkchoiceUpdatedV3", "[$state]").contains("\"VALID\"") && n.pool.len() == 0
+        let left = at(request(mut n, "engine_getBlobsV3", "[${hash_list("r1 r2")}]"), "result")?
+        assert left.starts_with("[null,{") && left.contains("\"proofs\"")
+    }
+}
+
+test "blobs are served as each version of the methods asks" {
+    provide { std.tasks.PoolTasks } {
+        let r1 = beth.primitives.to_hex(named_blob("r1"))
+        let many = "zeros*129"
+        let too_many = hex_list(joined(many) { _ => hashes_of("zeros")[0].bytes.to_vec() }, 32)
+        for fork in [beth.primitives.Fork.Cancun, .Prague] {
+            provide { beth.db.Store.Memory } {
+                let n = start(fork)?
+                assert submit(mut n, wrapped(signed(Offer { secret: 1 }, "r1")?, .None, "r1", R1_PROOF)).contains("result")
+                let one = "{\"blob\":\"$r1\",\"proof\":\"$R1_PROOF\"}"
+                assert at(request(mut n, "engine_getBlobsV1", "[${hash_list("r1 r2 r1")}]"), "result")? == "[$one,null,$one]"
+                assert request(mut n, "engine_getBlobsV1", "[$too_many]").contains("-38004")
+                // A blob with a blob proof is of an older version, so it counts as missing.
+                assert at(request(mut n, "engine_getBlobsV2", "[${hash_list("r1")}]"), "result")? == "null"
+                assert at(request(mut n, "engine_getBlobsV3", "[${hash_list("r1")}]"), "result")? == "[null]"
+                let built = build(mut n, fork, head_of(mut n)?, 12)?
+                assert at(built, "result.blobsBundle")? == "{\"commitments\":${hex_list(commitments_of("r1"), 48)},\"proofs\":[\"$R1_PROOF\"],\"blobs\":[\"$r1\"]}"
+                assert adopt(mut n, fork, built, "r1")?.contains("\"VALID\"") && n.pool.len() == 0
+            }
+        }
+        for fork in [beth.primitives.Fork.Osaka, .Amsterdam] {
+            provide { beth.db.Store.Memory } {
+                let n = start(fork)?
+                assert offer(mut n, Offer { secret: 1 }, "r1 twos")?.contains("result")
+                let one = "{\"blob\":\"$r1\",\"proofs\":${hex_list(proofs_of("r1"), 48)}}"
+                assert request(mut n, "engine_getBlobsV1", "[${hash_list("r1")}]").contains("-38005")
+                assert at(request(mut n, "engine_getBlobsV2", "[${hash_list("r1 r1")}]"), "result")? == "[$one,$one]"
+                assert at(request(mut n, "engine_getBlobsV2", "[${hash_list("r1 r2")}]"), "result")? == "null"
+                assert at(request(mut n, "engine_getBlobsV3", "[${hash_list("r2 r1")}]"), "result")? == "[null,$one]"
+                assert request(mut n, "engine_getBlobsV3", "[$too_many]").contains("-38004")
+
+                // Cells 1 and 8, then those with 127, which only the extended blob has.
+                let near = "{\"blob_cells\":${hex_list(cells_of("r1/1 r1/8"), 2048)},\"proofs\":${picked([1, 8])}}"
+                assert at(request(mut n, "engine_getBlobsV4", "[${hash_list("r1 r2")},\"0x02010000000000000000000000000000\"]"), "result")? == "[$near,null]"
+                let far = "{\"blob_cells\":${hex_list(cells_of("r1/1 r1/127"), 2048)},\"proofs\":${picked([1, 127])}}"
+                assert at(request(mut n, "engine_getBlobsV4", "[${hash_list("r1")},\"0x02000000000000000000000000000080\"]"), "result")? == "[$far]"
+                assert request(mut n, "engine_getBlobsV4", "[${hash_list("r1")},\"0x02\"]").contains("-32602")
+                assert request(mut n, "engine_getBlobsV4", "[$too_many,\"0x02000000000000000000000000000080\"]").contains("-38004")
+
+                let built = build(mut n, fork, head_of(mut n)?, 12)?
+                assert at(built, "result.blobsBundle.proofs")? == hex_list(proofs_of("r1 inf*128"), 48)
+                assert adopt(mut n, fork, built, "r1 twos")?.contains("\"VALID\"") && n.pool.len() == 0
+            }
+        }
+    }
+}
+
+/// Some of the cell proofs of `r1`.
+priv fn picked(which: Vec<u64>) -> str {
+    let all = proofs_of("r1")
+    let out: Vec<u8> = []
+    for i in which { out.push_bytes(all.view_of()[i * 48..(i + 1) * 48]) }
+    hex_list(out, 48)
+}

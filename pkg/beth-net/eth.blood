@@ -1,0 +1,557 @@
+namespace beth.net
+
+// devp2p sessions and the `eth` protocol, versions 68 and 69.
+
+/// One connection's bytes. The program provides it over a socket.
+pub service Wire {
+    /// Exactly `n` bytes; fails when the peer closes or stops answering first.
+    fn read(n: u64) -> Vec<u8> fails { Error };
+    fn write(bytes: [u8]) fails { Error };
+}
+
+/// What this node tells peers about itself.
+pub struct Identity {
+    pub secret: uint.U256
+    pub client: str
+    pub config: beth.primitives.ChainConfig
+}
+
+/// An established session with a peer that is on the same chain.
+pub struct Peer {
+    priv session: Session
+    pub version: u64
+    pub key: beth.crypto.PublicKey
+    pub client: str
+    pub head: beth.primitives.B256
+    priv next_request: u64
+}
+
+priv const HELLO: u64 = 0
+priv const DISCONNECT: u64 = 1
+priv const PING: u64 = 2
+priv const PONG: u64 = 3
+/// `eth` is the only shared capability, so it starts right after devp2p's own 16 ids.
+priv const ETH: u64 = 16
+priv const STATUS: u64 = ETH
+priv const GET_HEADERS: u64 = ETH + 3
+priv const HEADERS: u64 = ETH + 4
+priv const GET_BODIES: u64 = ETH + 5
+priv const BODIES: u64 = ETH + 6
+priv const GET_POOLED: u64 = ETH + 9
+priv const POOLED: u64 = ETH + 10
+priv const GET_RECEIPTS: u64 = ETH + 15
+priv const RECEIPTS: u64 = ETH + 16
+
+priv const MAX_HEADERS: u64 = 1024
+priv const SOFT_REPLY: u64 = 2 * 1024 * 1024
+
+priv fn send(mut s: Session, id: u64, body: [u8]) needs { Wire } fails { Error } {
+    let packed = snappy.compress(body) catch { _ => fail .TooLarge }
+    Wire.write(s.seal(id, packed)?)?
+}
+
+priv fn receive_raw(mut s: Session) -> (u64, Vec<u8>) needs { Wire } fails { Error } {
+    let size = s.open_header(Wire.read(HEADER_LEN)?)?
+    s.open_body(Wire.read(body_len(size))?, size)?
+}
+
+/// Reads one message. Devp2p housekeeping is dealt with here and comes back as `None`.
+priv fn receive_one(mut s: Session) -> Option<(u64, Vec<u8>)> needs { Wire } fails { Error } {
+    let (id, packed) = receive_raw(mut s)?
+    let body = snappy.decompress(packed, MAX_MESSAGE) catch { _ => fail .Malformed }
+    match id {
+        k if k == DISCONNECT => fail .Disconnected(reason(body))
+        k if k == PING => send(mut s, PONG, [0xc0])?
+        k if k == PONG => {}
+        _ => return .Some((id, body))
+    }
+    .None
+}
+
+/// The next message that is not devp2p housekeeping.
+priv fn receive(mut s: Session) -> (u64, Vec<u8>) needs { Wire } fails { Error } {
+    while true { if receive_one(mut s)? is .Some(m) { return m } }
+    fail .Closed
+}
+
+/// The reason byte, which clients send bare or in a list.
+priv fn reason(body: [u8]) -> u64 {
+    let r = beth.rlp.Reader.new(body)
+    if !(r.is_list() ?? false) { return r.u64() ?? 0 }
+    let inner = r.list() ?? beth.rlp.Reader.new([])
+    inner.u64() ?? 0
+}
+
+// ---- fork identity ----
+
+/// Activation times after genesis, ascending and without repeats (EIP-2124, EIP-7892).
+priv fn fork_times(c: beth.primitives.ChainConfig, genesis_time: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if c.chain_id == 1 && genesis_time == 0 {
+        // Mainnet's earlier forks were by block number and still count.
+        for n in [1150000u64, 1920000, 2463000, 2675000, 4370000, 7280000, 9069000, 9200000, 12244000, 12965000, 13773000, 15050000] { out.push(n) }
+    }
+    let times: Vec<u64> = []
+    for t in [c.shanghai, c.cancun, c.prague, c.osaka] { if t is .Some(x) { times.push(x) } }
+    for b in c.blobs { times.push(b.time) }
+    times.sort()
+    times.dedup()
+    for t in times { if t > genesis_time { out.push(t) } }
+    out
+}
+
+/// CRC-32 over the genesis hash and each fork passed, with the next fork still to come (0 for none).
+pub fn fork_id(c: beth.primitives.ChainConfig, genesis: beth.primitives.B256, genesis_time: u64, now: u64) -> (u32, u64) {
+    let sum = std.hash.crc32(genesis.bytes)
+    for t in fork_times(c, genesis_time) {
+        if t > now { return (sum, t) }
+        sum = add_fork(sum, t)
+    }
+    (sum, 0)
+}
+
+priv fn add_fork(sum: u32, t: u64) -> u32 {
+    let b: Vec<u8> = []
+    b.push_u64_be(t)
+    std.hash.crc32_from(sum, b)
+}
+
+/// Whether a peer's fork hash is any stage of our own schedule.
+priv fn knows_fork(c: beth.primitives.ChainConfig, genesis: beth.primitives.B256, genesis_time: u64, hash: u32) -> bool {
+    let sum = std.hash.crc32(genesis.bytes)
+    if sum == hash { return true }
+    for t in fork_times(c, genesis_time) {
+        sum = add_fork(sum, t)
+        if sum == hash { return true }
+    }
+    false
+}
+
+// ---- opening a session ----
+
+priv fn hello(id: Identity) -> Vec<u8> fails { beth.crypto.KeyError } {
+    let b: Vec<u8> = []
+    beth.rlp.put_u64(mut b, 5)
+    beth.rlp.put_bytes(mut b, std.bytes.of_str(id.client))
+    let caps = b.len()
+    for v in [68u64, 69] {
+        let at = b.len()
+        beth.rlp.put_bytes(mut b, b"eth")
+        beth.rlp.put_u64(mut b, v)
+        beth.rlp.wrap_list(mut b, at)
+    }
+    beth.rlp.wrap_list(mut b, caps)
+    beth.rlp.put_u64(mut b, 0)
+    beth.rlp.put_bytes(mut b, beth.crypto.public_key(id.secret)?.bytes)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+/// The peer's name and the best `eth` version both sides have.
+priv fn read_hello(body: [u8]) -> (str, u64) fails { Error } {
+    let best: u64 = 0
+    let name: Vec<u8> = []
+    try {
+        let top = beth.rlp.Reader.new(body)
+        let r = top.list()?
+        let _ = r.u64()?
+        name = r.bytes()?.to_vec()
+        let caps = r.list()?
+        while !caps.is_done() {
+            let c = caps.list()?
+            let cap = c.bytes()?.to_vec()
+            let v = c.u64()?
+            if cap == b"eth" && (v == 68 || v == 69) { best = std.num.max(best, v) }
+        }
+    } catch { e => fail from_rlp(e) }
+    if best == 0 { fail .Incompatible }
+    (std.text.from_utf8_lossy(name), best)
+}
+
+priv struct ChainTip { genesis: beth.primitives.B256, genesis_time: u64, head: beth.primitives.B256, number: u64, time: u64 }
+
+priv fn chain_tip() -> ChainTip needs { beth.db.Store } fails { beth.db.Error } {
+    let genesis = beth.evm.pointer(.Genesis)? ?? fail beth.db.Error.Missing(.Meta)
+    let head = beth.evm.pointer(.Head)? ?? fail beth.db.Error.Missing(.Meta)
+    let g = beth.evm.header(genesis)? ?? fail beth.db.Error.Missing(.Header)
+    let h = beth.evm.header(head)? ?? fail beth.db.Error.Missing(.Header)
+    ChainTip { genesis, genesis_time: g.timestamp, head, number: h.number, time: h.timestamp }
+}
+
+priv fn status(c: beth.primitives.ChainConfig, t: ChainTip, version: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_u64(mut b, version)
+    beth.rlp.put_u64(mut b, c.chain_id)
+    if version == 68 {
+        // Total difficulty stopped growing at the merge.
+        beth.rlp.put_u64(mut b, 0)
+        beth.rlp.put_bytes(mut b, t.head.bytes)
+    }
+    beth.rlp.put_bytes(mut b, t.genesis.bytes)
+    let at = b.len()
+    let (hash, next) = fork_id(c, t.genesis, t.genesis_time, t.time)
+    beth.rlp.put_bytes(mut b, [(hash >> 24).to_u8(), (hash >> 16).to_u8(), (hash >> 8).to_u8(), hash.to_u8()])
+    beth.rlp.put_u64(mut b, next)
+    beth.rlp.wrap_list(mut b, at)
+    if version == 69 {
+        beth.rlp.put_u64(mut b, 0)
+        beth.rlp.put_u64(mut b, t.number)
+        beth.rlp.put_bytes(mut b, t.head.bytes)
+    }
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+/// The peer's head, if it is on our chain.
+priv fn read_status(c: beth.primitives.ChainConfig, t: ChainTip, version: u64, body: [u8]) -> beth.primitives.B256 fails { Error } {
+    let same_chain = false
+    let head = beth.primitives.B256.ZERO
+    try {
+        let top = beth.rlp.Reader.new(body)
+        let r = top.list()?
+        let v = r.u64()?
+        let network = r.u64()?
+        if version == 68 {
+            let _ = r.u256()?
+            head = r.b256()?
+        }
+        let genesis = r.b256()?
+        let f = r.list()?
+        let hash: u32 = 0
+        for x in f.bytes()? { hash = hash << 8 | x.to_u32() }
+        if version == 69 {
+            let _ = r.u64()?
+            let _ = r.u64()?
+            head = r.b256()?
+        }
+        same_chain = v == version && network == c.chain_id && genesis == t.genesis && knows_fork(c, t.genesis, t.genesis_time, hash)
+    } catch { e => fail from_rlp(e) }
+    if !same_chain { fail .Incompatible }
+    head
+}
+
+/// Exchanges Hello and Status on a fresh session.
+priv fn introduce(id: Identity, move s: Session, key: beth.crypto.PublicKey) -> Peer needs { Wire, beth.db.Store } fails { Error } {
+    let session = s
+    // Hello travels uncompressed; everything after it is Snappy.
+    let mine = hello(id) catch { _ => fail .BadKey }
+    Wire.write(session.seal(HELLO, mine)?)?
+    let (kind, body) = receive_raw(mut session)?
+    if kind == DISCONNECT { fail .Disconnected(reason(body)) }
+    if kind != HELLO { fail .Malformed }
+    let (client, version) = read_hello(body)?
+    let tip = chain_tip() catch { e => fail .Store(e) }
+    send(mut session, STATUS, status(id.config, tip, version))?
+    let (kind, body) = receive(mut session)?
+    if kind != STATUS { fail .Malformed }
+    let head = read_status(id.config, tip, version, body)?
+    Peer { session, version, key, client, head, next_request: 1 }
+}
+
+priv fn read_packet() -> Vec<u8> needs { Wire } fails { Error } {
+    let size = Wire.read(2)?
+    let n = size[0].to_u64() << 8 | size[1].to_u64()
+    // Pre-EIP-8 packets start with 0x04; no current client sends them.
+    if n < ECIES_OVERHEAD || n > 4096 { fail .Malformed }
+    let out = size.clone()
+    out.push_bytes(Wire.read(n)?)
+    out
+}
+
+/// Opens a session with the peer that owns `remote`.
+pub fn dial(id: Identity, remote: beth.crypto.PublicKey, e: Entropy) -> Peer needs { Wire, beth.db.Store } fails { Error } {
+    let auth = make_auth(id.secret, remote, e) catch { _ => fail .BadKey }
+    Wire.write(auth)?
+    introduce(id, read_ack(id.secret, read_packet()?, auth, e)?, remote)?
+}
+
+/// Answers a peer that dialled us.
+pub fn accept(id: Identity, e: Entropy) -> Peer needs { Wire, beth.db.Store } fails { Error } {
+    let packet = read_packet()?
+    let auth = read_auth(id.secret, packet)?
+    let (ack, s) = make_ack(auth, packet, e) catch { _ => fail .BadKey }
+    Wire.write(ack)?
+    introduce(id, s, auth.remote)?
+}
+
+// ---- answering requests ----
+
+/// Serves blocks and receipts until the peer leaves.
+pub fn serve(mut p: Peer) needs { Wire, beth.db.Store } fails { Error } { while true { p.turn()? } }
+
+/// Reads one message and answers it if it asks for something.
+pub fn Peer.turn(mut p: Peer) needs { Wire, beth.db.Store } fails { Error } {
+    if receive_one(mut p.session)? is .Some((kind, body)) { answer(mut p, kind, body)? }
+}
+
+/// Shows the peer that this side is still there.
+pub fn Peer.ping(mut p: Peer) needs { Wire } fails { Error } { send(mut p.session, PING, [0xc0])? }
+
+priv fn answer(mut p: Peer, kind: u64, body: [u8]) needs { Wire, beth.db.Store } fails { Error } {
+    let reply = match kind {
+        k if k == GET_HEADERS => (HEADERS, answer_headers(body)?)
+        k if k == GET_BODIES => (BODIES, answer_by_hash(body, .Bodies, p.version)?)
+        k if k == GET_RECEIPTS => (RECEIPTS, answer_by_hash(body, .Receipts, p.version)?)
+        // Pooled transactions live with the RPC node, so there are none to give here.
+        k if k == GET_POOLED => (POOLED, answer_by_hash(body, .Nothing, p.version)?)
+        // Announcements need no answer; blocks reach this node through the Engine API or by asking for them.
+        _ => return
+    }
+    send(mut p.session, reply.0, reply.1)?
+}
+
+priv fn answer_headers(body: [u8]) -> Vec<u8> needs { beth.db.Store } fails { Error } {
+    let out: Vec<u8> = []
+    let request: u64 = 0
+    let start: Option<beth.primitives.B256> = .None
+    let number: Option<u64> = .None
+    let amount: u64 = 0
+    let skip: u64 = 0
+    let reverse = false
+    try {
+        let top = beth.rlp.Reader.new(body)
+        let r = top.list()?
+        request = r.u64()?
+        let q = r.list()?
+        let origin = q.bytes()?.to_vec()
+        if origin.len() == 32 {
+            start = .Some(beth.primitives.B256.from_slice(origin))
+        } else {
+            number = .Some((uint.U256.from_be_slice(origin) ?? uint.U256.MAX).to_u64_saturating())
+        }
+        amount = q.u64()?
+        skip = q.u64()?
+        reverse = q.u64()? != 0
+    } catch { e => fail from_rlp(e) }
+    beth.rlp.put_u64(mut out, request)
+    let list = out.len()
+    try {
+        if start is .Some(h) && beth.evm.header(h)? is .Some(x) {
+            // Parents are found by hash, so this also serves side chains and stands while the head moves.
+            if reverse && skip == 0 {
+                put_ancestors(mut out, x, std.num.min(amount, MAX_HEADERS))?
+                beth.rlp.wrap_list(mut out, list)
+                beth.rlp.wrap_list(mut out, 0)
+                return out
+            }
+            // Otherwise a side-chain start gets only itself: the rest is looked up by number.
+            number = .Some(x.number)
+            if beth.evm.canonical_hash(x.number)? != start {
+                out.push_bytes(beth.rlp.encode_header(x))
+                number = .None
+            }
+        }
+        if number is .Some(first) {
+            let at = first
+            for _ in 0..std.num.min(amount, MAX_HEADERS) {
+                let .Some(hash) = beth.evm.canonical_hash(at)? else { break }
+                let .Some(h) = beth.evm.header(hash)? else { break }
+                out.push_bytes(beth.rlp.encode_header(h))
+                if out.len() > SOFT_REPLY { break }
+                let step = uint.U256.from_u64(skip).wrapping_add(uint.U256.ONE)
+                let next = if reverse { uint.U256.from_u64(at).checked_sub(step) ?? uint.U256.MAX } else { uint.U256.from_u64(at).wrapping_add(step) }
+                if next.gt(uint.U256.from_u64(std.u64.MAX)) { break }
+                at = next.low_u64()
+            }
+        }
+    } catch { e => fail .Store(e) }
+    beth.rlp.wrap_list(mut out, list)
+    beth.rlp.wrap_list(mut out, 0)
+    out
+}
+
+/// `h` and the headers before it, newest first.
+priv fn put_ancestors(mut out: Vec<u8>, h: beth.primitives.Header, amount: u64) needs { beth.db.Store } fails { beth.db.Error } {
+    let at = h.clone()
+    for i in 0..amount {
+        out.push_bytes(beth.rlp.encode_header(at))
+        if out.len() > SOFT_REPLY || at.number == 0 || i + 1 == amount { break }
+        let .Some(parent) = beth.evm.header(at.parent_hash)? else { break }
+        at = parent
+    }
+}
+
+@derive(Copy)
+priv enum Wanted { Bodies, Receipts, Nothing }
+
+priv fn answer_by_hash(body: [u8], want: Wanted, version: u64) -> Vec<u8> needs { beth.db.Store } fails { Error } {
+    let hashes: Vec<beth.primitives.B256> = []
+    let request: u64 = 0
+    try {
+        let top = beth.rlp.Reader.new(body)
+        let r = top.list()?
+        request = r.u64()?
+        let hs = r.list()?
+        while !hs.is_done() && hashes.len() < MAX_HEADERS { hashes.push(hs.b256()?) }
+    } catch { e => fail from_rlp(e) }
+    let out: Vec<u8> = []
+    beth.rlp.put_u64(mut out, request)
+    let list = out.len()
+    try {
+        for h in hashes {
+            match want {
+                .Bodies => if beth.evm.block(h)? is .Some(b) { out.push_bytes(beth.rlp.encode_body(b)) }
+                .Receipts => if beth.evm.receipts(h)? is .Some(rs) { put_receipts(mut out, rs, version) }
+                .Nothing => {}
+            }
+            if out.len() > SOFT_REPLY { break }
+        }
+    } catch { e => fail .Store(e) }
+    beth.rlp.wrap_list(mut out, list)
+    beth.rlp.wrap_list(mut out, 0)
+    out
+}
+
+/// eth/69 drops the bloom and puts the type inside the list (EIP-7642).
+priv fn put_receipts(mut out: Vec<u8>, rs: Vec<beth.primitives.Receipt>, version: u64) {
+    let from = out.len()
+    for r in rs {
+        if version == 69 {
+            let at = out.len()
+            beth.rlp.put_u64(mut out, r.ty.to_u64())
+            beth.rlp.put_u64(mut out, if r.success { 1 } else { 0 })
+            beth.rlp.put_u64(mut out, r.cumulative_gas)
+            beth.rlp.put_logs(mut out, r.logs)
+            beth.rlp.wrap_list(mut out, at)
+        } else {
+            let e = beth.rlp.encode_receipt(r)
+            if r.ty == 0 { out.push_bytes(e) } else { beth.rlp.put_bytes(mut out, e) }
+        }
+    }
+    beth.rlp.wrap_list(mut out, from)
+}
+
+// ---- asking for blocks ----
+
+/// Sends a request and returns the items of the reply that carries its id. What the peer asks meanwhile is answered.
+priv fn request(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>) -> Vec<Vec<u8>> needs { Wire, beth.db.Store } fails { Error } {
+    let id = p.next_request
+    p.next_request += 1
+    let b: Vec<u8> = []
+    beth.rlp.put_u64(mut b, id)
+    b.push_bytes(query)
+    beth.rlp.wrap_list(mut b, 0)
+    send(mut p.session, kind, b)?
+    while true {
+        let (got, body) = receive(mut p.session)?
+        if got != reply {
+            answer(mut p, got, body)?
+            continue
+        }
+        let out: Vec<Vec<u8>> = []
+        let matches = false
+        try {
+            let top = beth.rlp.Reader.new(body)
+            let r = top.list()?
+            matches = r.u64()? == id
+            let items = r.list()?
+            while matches && !items.is_done() { out.push(items.raw()?.to_vec()) }
+        } catch { e => fail from_rlp(e) }
+        if matches { return out }
+    }
+    fail .Closed
+}
+
+/// Up to `amount` canonical headers from `number` upwards, checked to form a chain.
+pub fn Peer.headers(mut p: Peer, number: u64, amount: u64) -> Vec<beth.primitives.Header> needs { Wire, beth.db.Store } fails { Error } {
+    let q: Vec<u8> = []
+    beth.rlp.put_u64(mut q, number)
+    beth.rlp.put_u64(mut q, amount)
+    beth.rlp.put_u64(mut q, 0)
+    beth.rlp.put_u64(mut q, 0)
+    beth.rlp.wrap_list(mut q, 0)
+    let out: Vec<beth.primitives.Header> = []
+    for raw in request(mut p, GET_HEADERS, HEADERS, q)? {
+        let h = beth.rlp.decode_header(raw) catch { e => fail from_rlp(e) }
+        if h.number != number + out.len() { fail .Malformed }
+        if out.len() > 0 && h.parent_hash != beth.rlp.header_hash(out[out.len() - 1]) { fail .Malformed }
+        out.push(h)
+    }
+    if out.len() > amount { fail .Malformed }
+    out
+}
+
+/// Up to `amount` headers from the block `from` back towards genesis, newest first. Each one hashes to what
+/// the one before it names as its parent, so the peer cannot substitute any.
+priv fn ancestors(mut p: Peer, from: beth.primitives.B256, amount: u64) -> Vec<beth.primitives.Header> needs { Wire, beth.db.Store } fails { Error } {
+    let q: Vec<u8> = []
+    beth.rlp.put_bytes(mut q, from.bytes)
+    beth.rlp.put_u64(mut q, amount)
+    beth.rlp.put_u64(mut q, 0)
+    beth.rlp.put_u64(mut q, 1)
+    beth.rlp.wrap_list(mut q, 0)
+    let out: Vec<beth.primitives.Header> = []
+    let want = from
+    for raw in request(mut p, GET_HEADERS, HEADERS, q)? {
+        let h = beth.rlp.decode_header(raw) catch { e => fail from_rlp(e) }
+        if out.len() == amount || beth.rlp.header_hash(h) != want { fail .Malformed }
+        want = h.parent_hash
+        out.push(h)
+    }
+    out
+}
+
+/// The blocks belonging to `headers`; a peer may return only the first few.
+priv fn bodies(mut p: Peer, headers: Vec<beth.primitives.Header>) -> Vec<beth.primitives.Block> needs { Wire, beth.db.Store } fails { Error } {
+    let q: Vec<u8> = []
+    for h in headers { beth.rlp.put_bytes(mut q, beth.rlp.header_hash(h).bytes) }
+    beth.rlp.wrap_list(mut q, 0)
+    let raw = request(mut p, GET_BODIES, BODIES, q)?
+    if raw.is_empty() || raw.len() > headers.len() { fail .Malformed }
+    let out: Vec<beth.primitives.Block> = []
+    for i in 0..raw.len() { out.push(beth.rlp.decode_body(headers[i], raw[i]) catch { e => fail from_rlp(e) }) }
+    out
+}
+
+/// How a sync ended.
+@derive(Copy)
+pub enum Synced {
+    /// The peer has nothing newer.
+    UpToDate { imported: u64 }
+    /// The peer sent a block that is not valid.
+    BadBlock { number: u64, why: beth.evm.BadBlock }
+    /// The block asked for is unknown to the peer, or its chain does not start at our genesis.
+    Unreachable
+}
+
+/// The newest block number at which the peer's chain and ours agree.
+priv fn common_ancestor(mut p: Peer) -> u64 needs { Wire, beth.db.Store } fails { Error, beth.db.Error } {
+    let head = beth.evm.pointer(.Head)? ?? fail beth.db.Error.Missing(.Meta)
+    let h = beth.evm.header(head)? ?? fail beth.db.Error.Missing(.Header)
+    let n = h.number
+    while n > 0 {
+        let theirs = p.headers(n, 1)?
+        if theirs.len() == 1 && beth.evm.canonical_hash(n)? == .Some(beth.rlp.header_hash(theirs[0])) { break }
+        n -= 1
+    }
+    n
+}
+
+/// Follows the peer's canonical chain from where ours leaves it, running and checking every block.
+/// This takes the peer's word for which chain is canonical, as a consensus client otherwise decides:
+/// use it with peers you run.
+pub fn sync(mut p: Peer, config: beth.primitives.ChainConfig, key: std.crypto.SipKey, keep: Option<u64>) -> Synced
+    needs { Wire, beth.db.Store, std.tasks.Tasks } fails { Error, beth.db.Error }
+{
+    let at = common_ancestor(mut p)?
+    let imported: u64 = 0
+    let recent = if keep is .Some(_) { beth.evm.Recent.with_journal() } else { beth.evm.Recent.new() }
+    while true {
+        let headers = p.headers(at + 1, 128)?
+        if headers.is_empty() { break }
+        let blocks = bodies(mut p, headers)?
+        let last = beth.primitives.B256.ZERO
+        for b in blocks {
+            match beth.evm.import_block(b, beth.evm.Known {}, config, key, mut recent)? {
+                .Ok(hash) => last = hash
+                .Err(why) => return .BadBlock { number: b.header.number, why }
+            }
+            at += 1
+            imported += 1
+        }
+        beth.evm.set_head(last)?
+        if keep is .Some(k) { while beth.evm.prune_states(k)? {} }
+        beth.db.Store.commit()?
+    }
+    .UpToDate(imported)
+}

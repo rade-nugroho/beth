@@ -1,0 +1,66 @@
+namespace beth.eest
+
+/// Every `.json` file at or below `path`.
+priv fn find_files(path: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.ends_with(".json") {
+        out.push(path.clone())
+        return
+    }
+    let entries = std.sys.Fs.list(path)?
+    for e in entries {
+        let child = std.path.join(path, e.name)
+        if e.kind is .Dir || e.name.ends_with(".json") { find_files(child, mut out)? }
+    }
+}
+
+/// Runs every test in one fixture file.
+priv fn run_file(path: str) -> Report needs { std.sys.Fs, std.tasks.Tasks } {
+    let r = Report.new()
+    let bytes = std.sys.Fs.read(path) catch { e => {
+        r.failures.push("$path: $e")
+        return r
+    } }
+    let doc = std.json.Cursor.new(bytes)
+    try {
+        while doc.next_field()? is .Some(entry) {
+            let name = beth.rpc.field_name(entry)
+            provide { beth.db.Store.Memory } {
+                try { run_test(name, entry.value, mut r)? } catch {
+                    beth.rpc.BadJson { what } => r.failures.push("$name: bad fixture: $what")
+                    beth.db.Error.Backend(_) | beth.db.Error.Missing(_) | beth.db.Error.Corrupt(_) => r.failures.push("$name: state is not readable")
+                }
+            }
+        }
+    } catch { e => r.failures.push("$path: $e") }
+    r
+}
+
+priv fn run_test(name: str, t: std.json.Cursor, mut r: Report) needs { beth.db.Store, std.tasks.Tasks } fails { beth.rpc.BadJson, beth.db.Error } {
+    if beth.rpc.maybe(t, "post")? is .Some(_) {
+        run_state_test(name, t, mut r)?
+    } else if beth.rpc.maybe(t, "genesisRLP")? is .Some(_) {
+        run_blockchain_test(name, t, mut r)?
+    } else if beth.rpc.maybe(t, "engineNewPayloads")? is .Some(_) {
+        run_engine_test(name, t, mut r)?
+    } else {
+        r.skipped += 1
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files: Vec<str> = []
+        let args = std.os.args()
+        for a in args { find_files(a, mut files)? }
+        let reports = std.tasks.par_map_dynamic(files, 1) { f => run_file(f) }
+        let total = Report.new()
+        for r in reports {
+            total.passed += r.passed
+            total.skipped += r.skipped
+            for f in r.failures { total.failures.push(f.clone()) }
+        }
+        for f in total.failures { std.sys.Stdio.write_out("FAIL $f\n")? }
+        std.sys.Stdio.write_out("${files.len()} files: ${total.passed} passed, ${total.failures.len()} failed, ${total.skipped} skipped\n")?
+        if total.failures.is_empty() { 0 } else { 1 }
+    }
+}

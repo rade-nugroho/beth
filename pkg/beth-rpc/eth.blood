@@ -1,0 +1,487 @@
+namespace beth.rpc
+
+/// The block a tag, number, hash or EIP-1898 object names. "pending" means the head: Beth has no
+/// pending block of its own.
+priv fn find_block(which: Option<std.json.Cursor>) -> Option<beth.primitives.B256> needs { beth.db.Store } fails { BadJson, beth.db.Error } {
+    let .Some(c) = which else { return beth.evm.pointer(.Head)? }
+    if (c.kind() ?? .Null) is .Object {
+        if maybe(c, "blockHash")? is .Some(h) { return known(read_b256(h, "blockHash")?)? }
+        return beth.evm.canonical_hash(read_u64(need(c, "blockNumber")?, "blockNumber")?)?
+    }
+    let s = text(c, "block")?
+    match s {
+        "latest" | "pending" => beth.evm.pointer(.Head)?
+        "earliest" => beth.evm.canonical_hash(0)?
+        "safe" => beth.evm.pointer(.Safe)?
+        "finalized" => beth.evm.pointer(.Finalized)?
+        _ => if s.len() == 66 { known(read_b256(c, "block")?)? } else { beth.evm.canonical_hash(read_u64(c, "block")?)? }
+    }
+}
+
+priv fn known(h: beth.primitives.B256) -> Option<beth.primitives.B256> needs { beth.db.Store } fails { beth.db.Error } {
+    if beth.evm.header(h)? is .Some(_) { .Some(h) } else { .None }
+}
+
+/// What a read takes from the node and from the parts of the store that change: the head, the canonical
+/// index and the pool. Taken in one go, so that every read sees a single head.
+priv struct Pin {
+    config: beth.primitives.ChainConfig
+    key: std.crypto.SipKey
+    head: beth.primitives.B256
+    /// The block the request names, if there is one.
+    block: Option<beth.primitives.B256>
+    /// Where a log query starts.
+    from: Option<beth.primitives.B256>
+    /// Where the transaction the request names is, or the transaction itself while it waits in the pool.
+    place: Option<(beth.primitives.B256, u64)>
+    pooled: Option<beth.primitives.Transaction>
+    /// Number of the block being synced to, once peers have shown it; 0 before.
+    syncing: Option<u64>
+}
+
+/// The state root of a block whose state is still kept.
+priv fn need_state(hash: beth.primitives.B256) -> beth.primitives.B256 needs { beth.db.Store } fails { jsonrpc.RpcError, beth.db.Error } {
+    let h = need_header(hash)?
+    if !beth.evm.has_state(h.state_root)? { fail jsonrpc.RpcError.new(-32000, "the state of block ${h.number} is no longer kept") }
+    h.state_root
+}
+
+/// Which parameter of a method names a block.
+priv fn block_param(method: str) -> Option<u64> {
+    match method {
+        "eth_getBlockByNumber" | "eth_getBlockByHash" | "eth_getBlockTransactionCountByNumber" | "eth_getBlockTransactionCountByHash"
+            | "eth_getBlockReceipts" => .Some(0)
+        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_call" | "eth_estimateGas" | "eth_feeHistory" => .Some(1)
+        "eth_getStorageAt" | "eth_getProof" => .Some(2)
+        _ => .None
+    }
+}
+
+priv fn pin(n: Node, method: str, params: std.json.Cursor) -> Pin needs { beth.db.Store } fails { BadJson, beth.db.Error } {
+    let p = Pin {
+        config: n.config.clone(), key: n.key, head: head_hash()?, block: .None, from: .None, place: .None, pooled: .None
+        syncing: if n.wanted is .Some(_) { .Some(n.top) } else { .None }
+    }
+    if block_param(method) is .Some(i) { p.block = find_block(arg(params, i))? }
+    if method == "eth_getLogs" {
+        let filter = need_arg(params, 0, "filter")?
+        if maybe(filter, "blockHash")? is .Some(h) {
+            p.block = known(read_b256(h, "blockHash")?)?
+        } else {
+            p.from = find_block(maybe(filter, "fromBlock")?)?
+            p.block = find_block(maybe(filter, "toBlock")?)?
+        }
+    }
+    if method == "eth_getTransactionByHash" || method == "eth_getTransactionReceipt" {
+        let hash = read_b256(need_arg(params, 0, "hash")?, "hash")?
+        p.place = beth.evm.find_transaction(hash)?
+        if n.pool.find(hash) is .Some(found) { p.pooled = .Some(found.0) }
+    }
+    p
+}
+
+priv fn must(block: Option<beth.primitives.B256>) -> beth.primitives.B256 fails { jsonrpc.RpcError } {
+    block ?? fail jsonrpc.RpcError.new(-32000, "unknown block")
+}
+
+/// The state after the block the request names.
+priv fn world_at(p: Pin) -> beth.evm.World needs { beth.db.Store } fails { jsonrpc.RpcError, beth.db.Error } {
+    beth.evm.World.new(need_state(must(p.block)?)?, p.key)
+}
+
+priv fn env_at(p: Pin, hash: beth.primitives.B256) -> beth.evm.BlockEnv needs { beth.db.Store } fails { beth.db.Error } {
+    let h = need_header(hash)?
+    beth.evm.block_env(h, p.config, beth.evm.ancestors(h.parent_hash)?)
+}
+
+/// The block `last` and those before it down to number `first`, oldest first. Goes by parent hash, so a
+/// head that moves meanwhile changes nothing.
+priv fn branch(last: beth.primitives.B256, first: u64) -> Vec<(beth.primitives.B256, beth.primitives.Header)> needs { beth.db.Store } fails { beth.db.Error } {
+    let out: Vec<(beth.primitives.B256, beth.primitives.Header)> = []
+    let at = last
+    while true {
+        let h = need_header(at)?
+        let parent = h.parent_hash
+        let done = h.number <= first
+        out.push((at, h))
+        if done { break }
+        at = parent
+    }
+    out.reverse()
+    out
+}
+
+priv struct CallRequest {
+    from: beth.primitives.Address
+    to: Option<beth.primitives.Address>
+    gas: Option<u64>
+    price: uint.U256
+    value: uint.U256
+    data: Vec<u8>
+}
+
+priv fn read_call(c: std.json.Cursor) -> CallRequest fails { BadJson } {
+    let data = maybe(c, "input")?
+    if data is .None { data = maybe(c, "data")? }
+    let price = maybe(c, "gasPrice")?
+    if price is .None { price = maybe(c, "maxFeePerGas")? }
+    CallRequest {
+        from: if maybe(c, "from")? is .Some(v) { read_address(v, "from")? } else { beth.primitives.Address.ZERO }
+        to: if maybe(c, "to")? is .Some(v) { .Some(read_address(v, "to")?) } else { .None }
+        gas: if maybe(c, "gas")? is .Some(v) { .Some(read_u64(v, "gas")?) } else { .None }
+        price: if price is .Some(v) { read_u256(v, "gasPrice")? } else { uint.U256.ZERO }
+        value: if maybe(c, "value")? is .Some(v) { read_u256(v, "value")? } else { uint.U256.ZERO }
+        data: if data is .Some(v) { read_data(v, "data")? } else { [] }
+    }
+}
+
+priv fn need_success(o: beth.evm.Outcome) fails { jsonrpc.RpcError } {
+    match o.status {
+        .Success => {}
+        .Reverted => {
+            let hex = beth.primitives.to_hex(o.output)
+            fail jsonrpc.RpcError { code: 3, message: "execution reverted", data: .Some("\"$hex\"") }
+        }
+        .Halted(why) => fail jsonrpc.RpcError.new(-32000, "execution failed: $why")
+    }
+}
+
+/// The smallest gas limit with which the call succeeds.
+priv fn estimate(p: Pin, c: CallRequest, hash: beth.primitives.B256) -> u64 needs { beth.db.Store } fails { jsonrpc.RpcError, beth.db.Error } {
+    let env = env_at(p, hash)?
+    let m = beth.evm.Machine.new(need_state(hash)?, p.key)
+    let shape = beth.primitives.Transaction {
+        max_fee: c.price, priority_fee: c.price, gas_limit: 0, to: c.to, value: c.value, data: c.data.clone()
+        access_list: [], max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: []
+        y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+    let (base, floor) = beth.evm.intrinsic_gas(shape, c.from, env.fork)
+    let top = std.num.min(std.num.min(c.gas ?? env.gas_limit, env.gas_limit), CALL_GAS)
+    top = std.num.min(top, beth.evm.max_gas_limit(env.fork))
+    if top < std.num.max(base, floor) { fail jsonrpc.RpcError.new(-32000, "gas limit is below the intrinsic cost") }
+    let first = m.simulate(env, c.from, c.to, c.value, c.data, top - base, c.price)?
+    need_success(first)?
+    let used = top - first.gas_left
+    let lo = std.num.max(base, floor) - 1
+    let hi = top
+    // Most calls succeed with exactly what they used; try that before searching.
+    if used > lo && m.simulate(env, c.from, c.to, c.value, c.data, used - base, c.price)?.status is .Success { hi = used }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        let ok = mid >= base && m.simulate(env, c.from, c.to, c.value, c.data, mid - base, c.price)?.status is .Success
+        if ok { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+/// An address or a list of them.
+priv fn read_addresses(c: std.json.Cursor) -> Vec<beth.primitives.Address> fails { BadJson } {
+    if !((c.kind() ?? .Null) is .Array) { return [read_address(c, "address")?] }
+    let out: Vec<beth.primitives.Address> = []
+    let items = c
+    while next_item(mut items, "address")? is .Some(a) { out.push(read_address(a, "address")?) }
+    out
+}
+
+/// Accepted values per topic position; an empty list accepts anything.
+priv fn read_topics(c: std.json.Cursor) -> Vec<Vec<beth.primitives.B256>> fails { BadJson } {
+    let out: Vec<Vec<beth.primitives.B256>> = []
+    let items = c
+    while next_item(mut items, "topics")? is .Some(t) {
+        let any: Vec<beth.primitives.B256> = []
+        match t.kind() ?? .Null {
+            .Null => {}
+            .Array => {
+                let options = t
+                while next_item(mut options, "topics")? is .Some(o) { any.push(read_b256(o, "topics")?) }
+            }
+            _ => any.push(read_b256(t, "topics")?)
+        }
+        out.push(any)
+    }
+    out
+}
+
+priv fn log_matches(l: beth.primitives.Log, addresses: Vec<beth.primitives.Address>, topics: Vec<Vec<beth.primitives.B256>>) -> bool {
+    if !addresses.is_empty() && !addresses.contains(l.address) { return false }
+    if topics.len() > l.topics.len() { return false }
+    for i in 0..topics.len() { if !topics[i].is_empty() && !topics[i].contains(l.topics[i]) { return false } }
+    true
+}
+
+priv fn put_logs(p: Pin, filter: std.json.Cursor, mut w: std.json.Writer) needs { beth.db.Store } fails { jsonrpc.RpcError, BadJson, beth.db.Error } {
+    let addresses: Vec<beth.primitives.Address> = if maybe(filter, "address")? is .Some(a) { read_addresses(a)? } else { [] }
+    let topics: Vec<Vec<beth.primitives.B256>> = if maybe(filter, "topics")? is .Some(t) { read_topics(t)? } else { [] }
+    let blocks: Vec<beth.primitives.B256> = []
+    if maybe(filter, "blockHash")? is .Some(_) {
+        blocks.push(must(p.block)?)
+    } else {
+        let from = need_header(must(p.from)?)?.number
+        let last = must(p.block)?
+        let to = need_header(last)?.number
+        if to < from { fail jsonrpc.RpcError.invalid_params("fromBlock is after toBlock") }
+        if to - from >= MAX_LOG_BLOCKS { fail jsonrpc.RpcError.invalid_params("at most $MAX_LOG_BLOCKS blocks per query") }
+        for b in branch(last, from)? { blocks.push(b.0) }
+    }
+    w.begin_array()
+    for hash in blocks {
+        let rs = beth.evm.receipts(hash)? ?? fail beth.db.Error.Missing(.Receipts)
+        if !rs.any({ r => r.logs.any({ l => log_matches(l, addresses, topics) }) }) { continue }
+        let b = beth.evm.block(hash)? ?? fail beth.db.Error.Missing(.Block)
+        let index: u64 = 0
+        for i in 0..rs.len() {
+            let at = Place { block: hash, number: b.header.number, time: b.header.timestamp, index: i, base_fee: b.header.base_fee }
+            for l in rs[i].logs {
+                if log_matches(l, addresses, topics) { put_log(mut w, l, at, beth.rlp.tx_hash(b.transactions[i]), index) }
+                index += 1
+            }
+        }
+    }
+    w.end_array()
+}
+
+priv fn put_proof(mut w: std.json.Writer, name: str, nodes: Vec<Vec<u8>>) {
+    w.key(name)
+    w.begin_array()
+    for p in nodes { w.str(beth.primitives.to_hex(p)) }
+    w.end_array()
+}
+
+priv fn put_account_proof(root: beth.primitives.B256, a: beth.primitives.Address, slots: std.json.Cursor, mut w: std.json.Writer)
+    needs { beth.db.Store } fails { BadJson, beth.db.Error }
+{
+    let t = beth.trie.Trie.at_root(root)
+    let acct = t.account(a)? ?? beth.trie.Account.EMPTY
+    w.begin_object()
+    w.field_str("address", a.hex())
+    put_quantity(mut w, "balance", acct.balance)
+    put_u64(mut w, "nonce", acct.nonce)
+    w.field_str("codeHash", acct.code_hash.hex())
+    w.field_str("storageHash", acct.storage_root.hex())
+    put_proof(mut w, "accountProof", t.prove(beth.primitives.keccak(a.bytes).bytes)?)
+    w.key("storageProof")
+    w.begin_array()
+    let st = beth.trie.Trie.storage_at(beth.primitives.keccak(a.bytes), acct.storage_root)
+    let items = slots
+    let count: u64 = 0
+    while next_item(mut items, "storage keys")? is .Some(k) {
+        count += 1
+        if count > MAX_PROOF_SLOTS { fail BadJson { what: "storage keys (at most $MAX_PROOF_SLOTS)" } }
+        let slot = read_u256(k, "storage key")?
+        w.begin_object()
+        w.field_str("key", beth.primitives.quantity(slot))
+        put_quantity(mut w, "value", st.slot(slot)?)
+        put_proof(mut w, "proof", st.prove(beth.primitives.keccak(slot.to_be_bytes()).bytes)?)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// EIP-1559 fee history, with the tips at each percentile weighted by gas.
+priv fn put_fee_history(from: Pin, params: std.json.Cursor, mut w: std.json.Writer) needs { beth.db.Store } fails { jsonrpc.RpcError, BadJson, beth.db.Error } {
+    let want = std.num.clamp(read_u64(need_arg(params, 0, "blockCount")?, "blockCount")?, 1, 1024)
+    let last = must(from.block)?
+    let newest = need_header(last)?
+    let percentiles: Vec<f64> = []
+    if arg(params, 2) is .Some(ps) {
+        let items = ps
+        while next_item(mut items, "rewardPercentiles")? is .Some(p) {
+            let v = p.as_f64() catch { _ => fail BadJson { what: "rewardPercentiles" } }
+            if v < 0.0 || v > 100.0 || percentiles.len() == MAX_PERCENTILES { fail BadJson { what: "rewardPercentiles" } }
+            percentiles.push(v)
+        }
+    }
+    let count = std.num.min(want, newest.number + 1)
+    let oldest = newest.number + 1 - count
+    let blocks = branch(last, oldest)?
+    w.begin_object()
+    put_u64(mut w, "oldestBlock", oldest)
+    w.key("baseFeePerGas")
+    w.begin_array()
+    for x in blocks { w.str(beth.primitives.quantity(x.1.base_fee)) }
+    w.str(beth.primitives.quantity(beth.evm.next_base_fee(newest)))
+    w.end_array()
+    w.key("gasUsedRatio")
+    w.begin_array()
+    for x in blocks { w.f64(x.1.gas_used.to_f64() / x.1.gas_limit.to_f64()) }
+    w.end_array()
+    if !percentiles.is_empty() {
+        w.key("reward")
+        w.begin_array()
+        for x in blocks {
+            let b = beth.evm.block(x.0)? ?? fail beth.db.Error.Missing(.Block)
+            let rs = beth.evm.receipts(x.0)? ?? fail beth.db.Error.Missing(.Receipts)
+            let tips: Vec<(uint.U256, u64)> = []
+            for i in 0..rs.len() {
+                let before: u64 = if i == 0 { 0 } else { rs[i - 1].cumulative_gas }
+                tips.push((tip(b.transactions[i], b.header.base_fee), rs[i].cumulative_gas - before))
+            }
+            tips.sort_by { x, y => x.0.cmp(y.0) }
+            w.begin_array()
+            for p in percentiles {
+                let threshold = (b.header.gas_used.to_f64() * p / 100.0).to_u64()
+                let sum: u64 = 0
+                let v = uint.U256.ZERO
+                for t in tips {
+                    v = t.0
+                    sum += t.1
+                    if sum >= threshold { break }
+                }
+                w.str(beth.primitives.quantity(v))
+            }
+            w.end_array()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+/// A tip that lately got transactions included: the median over the last 20 blocks, at least 1 gwei
+/// when they were empty.
+priv fn suggested_tip(head: beth.primitives.B256) -> uint.U256 needs { beth.db.Store } fails { beth.db.Error } {
+    let tips: Vec<uint.U256> = []
+    let at = head
+    for _ in 0..20 {
+        let .Some(b) = beth.evm.block(at)? else { break }
+        for t in b.transactions { tips.push(tip(t, b.header.base_fee)) }
+        if b.header.number == 0 { break }
+        at = b.header.parent_hash
+    }
+    if tips.is_empty() { return uint.U256.from_u64(1_000_000_000) }
+    tips.sort()
+    tips[tips.len() / 2]
+}
+
+priv fn send_transaction(mut n: Node, params: std.json.Cursor, mut w: std.json.Writer)
+    needs { beth.db.Store, std.tasks.Tasks } fails { jsonrpc.RpcError, BadJson, beth.db.Error }
+{
+    let raw = read_data(need_arg(params, 0, "transaction")?, "transaction")?
+    let h = need_header(head_hash()?)?
+    let s = beth.evm.World.new(h.state_root, n.key)
+    // No code runs here, so nothing asks for older block hashes.
+    match n.pool.add(raw, beth.evm.block_env(h, n.config, []), mut s)? {
+        .Ok(hash) => w.str(hash.hex())
+        .Err(why) => fail jsonrpc.RpcError.new(-32000, "transaction refused: $why")
+    }
+}
+
+/// Answers a method that changes nothing, without touching the node.
+priv fn read(p: Pin, method: str, params: std.json.Cursor, mut w: std.json.Writer)
+    needs { beth.db.Store } fails { jsonrpc.RpcError, BadJson, beth.db.Error }
+{
+    match method {
+        "web3_clientVersion" => w.str(VERSION)
+        "web3_sha3" => w.str(beth.primitives.keccak(read_data(need_arg(params, 0, "data")?, "data")?).hex())
+        "net_version" => w.str("${p.config.chain_id}")
+        "eth_chainId" => w.str(beth.primitives.quantity_u64(p.config.chain_id))
+        "eth_syncing" => {
+            let .Some(top) = p.syncing else {
+                w.bool(false)
+                return
+            }
+            let at = need_header(p.head)?.number
+            w.begin_object()
+            put_u64(mut w, "startingBlock", at)
+            put_u64(mut w, "currentBlock", at)
+            put_u64(mut w, "highestBlock", std.num.max(top, at))
+            w.end_object()
+        }
+        "eth_blockNumber" => w.str(beth.primitives.quantity_u64(need_header(p.head)?.number))
+        "eth_gasPrice" => {
+            w.str(beth.primitives.quantity(beth.evm.next_base_fee(need_header(p.head)?).saturating_add(suggested_tip(p.head)?)))
+        }
+        "eth_maxPriorityFeePerGas" => w.str(beth.primitives.quantity(suggested_tip(p.head)?))
+        "eth_blobBaseFee" => {
+            let h = need_header(p.head)?
+            let blobs = p.config.blobs_at(h.timestamp)
+            w.str(beth.primitives.quantity(beth.evm.blob_base_fee(beth.evm.next_excess_blob_gas(h, p.config.fork_at(h.timestamp), blobs), blobs)))
+        }
+        "eth_feeHistory" => put_fee_history(p, params, mut w)?
+        "eth_getBalance" => {
+            let s = world_at(p)?
+            w.str(beth.primitives.quantity(s.balance(read_address(need_arg(params, 0, "address")?, "address")?)?))
+        }
+        "eth_getTransactionCount" => {
+            let s = world_at(p)?
+            w.str(beth.primitives.quantity_u64(s.nonce(read_address(need_arg(params, 0, "address")?, "address")?)?))
+        }
+        "eth_getCode" => {
+            let s = world_at(p)?
+            let hash = s.code_hash(read_address(need_arg(params, 0, "address")?, "address")?)?
+            w.str(beth.primitives.to_hex(s.code(hash)?))
+        }
+        "eth_getStorageAt" => {
+            let s = world_at(p)?
+            let a = read_address(need_arg(params, 0, "address")?, "address")?
+            let v = s.storage(a, read_u256(need_arg(params, 1, "slot")?, "slot")?)?
+            w.str(beth.primitives.to_hex(v.to_be_bytes()))
+        }
+        "eth_getProof" => {
+            put_account_proof(need_state(must(p.block)?)?, read_address(need_arg(params, 0, "address")?, "address")?, need_arg(params, 1, "storage keys")?, mut w)?
+        }
+        "eth_call" => {
+            let c = read_call(need_arg(params, 0, "call")?)?
+            let hash = must(p.block)?
+            let m = beth.evm.Machine.new(need_state(hash)?, p.key)
+            let out = m.simulate(env_at(p, hash)?, c.from, c.to, c.value, c.data, std.num.min(c.gas ?? CALL_GAS, CALL_GAS), c.price)?
+            need_success(out)?
+            w.str(beth.primitives.to_hex(out.output))
+        }
+        "eth_estimateGas" => {
+            let c = read_call(need_arg(params, 0, "call")?)?
+            w.str(beth.primitives.quantity_u64(estimate(p, c, must(p.block)?)?))
+        }
+        "eth_getBlockByNumber" | "eth_getBlockByHash" => {
+            let full = if arg(params, 1) is .Some(v) { v.as_bool() ?? false } else { false }
+            let _ = need_arg(params, 0, "block")?
+            let .Some(hash) = p.block else {
+                w.null()
+                return
+            }
+            put_block(mut w, beth.evm.block(hash)? ?? fail beth.db.Error.Missing(.Block), hash, full)
+        }
+        "eth_getBlockTransactionCountByNumber" | "eth_getBlockTransactionCountByHash" => {
+            let _ = need_arg(params, 0, "block")?
+            let .Some(hash) = p.block else {
+                w.null()
+                return
+            }
+            let b = beth.evm.block(hash)? ?? fail beth.db.Error.Missing(.Block)
+            w.str(beth.primitives.quantity_u64(b.transactions.len()))
+        }
+        "eth_getTransactionByHash" => if p.place is .Some((block, i)) {
+            let b = beth.evm.block(block)? ?? fail beth.db.Error.Missing(.Block)
+            put_transaction(mut w, b.transactions[i], .Some(Place {
+                block, number: b.header.number, time: b.header.timestamp, index: i, base_fee: b.header.base_fee
+            }))
+        } else if p.pooled is .Some(tx) {
+            put_transaction(mut w, tx, .None)
+        } else {
+            w.null()
+        }
+        "eth_getTransactionReceipt" => {
+            let .Some((hash, i)) = p.place else {
+                w.null()
+                return
+            }
+            let b = beth.evm.block(hash)? ?? fail beth.db.Error.Missing(.Block)
+            let rs = beth.evm.receipts(hash)? ?? fail beth.db.Error.Missing(.Receipts)
+            put_receipt(mut w, b, hash, rs, i, p.config.blobs_at(b.header.timestamp))
+        }
+        "eth_getBlockReceipts" => {
+            let _ = need_arg(params, 0, "block")?
+            let .Some(hash) = p.block else {
+                w.null()
+                return
+            }
+            let b = beth.evm.block(hash)? ?? fail beth.db.Error.Missing(.Block)
+            let rs = beth.evm.receipts(hash)? ?? fail beth.db.Error.Missing(.Receipts)
+            w.begin_array()
+            for i in 0..rs.len() { put_receipt(mut w, b, hash, rs, i, p.config.blobs_at(b.header.timestamp)) }
+            w.end_array()
+        }
+        "eth_getLogs" => put_logs(p, need_arg(params, 0, "filter")?, mut w)?
+        _ => fail jsonrpc.RpcError.method_not_found_name(method)
+    }
+}

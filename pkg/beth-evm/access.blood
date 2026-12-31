@@ -1,0 +1,162 @@
+namespace beth.evm
+
+// The block access list (EIP-7928): every account and slot a block reached, with the values its
+// changes left behind. Index 0 is what runs before the transactions, `i + 1` the transaction at
+// `i`, and the last index what runs after them.
+
+/// Changes so far, each with the account or slot it belongs to and the index it was made at.
+priv struct Changes {
+    index: u32 = 0
+    balances: Vec<(u32, u32, uint.U256)> = []
+    nonces: Vec<(u32, u32, u64)> = []
+    codes: Vec<(u32, u32, beth.primitives.B256)> = []
+    slots: Vec<(u32, u32, uint.U256)> = []
+    noted_accounts: Vec<u32> = []
+    noted_slots: Vec<u32> = []
+}
+
+priv fn note_account(mut w: World, account: u32) {
+    if !w.lists || w.accounts[account.to_u64()].noted { return }
+    w.accounts[account.to_u64()].noted = true
+    w.changes.noted_accounts.push(account)
+}
+
+priv fn note_slot(mut w: World, slot: u32) {
+    if !w.lists || w.slots[slot.to_u64()].noted { return }
+    w.slots[slot.to_u64()].noted = true
+    w.changes.noted_slots.push(slot)
+}
+
+/// Ends the current index: whatever differs from its start is recorded, and the next one begins.
+/// Several transactions may share an index, as the system calls do.
+pub fn World.end_index(mut w: World) {
+    let at = w.changes.index
+    for n in std.mem.take(mut w.changes.noted_accounts) {
+        let i = n.to_u64()
+        let a = w.accounts[i]
+        if a.balance != a.start.balance { w.changes.balances.push((n, at, a.balance)) }
+        if a.nonce != a.start.nonce { w.changes.nonces.push((n, at, a.nonce)) }
+        if a.code_hash != a.start.code_hash { w.changes.codes.push((n, at, a.code_hash)) }
+        w.accounts[i].start = Held { nonce: a.nonce, balance: a.balance, code_hash: a.code_hash }
+        w.accounts[i].noted = false
+    }
+    for n in std.mem.take(mut w.changes.noted_slots) {
+        let i = n.to_u64()
+        let s = w.slots[i]
+        // Destroying the account emptied the slots it had until then.
+        let now = if s.key.generation == w.accounts[s.key.account.to_u64()].generation { s.current } else { uint.U256.ZERO }
+        if now != s.start { w.changes.slots.push((n, at, now)) }
+        w.slots[i].start = now
+        w.slots[i].noted = false
+    }
+    w.changes.index += 1
+}
+
+/// One account's part of the list.
+priv struct Accessed {
+    address: beth.primitives.Address
+    writes: Vec<(uint.U256, u32, uint.U256)> = []
+    reads: Vec<uint.U256> = []
+    balances: Vec<(u32, uint.U256)> = []
+    nonces: Vec<(u32, u64)> = []
+    codes: Vec<(u32, beth.primitives.B256)> = []
+}
+
+/// The finished list and how many accounts and slots it names.
+pub struct AccessList { pub rlp: Vec<u8>, pub items: u64 }
+
+/// The list of everything up to the last `end_index`.
+pub fn World.access_list(w: World) -> AccessList needs { beth.db.Store } fails { beth.db.Error } {
+    let all: Vec<Accessed> = []
+    let place: Vec<u64> = []
+    for a in w.accounts {
+        place.push(all.len())
+        if a.touched { all.push(Accessed { address: a.address }) }
+    }
+    for s in w.slots { if s.touched { all[place[s.key.account.to_u64()]].reads.push(s.key.slot) } }
+    for c in w.changes.slots {
+        let key = w.slots[c.0.to_u64()].key
+        all[place[key.account.to_u64()]].writes.push((key.slot, c.1, c.2))
+    }
+    for c in w.changes.balances { all[place[c.0.to_u64()]].balances.push((c.1, c.2)) }
+    for c in w.changes.nonces { all[place[c.0.to_u64()]].nonces.push((c.1, c.2)) }
+    for c in w.changes.codes { all[place[c.0.to_u64()]].codes.push((c.1, c.2)) }
+    all.sort_by { a, b => a.address.cmp(b.address) }
+
+    let out: Vec<u8> = []
+    let items: u64 = all.len()
+    for i in 0..all.len() {
+        let from = out.len()
+        beth.rlp.put_bytes(mut out, all[i].address.bytes)
+        items += put_slots(mut out, mut all[i])
+        let at = out.len()
+        for c in all[i].balances {
+            let one = out.len()
+            beth.rlp.put_u64(mut out, c.0.to_u64())
+            beth.rlp.put_u256(mut out, c.1)
+            beth.rlp.wrap_list(mut out, one)
+        }
+        beth.rlp.wrap_list(mut out, at)
+        at = out.len()
+        for c in all[i].nonces {
+            let one = out.len()
+            beth.rlp.put_u64(mut out, c.0.to_u64())
+            beth.rlp.put_u64(mut out, c.1)
+            beth.rlp.wrap_list(mut out, one)
+        }
+        beth.rlp.wrap_list(mut out, at)
+        at = out.len()
+        for c in all[i].codes {
+            let one = out.len()
+            beth.rlp.put_u64(mut out, c.0.to_u64())
+            beth.rlp.put_bytes(mut out, w.code(c.1)?)
+            beth.rlp.wrap_list(mut out, one)
+        }
+        beth.rlp.wrap_list(mut out, at)
+        beth.rlp.wrap_list(mut out, from)
+    }
+    beth.rlp.wrap_list(mut out, 0)
+    AccessList { rlp: out, items }
+}
+
+/// Appends the changed slots and the slots only read, each list in ascending order. Returns how many
+/// slots that is.
+priv fn put_slots(mut out: Vec<u8>, mut a: Accessed) -> u64 {
+    a.writes.sort_by { x, y => match x.0.cmp(y.0) {
+        .Equal => x.1.cmp(y.1)
+        o => o
+    } }
+    a.reads.sort_by { x, y => x.cmp(y) }
+    let count: u64 = 0
+    let from = out.len()
+    let i: u64 = 0
+    while i < a.writes.len() {
+        let slot = a.writes[i].0
+        let one = out.len()
+        beth.rlp.put_u256(mut out, slot)
+        let values = out.len()
+        while i < a.writes.len() && a.writes[i].0 == slot {
+            let pair = out.len()
+            beth.rlp.put_u64(mut out, a.writes[i].1.to_u64())
+            beth.rlp.put_u256(mut out, a.writes[i].2)
+            beth.rlp.wrap_list(mut out, pair)
+            i += 1
+        }
+        beth.rlp.wrap_list(mut out, values)
+        beth.rlp.wrap_list(mut out, one)
+        count += 1
+    }
+    beth.rlp.wrap_list(mut out, from)
+    from = out.len()
+    let w: u64 = 0
+    for k in 0..a.reads.len() {
+        let slot = a.reads[k]
+        if k > 0 && a.reads[k - 1] == slot { continue }
+        while w < a.writes.len() && a.writes[w].0.lt(slot) { w += 1 }
+        if w < a.writes.len() && a.writes[w].0 == slot { continue }
+        beth.rlp.put_u256(mut out, slot)
+        count += 1
+    }
+    beth.rlp.wrap_list(mut out, from)
+    count
+}

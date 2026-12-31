@@ -1,0 +1,54 @@
+namespace beth.crypto
+
+test "every point of the trusted setup is the one before it times the secret" {
+    let points: Vec<Affine<Fp6L<BlsP>>> = []
+    for p in KZG_G1 { points.push(Affine<Fp6L<BlsP>> { x: raw1(p[0]), y: raw1(p[1]), inf: false }) }
+    assert same(points[0].x, g1_generator().x) && same(points[0].y, g1_generator().y)
+    for i in 1..points.len() { assert kzg_balances(points[i].to_point(), points[i - 1].to_point(), kzg_tau()) }
+    // e(s^63 G1, s G2) == e(G1, s^64 G2)
+    let last = Affine<Fp2<Fp6L<BlsP>>> { x: raw2(KZG_G2_64_X), y: raw2(KZG_G2_64_Y), inf: false }
+    let pairs: Vec<Pair<Fp6L<BlsP>>> = [
+        Pair<Fp6L<BlsP>> { p: points[63], q: kzg_tau() },
+        Pair<Fp6L<BlsP>> { p: points[0].neg(), q: last },
+    ]
+    assert bls_pairing_is_one(pairs)
+}
+
+test "the fast subgroup check agrees with multiplying by the order" {
+    let inside: u64 = 0
+    let outside: u64 = 0
+    for n in 1..24 {
+        let x = small(n)
+        let .Some(y) = RootField.sqrt(Field.add(Field.mul(sqr(x), x), b1())) else { continue }
+        let p = Affine<Fp6L<BlsP>> { x, y, inf: false }
+        let cleared = p.to_point().mul([BLS_X + 1], Field.zero()).to_affine()
+        for q in [p, cleared] {
+            assert in_g1(q) == in_subgroup(q)
+            if in_g1(q) { inside += 1 } else { outside += 1 }
+        }
+    }
+    assert inside > 5 && outside > 5
+}
+
+/// 64 field elements, each `by` times the one before.
+priv fn cell(first: Fp4<BlsR>, by: Fp4<BlsR>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in powers(by, CELL_FIELDS) { out.push_bytes(field_bytes(Field.mul(first, x))) }
+    out
+}
+
+// Verification accepts any unpredictable challenge, so only these show that ours is the specified one. They are the cases
+// `empty` and `mixed_commitment_indices` of compute_verify_cell_kzg_proof_batch_challenge in ethereum/c-kzg-4844 (tests/).
+test "the challenge over cells is the specified one" {
+    assert beth.primitives.to_hex(field_bytes(cells_challenge([], [], [], [], []))) == "0x16689b8c7255c093a96a891e5f71da9b08f7865fc0c3aeb56d9a4851f5ec11c2"
+    let one: Fp4<BlsR> = Field.one()
+    let two = dbl(one)
+    let zeros = cell(Field.zero(), one)
+    let twos = cell(two, one)
+    let cells: Vec<u8> = []
+    for c in [cell(pow(two, [256]), two), zeros.clone(), twos.clone(), zeros, cell(pow(two, [512]), two), twos] { cells.push_bytes(c) }
+    let commitments = hx("0xc00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4ea421e229565952cfff4ef3517100a97da1d4fe57956fa50a442f92af03b1bf37adacc8ad4ed209b31287ea5bb94d9d06")
+    let proofs = hx("0x86e25aa4267f8b11aded591be91fed683d2a708b7c77a910ed9e18ab6a2f976429811ea034319321eb06d99f270137f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080aa73320798ba8e5eb4dda65d644566baef3d8ed6b044aa9f8b2847912f48f0b6f347a2a420e7988e08d9602fb7f000c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    let r = cells_challenge(commitments, [2, 0, 1, 0, 2, 1], [0, 1, 2, 3, 4, 5], cells, proofs)
+    assert beth.primitives.to_hex(field_bytes(r)) == "0x0ad6647dbc978060530e7c15b42084dcacd84dd2b3a8d484d2ebda679bcb09b3"
+}

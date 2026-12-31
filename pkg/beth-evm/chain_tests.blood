@@ -1,0 +1,160 @@
+namespace beth.evm
+
+priv const CHAIN_KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([5; 16])
+
+priv fn chain_rules() -> beth.primitives.ChainConfig {
+    beth.primitives.ChainConfig { chain_id: 7, shanghai: .Some(0), cancun: .Some(0), deposit_contract: beth.primitives.DEPOSIT_CONTRACT, blobs: [] }
+}
+
+/// A stored Cancun genesis that funds the account of secret 9.
+priv fn begin_chain() -> beth.primitives.B256 needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error, beth.crypto.KeyError } {
+    let w = World.new(beth.trie.EMPTY_ROOT, CHAIN_KEY)
+    w.set_balance(beth.crypto.public_key(n(9))?.address(), uint.U256.ONE.shl(80))?
+    let _ = w.finish_tx()
+    let none = beth.trie.EMPTY_ROOT
+    store_genesis(beth.primitives.Header {
+        parent_hash: beth.primitives.B256.ZERO, ommers_hash: EMPTY_OMMERS, beneficiary: who(0), state_root: w.commit()?
+        transactions_root: none, receipts_root: none, bloom: Vec.filled(256, 0), difficulty: uint.U256.ZERO, number: 0
+        gas_limit: 30_000_000, gas_used: 0, timestamp: 0, extra_data: [], prev_randao: beth.primitives.B256.ZERO, nonce: [0; 8]
+        base_fee: n(1000), withdrawals_root: .Some(none), blob_gas_used: .Some(0), excess_blob_gas: .Some(0)
+        parent_beacon_root: .Some(beth.primitives.B256.ZERO)
+    })?
+}
+
+priv fn pay(nonce: u64, to: u64, gas_limit: u64) -> (beth.primitives.Transaction, beth.primitives.Address) fails { beth.crypto.KeyError } {
+    send(nonce, to, gas_limit, [])?
+}
+
+priv fn send(nonce: u64, to: u64, gas_limit: u64, data: Vec<u8>) -> (beth.primitives.Transaction, beth.primitives.Address) fails { beth.crypto.KeyError } {
+    let tx = beth.primitives.Transaction {
+        ty: 2, chain_id: .Some(7), nonce, max_fee: n(5000), priority_fee: n(2), gas_limit, to: .Some(who(to)), value: n(1), data: data.clone()
+        access_list: [], max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+    let sig = beth.crypto.sign(beth.rlp.signing_hash(tx), n(9))?
+    tx.y_parity = sig.y_parity
+    tx.r = sig.r
+    tx.s = sig.s
+    (tx, beth.crypto.public_key(n(9))?.address())
+}
+
+priv fn built_on(parent: beth.primitives.B256, time: u64, txs: Vec<(beth.primitives.Transaction, beth.primitives.Address)>) -> Built
+    needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
+{
+    let a = Attributes {
+        timestamp: time, prev_randao: beth.primitives.B256.ZERO, beneficiary: who(1077), withdrawals: .Some([])
+        parent_beacon_root: .Some(beth.primitives.B256.ZERO)
+    }
+    match move build_block(parent, a, txs, chain_rules(), 36_000_000, CHAIN_KEY, mut Recent.new())? {
+        .Ok(b) => b
+        .Err(_) => fail .Missing(.Block)
+    }
+}
+
+/// Builds a block and imports it as a peer's would be.
+priv fn extend(parent: beth.primitives.B256, time: u64, txs: Vec<(beth.primitives.Transaction, beth.primitives.Address)>) -> beth.primitives.B256
+    needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
+{
+    match import_block(built_on(parent, time, txs)?.block, Known {}, chain_rules(), CHAIN_KEY, mut Recent.new())? {
+        .Ok(hash) => hash
+        .Err(_) => fail .Missing(.Block)
+    }
+}
+
+test "a built block imports, and candidates that cannot run are left out" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let g = begin_chain()?
+        let b = built_on(g, 12, [pay(0, 1001, 21000)?, pay(5, 1001, 21000)?, pay(1, 1002, 20999)?, pay(1, 1002, 21000)?])?
+        assert b.block.transactions.len() == 2 && b.block.header.gas_used == 42000
+        assert b.value == n(2 * 42000) && b.block.header.gas_limit == 30_000_000 + 30_000_000 / 1024 - 1
+        let hash = beth.rlp.header_hash(b.block.header)
+        assert import_block(b.block, Known {}, chain_rules(), CHAIN_KEY, mut Recent.new())? == .Ok(hash) && (receipts(hash)? ?? []).len() == 2
+        assert pointer(.Head)? == .Some(g)
+        let w = World.new(b.block.header.state_root, CHAIN_KEY)
+        assert w.balance(who(1001))? == n(1) && w.balance(who(1002))? == n(1) && w.balance(who(1077))? == b.value
+    }
+}
+
+test "only an accepted block leaves state behind" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let g = begin_chain()?
+        let good = built_on(g, 12, [pay(0, 1001, 21000)?])?.block
+        let root = good.header.state_root
+        assert !has_state(root)?
+        let bad = good.clone()
+        bad.header.state_root = beth.primitives.B256.ZERO
+        assert import_block(bad, Known {}, chain_rules(), CHAIN_KEY, mut Recent.new())? is .Err(.StateRoot)
+        assert !has_state(root)?
+        assert header(beth.rlp.header_hash(bad.header))? is .None
+        assert import_block(good, Known {}, chain_rules(), CHAIN_KEY, mut Recent.new())? is .Ok(_)
+        assert has_state(root)?
+    }
+}
+
+test "a reorg moves the canonical index and every transaction with it" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let g = begin_chain()?
+        let shared = pay(0, 1001, 21000)?
+        let only_a = pay(1, 1002, 21000)?
+        let only_b = pay(1, 1003, 21000)?
+        let a1 = extend(g, 12, [shared.clone()])?
+        let a2 = extend(a1, 24, [only_a.clone()])?
+        let a3 = extend(a2, 36, [])?
+        let b1 = extend(g, 13, [])?
+        let b2 = extend(b1, 25, [shared.clone(), only_b.clone()])?
+        set_head(a3)?
+        assert find_transaction(beth.rlp.tx_hash(shared.0))? == .Some((a1, 0)) && find_transaction(beth.rlp.tx_hash(only_a.0))? == .Some((a2, 0))
+        set_head(b2)?
+        assert pointer(.Head)? == .Some(b2) && canonical_hash(0)? == .Some(g)
+        assert canonical_hash(1)? == .Some(b1) && canonical_hash(2)? == .Some(b2) && canonical_hash(3)? is .None
+        assert find_transaction(beth.rlp.tx_hash(shared.0))? == .Some((b2, 0)) && find_transaction(beth.rlp.tx_hash(only_b.0))? == .Some((b2, 1))
+        assert find_transaction(beth.rlp.tx_hash(only_a.0))? is .None
+        // Back to an ancestor of the old branch, then forward again.
+        set_head(a1)?
+        assert canonical_hash(1)? == .Some(a1) && canonical_hash(2)? is .None && find_transaction(beth.rlp.tx_hash(only_b.0))? is .None
+        set_head(a3)?
+        assert canonical_hash(3)? == .Some(a3) && find_transaction(beth.rlp.tx_hash(only_a.0))? == .Some((a2, 0))
+    }
+}
+
+test "a head that cannot be read changes nothing" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let g = begin_chain()?
+        let tx = pay(0, 1001, 21000)?
+        let a1 = extend(g, 12, [tx.clone()])?
+        let a2 = extend(a1, 24, [])?
+        let b1 = extend(g, 13, [])?
+        set_head(a2)?
+        beth.db.Store.put(.Block, b1.bytes, b"damaged")?
+        assert (try { set_head(b1)? }) is .Err(.Corrupt(.Block))
+        assert pointer(.Head)? == .Some(a2) && canonical_hash(1)? == .Some(a1) && canonical_hash(2)? == .Some(a2)
+        assert find_transaction(beth.rlp.tx_hash(tx.0))? == .Some((a1, 0))
+    }
+}
+
+test "ancestors run from the parent back to genesis" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let g = begin_chain()?
+        let a1 = extend(g, 12, [])?
+        let a2 = extend(a1, 24, [])?
+        assert ancestors(a2)? == [a2, a1, g] && ancestors(g)? == [g]
+    }
+}
+
+test "what earlier blocks leave in memory never changes a result" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let g = begin_chain()?
+        let recent = Recent.new()
+        let a = built_on(g, 12, [pay(0, 1001, 21000)?])?.block
+        let b = built_on(g, 13, [pay(0, 1002, 21000)?])?.block
+        let bad = a.clone()
+        bad.header.state_root = beth.primitives.B256.ZERO
+        assert import_block(bad, Known {}, chain_rules(), CHAIN_KEY, mut recent)? is .Err(.StateRoot)
+        assert import_block(a, Known {}, chain_rules(), CHAIN_KEY, mut recent)? is .Ok(_)
+        assert import_block(b, Known {}, chain_rules(), CHAIN_KEY, mut recent)? is .Ok(_)
+        let on_a = built_on(beth.rlp.header_hash(a.header), 24, [pay(1, 1003, 21000)?])?.block
+        let on_b = built_on(beth.rlp.header_hash(b.header), 25, [pay(1, 1003, 21000)?])?.block
+        assert import_block(on_b, Known {}, chain_rules(), CHAIN_KEY, mut recent)? is .Ok(_)
+        assert import_block(on_a, Known {}, chain_rules(), CHAIN_KEY, mut recent)? is .Ok(_)
+        assert recent.roots.len() == 5
+    }
+}

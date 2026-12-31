@@ -1,0 +1,498 @@
+namespace beth.evm
+
+/// One account as execution sees it, layered over the state trie.
+@derive(Copy)
+priv struct Acct {
+    address: beth.primitives.Address
+    nonce: u64
+    balance: uint.U256
+    code_hash: beth.primitives.B256
+    /// Root of the storage trie the slots of this generation load from.
+    storage_root: beth.primitives.B256
+    /// Bumped when the account is destroyed, so its old slots stop matching.
+    generation: u32
+    /// The transaction that last touched it; warm when equal to the current one.
+    warm: u64
+    /// The transaction that created it.
+    created: u64
+    destroyed: bool
+    dirty: bool
+    /// Read or changed in this block, as its access list counts it: warming alone does not.
+    touched: bool = false
+    /// Changed since `start`, so to be compared with it when the current index ends.
+    noted: bool = false
+    /// What the account held when the current index of the access list began.
+    start: Held
+}
+
+@derive(Copy)
+priv struct Held { nonce: u64, balance: uint.U256, code_hash: beth.primitives.B256 }
+
+@derive(Copy, Eq)
+priv struct SlotKey { account: u32, generation: u32, slot: uint.U256 }
+
+impl std.SipHash for SlotKey {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let l = x.slot.to_limbs()
+        key.hash13_le(l[0] ^ key.hash13_le(l[1] ^ key.hash13_le(l[2] ^ key.hash13_le(l[3], 8), 8), 8), 8)
+            ^ key.hash13_le(x.account.to_u64() << 32 | x.generation.to_u64(), 8)
+    }
+}
+
+@derive(Copy)
+priv struct Slot {
+    key: SlotKey
+    original: uint.U256
+    current: uint.U256
+    warm: u64
+    dirty: bool
+    /// As in `Acct`.
+    touched: bool = false
+    noted: bool = false
+    start: uint.U256
+}
+
+/// How to undo one state change.
+@derive(Copy)
+priv enum Undo {
+    Balance { account: u32, old: uint.U256 }
+    Nonce { account: u32, old: u64 }
+    Code { account: u32, old: beth.primitives.B256 }
+    Storage { slot: u32, old: uint.U256 }
+    Transient { key: SlotKey, old: uint.U256 }
+    WarmAccount { account: u32 }
+    WarmSlot { slot: u32 }
+    Created { account: u32, old: u64 }
+    Destroyed { account: u32 }
+}
+
+@derive(Copy)
+pub struct Checkpoint { priv undo: u64, priv logs: u64, priv refund: i64 }
+
+/// State during a block: every account and slot read so far, their pending changes and the undo log.
+pub struct World {
+    priv state: beth.trie.Trie
+    priv accounts: Vec<Acct>
+    /// Hash of each account's address, its key in the state trie.
+    priv keys: Vec<beth.primitives.B256>
+    priv account_index: std.SecureMap<beth.primitives.Address, u32>
+    /// Index of the account found last. Opcodes ask for the same one several times in a row.
+    priv last: u32
+    /// Storage tries, opened on first use; same index as `accounts`.
+    priv tries: Vec<Option<beth.trie.Trie>>
+    priv slots: Vec<Slot>
+    priv slot_index: std.SecureMap<SlotKey, u32>
+    priv transient: std.SecureMap<SlotKey, uint.U256>
+    /// Code deployed since the last commit.
+    priv new_code: Vec<(beth.primitives.B256, Vec<u8>)>
+    priv undo: Vec<Undo>
+    priv logs: Vec<beth.primitives.Log>
+    priv refund: i64
+    /// Current transaction number, from 1.
+    priv tx: u64
+    /// Amsterdam's rules: changes go into the block access list, and destruction spares the balance.
+    priv lists: bool
+    /// Set while a transaction is only being checked, which leaves no trace in the access list.
+    priv quiet: bool
+    priv changes: Changes
+}
+
+/// `key` seeds the hash tables: addresses and slots are attacker-chosen, so it must be unpredictable
+/// to whoever writes the transactions.
+pub fn World.new(root: beth.primitives.B256, key: std.crypto.SipKey) -> World { World.over(beth.trie.Trie.at_root(root), key) }
+
+/// The same over a state trie that is already open.
+pub fn World.over(move state: beth.trie.Trie, key: std.crypto.SipKey) -> World {
+    World {
+        state
+        accounts: [], keys: [], account_index: std.SecureMap.with_key(key), last: 0, tries: []
+        slots: [], slot_index: std.SecureMap.with_key(key), transient: std.SecureMap.with_key(key)
+        new_code: [], undo: [], logs: [], refund: 0, tx: 1, lists: false, quiet: false, changes: Changes {}
+    }
+}
+
+priv fn account(mut w: World, address: beth.primitives.Address) -> u64 needs { beth.db.Store } fails { beth.db.Error } {
+    let i = find(mut w, address)?
+    if !w.quiet { w.accounts[i].touched = true }
+    i
+}
+
+/// Compares by words, several times faster than byte by byte.
+@inline
+priv fn same_address(a: beth.primitives.Address, b: beth.primitives.Address) -> bool {
+    let x: [u8] = a.bytes
+    let y: [u8] = b.bytes
+    std.bytes.load_u64_le(x, 0) == std.bytes.load_u64_le(y, 0) && std.bytes.load_u64_le(x, 8) == std.bytes.load_u64_le(y, 8)
+        && std.bytes.load_u64_le(x, 12) == std.bytes.load_u64_le(y, 12)
+}
+
+@inline
+priv fn index_of(w: World, address: beth.primitives.Address) -> Option<u32> {
+    let last = w.last.to_u64()
+    if last < w.accounts.len() && same_address(w.accounts[last].address, address) { return .Some(w.last) }
+    w.account_index.get_cloned(address)
+}
+
+/// Loads an account without counting it as read.
+priv fn find(mut w: World, address: beth.primitives.Address) -> u64 needs { beth.db.Store } fails { beth.db.Error } {
+    if index_of(w, address) is .Some(i) {
+        w.last = i
+        return i.to_u64()
+    }
+    let key = beth.primitives.keccak(address.bytes)
+    let a = w.state.account_at(key)? ?? beth.trie.Account.EMPTY
+    let i = w.accounts.len()
+    w.accounts.push(Acct {
+        address, nonce: a.nonce, balance: a.balance, code_hash: a.code_hash, storage_root: a.storage_root
+        generation: 0, warm: 0, created: 0, destroyed: false, dirty: false
+        start: Held { nonce: a.nonce, balance: a.balance, code_hash: a.code_hash }
+    })
+    w.keys.push(key)
+    w.tries.push(.None)
+    w.account_index.insert(address, i.to_u32())
+    i
+}
+
+// ---- reading ----
+
+pub fn World.balance(mut w: World, a: beth.primitives.Address) -> uint.U256 needs { beth.db.Store } fails { beth.db.Error } {
+    let i = account(mut w, a)?
+    w.accounts[i].balance
+}
+
+pub fn World.nonce(mut w: World, a: beth.primitives.Address) -> u64 needs { beth.db.Store } fails { beth.db.Error } {
+    let i = account(mut w, a)?
+    w.accounts[i].nonce
+}
+
+pub fn World.code_hash(mut w: World, a: beth.primitives.Address) -> beth.primitives.B256
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    let i = account(mut w, a)?
+    w.accounts[i].code_hash
+}
+
+/// EIP-161 emptiness, which after the merge is the same as not existing.
+pub fn World.is_empty(mut w: World, a: beth.primitives.Address) -> bool needs { beth.db.Store } fails { beth.db.Error } {
+    let i = account(mut w, a)?
+    acct_empty(w.accounts[i])
+}
+
+priv fn acct_empty(a: Acct) -> bool { a.nonce == 0 && a.balance.is_zero() && a.code_hash == beth.trie.EMPTY_CODE }
+
+/// Code by hash, from this block's deployments or the store.
+pub fn World.code(w: World, hash: beth.primitives.B256) -> Vec<u8> needs { beth.db.Store } fails { beth.db.Error } {
+    if hash == beth.trie.EMPTY_CODE { return [] }
+    for c in w.new_code { if c.0 == hash { return c.1.clone() } }
+    let .Some(b) = beth.db.Store.get(.Code, hash.bytes)? else { fail .Missing(.Code) }
+    b
+}
+
+priv fn slot(mut w: World, i: u64, at: uint.U256) -> u64 needs { beth.db.Store } fails { beth.db.Error } {
+    let key = SlotKey { account: i.to_u32(), generation: w.accounts[i].generation, slot: at }
+    if w.slot_index.get_cloned(key) is .Some(s) { return s.to_u64() }
+    let value = uint.U256.ZERO
+    if w.accounts[i].storage_root != beth.trie.EMPTY_ROOT {
+        if w.tries[i] is .None { w.tries[i] = .Some(beth.trie.Trie.storage_at(w.keys[i], w.accounts[i].storage_root)) }
+        let .Some(t) = std.mem.replace(mut w.tries[i], .None) else { fail .Missing(.Node) }
+        value = t.slot(at)?
+        w.tries[i] = .Some(t)
+    }
+    let s = w.slots.len()
+    w.slots.push(Slot { key, original: value, current: value, warm: 0, dirty: false, start: value })
+    w.slot_index.insert(key, s.to_u32())
+    s
+}
+
+pub fn World.storage(mut w: World, a: beth.primitives.Address, at: uint.U256) -> uint.U256
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    let i = account(mut w, a)?
+    let s = slot(mut w, i, at)?
+    w.slots[s].current
+}
+
+// ---- access lists ----
+
+/// Marks an account accessed and says whether it already was. Precompiles count as always warm,
+/// which is the caller's to check.
+pub fn World.warm_account(mut w: World, a: beth.primitives.Address) -> bool needs { beth.db.Store } fails { beth.db.Error } {
+    let i = find(mut w, a)?
+    if w.accounts[i].warm == w.tx { return true }
+    w.accounts[i].warm = w.tx
+    w.undo.push(.WarmAccount(i.to_u32()))
+    false
+}
+
+/// Whether this transaction already reached the account. Reads nothing from the store.
+priv fn is_warm(w: World, a: beth.primitives.Address) -> bool {
+    if index_of(w, a) is .Some(i) { w.accounts[i.to_u64()].warm == w.tx } else { false }
+}
+
+/// The same for a slot.
+priv fn is_warm_slot(w: World, a: beth.primitives.Address, at: uint.U256) -> bool {
+    let .Some(i) = index_of(w, a) else { return false }
+    let key = SlotKey { account: i, generation: w.accounts[i.to_u64()].generation, slot: at }
+    if w.slot_index.get_cloned(key) is .Some(s) { w.slots[s.to_u64()].warm == w.tx } else { false }
+}
+
+/// Marks a slot accessed. Returns its index and whether it already was warm. Whoever goes on to use
+/// its value sets `touched`.
+priv fn warm_slot(mut w: World, a: beth.primitives.Address, at: uint.U256) -> (u64, bool)
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    let i = find(mut w, a)?
+    let s = slot(mut w, i, at)?
+    if w.slots[s].warm == w.tx { return (s, true) }
+    w.slots[s].warm = w.tx
+    w.undo.push(.WarmSlot(s.to_u32()))
+    (s, false)
+}
+
+pub fn World.warm_storage(mut w: World, a: beth.primitives.Address, at: uint.U256) needs { beth.db.Store } fails { beth.db.Error } {
+    let _ = warm_slot(mut w, a, at)?
+}
+
+// ---- changing ----
+
+pub fn World.set_balance(mut w: World, a: beth.primitives.Address, v: uint.U256) needs { beth.db.Store } fails { beth.db.Error } {
+    let i = account(mut w, a)?
+    if w.accounts[i].balance == v { return }
+    w.undo.push(.Balance { account: i.to_u32(), old: w.accounts[i].balance })
+    w.accounts[i].balance = v
+    w.accounts[i].dirty = true
+}
+
+/// Adds to a balance. The total supply is far below 2^256, so this cannot wrap.
+pub fn World.credit(mut w: World, a: beth.primitives.Address, v: uint.U256) needs { beth.db.Store } fails { beth.db.Error } {
+    let b = w.balance(a)?
+    w.set_balance(a, b.wrapping_add(v))?
+}
+
+/// Moves `v` if `from` can afford it.
+pub fn World.transfer(mut w: World, from: beth.primitives.Address, to: beth.primitives.Address, v: uint.U256) -> bool
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    if v.is_zero() { return true }
+    let b = w.balance(from)?
+    if b.lt(v) { return false }
+    w.set_balance(from, b.wrapping_sub(v))?
+    w.credit(to, v)?
+    true
+}
+
+pub fn World.set_nonce(mut w: World, a: beth.primitives.Address, n: u64) needs { beth.db.Store } fails { beth.db.Error } {
+    let i = account(mut w, a)?
+    w.undo.push(.Nonce { account: i.to_u32(), old: w.accounts[i].nonce })
+    w.accounts[i].nonce = n
+    w.accounts[i].dirty = true
+}
+
+pub fn World.set_code(mut w: World, a: beth.primitives.Address, code: [u8]) needs { beth.db.Store } fails { beth.db.Error } {
+    let i = account(mut w, a)?
+    let hash = if code.is_empty() { beth.trie.EMPTY_CODE } else { beth.primitives.keccak(code) }
+    w.undo.push(.Code { account: i.to_u32(), old: w.accounts[i].code_hash })
+    w.accounts[i].code_hash = hash
+    w.accounts[i].dirty = true
+    if !code.is_empty() { w.new_code.push((hash, code.to_vec())) }
+}
+
+priv fn write_slot(mut w: World, s: u64, v: uint.U256) {
+    w.undo.push(.Storage { slot: s.to_u32(), old: w.slots[s].current })
+    w.slots[s].current = v
+    w.slots[s].dirty = true
+    w.accounts[w.slots[s].key.account.to_u64()].dirty = true
+}
+
+pub fn World.set_storage(mut w: World, a: beth.primitives.Address, at: uint.U256, v: uint.U256)
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    let i = account(mut w, a)?
+    let s = slot(mut w, i, at)?
+    write_slot(mut w, s, v)
+}
+
+pub fn World.transient_load(mut w: World, a: beth.primitives.Address, at: uint.U256) -> uint.U256
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    let i = account(mut w, a)?
+    w.transient.get_cloned(SlotKey { account: i.to_u32(), generation: 0, slot: at }) ?? uint.U256.ZERO
+}
+
+pub fn World.transient_store(mut w: World, a: beth.primitives.Address, at: uint.U256, v: uint.U256)
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    let i = account(mut w, a)?
+    let key = SlotKey { account: i.to_u32(), generation: 0, slot: at }
+    w.undo.push(.Transient { key, old: w.transient.get_cloned(key) ?? uint.U256.ZERO })
+    w.transient.insert(key, v)
+}
+
+/// Whether a contract may be created here: no nonce, code or storage (EIP-684, EIP-7610).
+pub fn World.can_create(mut w: World, a: beth.primitives.Address) -> bool needs { beth.db.Store } fails { beth.db.Error } {
+    let i = account(mut w, a)?
+    let x = w.accounts[i]
+    x.nonce == 0 && x.code_hash == beth.trie.EMPTY_CODE && x.storage_root == beth.trie.EMPTY_ROOT
+}
+
+pub fn World.mark_created(mut w: World, a: beth.primitives.Address) needs { beth.db.Store } fails { beth.db.Error } {
+    let i = account(mut w, a)?
+    w.undo.push(.Created { account: i.to_u32(), old: w.accounts[i].created })
+    w.accounts[i].created = w.tx
+}
+
+/// Schedules destruction at the end of the transaction. From Cancun (`same_tx_only`) that happens
+/// only to accounts this transaction created (EIP-6780). Says whether it was scheduled.
+pub fn World.destroy(mut w: World, a: beth.primitives.Address, same_tx_only: bool) -> bool
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    let i = account(mut w, a)?
+    if same_tx_only && w.accounts[i].created != w.tx { return false }
+    if !w.accounts[i].destroyed {
+        w.accounts[i].destroyed = true
+        w.undo.push(.Destroyed(i.to_u32()))
+    }
+    true
+}
+
+pub fn World.log(mut w: World, move l: beth.primitives.Log) { w.logs.push(l) }
+pub fn World.add_refund(mut w: World, n: i64) { w.refund += n }
+
+// ---- checkpoints and transactions ----
+
+pub fn World.checkpoint(w: World) -> Checkpoint {
+    Checkpoint { undo: w.undo.len(), logs: w.logs.len(), refund: w.refund }
+}
+
+pub fn World.revert(mut w: World, c: Checkpoint) {
+    while w.undo.len() > c.undo {
+        match w.undo[w.undo.len() - 1] {
+            .Balance { account, old } => w.accounts[account.to_u64()].balance = old
+            .Nonce { account, old } => w.accounts[account.to_u64()].nonce = old
+            .Code { account, old } => w.accounts[account.to_u64()].code_hash = old
+            .Storage { slot, old } => w.slots[slot.to_u64()].current = old
+            .Transient { key, old } => w.transient.insert(key, old)
+            .WarmAccount(account) => w.accounts[account.to_u64()].warm = 0
+            .WarmSlot(slot) => w.slots[slot.to_u64()].warm = 0
+            .Created { account, old } => w.accounts[account.to_u64()].created = old
+            .Destroyed(account) => w.accounts[account.to_u64()].destroyed = false
+        }
+        w.undo.truncate(w.undo.len() - 1)
+    }
+    w.logs.truncate(c.logs)
+    w.refund = c.refund
+}
+
+/// Ends the current transaction, keeping its changes, and hands back its logs.
+pub fn World.finish_tx(mut w: World) -> Vec<beth.primitives.Log> {
+    for u in w.undo {
+        match u {
+            .Balance { account, .. } | .Nonce { account, .. } | .Code { account, .. } => note_account(mut w, account)
+            .Storage { slot, .. } => {
+                w.slots[slot.to_u64()].original = w.slots[slot.to_u64()].current
+                note_slot(mut w, slot)
+            }
+            .Destroyed(account) => {
+                let i = account.to_u64()
+                note_account(mut w, account)
+                w.accounts[i].nonce = 0
+                if !w.lists { w.accounts[i].balance = uint.U256.ZERO }
+                w.accounts[i].code_hash = beth.trie.EMPTY_CODE
+                w.accounts[i].storage_root = beth.trie.EMPTY_ROOT
+                w.accounts[i].generation += 1
+                w.accounts[i].destroyed = false
+                w.accounts[i].dirty = true
+                w.tries[i] = .None
+            }
+            _ => {}
+        }
+    }
+    w.undo.clear()
+    w.transient.clear()
+    w.refund = 0
+    w.tx += 1
+    std.mem.take(mut w.logs)
+}
+
+/// Writes every change to the tries and the store, and returns the new state root.
+/// The world stays usable for the next block.
+pub fn World.commit(mut w: World) -> beth.primitives.B256 needs { beth.db.Store } fails { beth.db.Error } {
+    let fresh: Vec<beth.trie.Encoded> = []
+    let root = w.seal(mut fresh)?
+    w.store(fresh)?
+    root
+}
+
+/// Stores new code and the nodes `seal` collected, for a genesis block.
+pub fn World.store(mut w: World, fresh: Vec<beth.trie.Encoded>) needs { beth.db.Store } fails { beth.db.Error } {
+    w.store_code()?
+    for n in fresh { n.store(0)? }
+}
+
+pub fn World.store_code(mut w: World) needs { beth.db.Store } fails { beth.db.Error } {
+    for c in w.new_code { beth.db.Store.put(.Code, c.0.bytes, c.1)? }
+    w.new_code.clear()
+}
+
+/// Writes every change to the tries only and returns the new state root, so that a block can be
+/// judged before anything is stored. The nodes `store` needs are appended to `fresh`.
+pub fn World.seal(mut w: World, mut fresh: Vec<beth.trie.Encoded>) -> beth.primitives.B256 needs { beth.db.Store } fails { beth.db.Error } {
+    settle(mut w, mut fresh)?
+    w.state.seal(mut fresh)
+}
+
+/// The same with every core at work.
+pub fn World.seal_wide(mut w: World, mut fresh: Vec<beth.trie.Encoded>) -> beth.primitives.B256
+    needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
+{
+    settle(mut w, mut fresh)?
+    w.state.seal_wide(mut fresh)
+}
+
+/// Keys of the stored nodes that the last `seal` took out of the state, some of which it may have
+/// written back.
+pub fn World.take_stale(mut w: World) -> Vec<Vec<u8>> {
+    let out = w.state.take_stale()
+    for i in 0..w.tries.len() {
+        if std.mem.replace(mut w.tries[i], .None) is .Some(t) {
+            for k in move t.take_stale() { out.push(k) }
+            w.tries[i] = .Some(t)
+        }
+    }
+    out
+}
+
+/// Gives up the state trie, for the next block to start from.
+pub fn World.into_state(mut w: World) -> beth.trie.Trie { std.mem.replace(mut w.state, beth.trie.Trie.empty()) }
+
+/// Moves every change into the state trie, hashing storage tries on the way.
+priv fn settle(mut w: World, mut fresh: Vec<beth.trie.Encoded>) needs { beth.db.Store } fails { beth.db.Error } {
+    for s in 0..w.slots.len() {
+        let x = w.slots[s]
+        if !x.dirty { continue }
+        w.slots[s].dirty = false
+        let i = x.key.account.to_u64()
+        if x.key.generation != w.accounts[i].generation { continue }
+        let t = std.mem.replace(mut w.tries[i], .None) ?? beth.trie.Trie.storage_at(w.keys[i], w.accounts[i].storage_root)
+        t.set_slot(x.key.slot, x.current)?
+        w.tries[i] = .Some(t)
+    }
+    for i in 0..w.accounts.len() {
+        if !w.accounts[i].dirty { continue }
+        w.accounts[i].dirty = false
+        if std.mem.replace(mut w.tries[i], .None) is .Some(t) {
+            w.accounts[i].storage_root = t.seal(mut fresh)
+            w.tries[i] = .Some(t)
+        }
+        let a = w.accounts[i]
+        let key = w.keys[i]
+        if acct_empty(a) {
+            w.state.remove(key.bytes)?
+        } else {
+            let e = beth.trie.Account {
+                nonce: a.nonce, balance: a.balance, storage_root: a.storage_root, code_hash: a.code_hash,
+            }
+            w.state.insert(key.bytes, e.encode())?
+        }
+    }
+}

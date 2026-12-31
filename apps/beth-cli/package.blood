@@ -1,0 +1,20 @@
+/// The `beth` program: the only package that touches files, sockets, clocks or randomness.
+Package {
+    name: "beth-cli"
+    src: "."
+    entry: "beth.cli.main"
+    // Only for `getpeername`, which `std.sys.Net` does not offer.
+    ffi: Ffi {}
+    caps: [.Fs, .Net, .Env, .Stdio, .Clock, .Random, .Scheduler, .Process]
+    deps: [
+        Dep { name: "beth-primitives" }
+        Dep { name: "beth-crypto" }
+        Dep { name: "beth-db" }
+        Dep { name: "beth-db.disk", caps: [.Fs] }
+        Dep { name: "beth-evm" }
+        Dep { name: "beth-rpc" }
+        Dep { name: "beth-net" }
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

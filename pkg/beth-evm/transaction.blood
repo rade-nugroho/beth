@@ -1,0 +1,284 @@
+namespace beth.evm
+
+/// Why a transaction may not be included at all.
+@derive(Copy, Eq, Show)
+pub enum Invalid {
+    TypeNotSupported
+    WrongChain
+    BadSignature
+    NonceTooLow
+    NonceTooHigh
+    NonceMax
+    FeeBelowBase
+    PriorityAboveMax
+    GasAboveBlock
+    GasAboveCap
+    IntrinsicGas
+    FloorGas
+    InitCodeTooLarge
+    InsufficientFunds
+    SenderNotEoa
+    BlobCreate
+    BlobNone
+    BlobTooMany
+    BlobVersion
+    BlobFeeTooLow
+    AuthorizationsNone
+    SetCodeCreate
+}
+
+/// The result of an included transaction.
+pub struct Applied {
+    pub status: Status
+    pub gas_used: u64
+    pub logs: Vec<beth.primitives.Log>
+    pub output: Vec<u8>
+    /// The contract a creation transaction deployed to, successful or not.
+    pub created: Option<beth.primitives.Address>
+    /// What the transaction adds to each side of an Amsterdam block's gas. Refunds do not lower it.
+    pub execution_gas: u64 = 0
+    pub state_gas: u64 = 0
+}
+
+/// EIP-7825's limit on one transaction's gas, from Osaka.
+pub const MAX_TX_GAS: u64 = 16777216
+priv const MAX_BLOBS_PER_TX: u64 = 6
+
+/// Who signed this, with EIP-2's low-s rule.
+pub fn sender(tx: beth.primitives.Transaction) -> beth.primitives.Address fails { Invalid } {
+    if beth.crypto.is_high_s(tx.s) { fail .BadSignature }
+    let sig = beth.crypto.Signature { r: tx.r, s: tx.s, y_parity: tx.y_parity }
+    beth.crypto.recover_address(beth.rlp.signing_hash(tx), sig) ?? fail Invalid.BadSignature
+}
+
+/// Gas charged before execution, and EIP-7623's minimum for the data carried.
+pub fn intrinsic_gas(tx: beth.primitives.Transaction, from: beth.primitives.Address, fork: beth.primitives.Fork) -> (u64, u64) {
+    if fork.at_least(.Amsterdam) { return intrinsic_now(tx, from) }
+    let zeros: u64 = 0
+    for b in tx.data { if b == 0 { zeros += 1 } }
+    let tokens = zeros + 4 * (tx.data.len() - zeros)
+    let gas = 21000 + 4 * tokens
+    if tx.to is .None {
+        gas += 32000
+        if fork.at_least(.Shanghai) { gas += 2 * words(tx.data.len()) }
+    }
+    for item in tx.access_list { gas += 2400 + 1900 * item.keys.len() }
+    gas += 25000 * tx.authorizations.len()
+    (gas, if fork.at_least(.Prague) { 21000 + 10 * tokens } else { 0 })
+}
+
+/// What the sender pays per gas.
+pub fn effective_gas_price(tx: beth.primitives.Transaction, base_fee: uint.U256) -> uint.U256 {
+    if tx.ty < 2 { return tx.max_fee }
+    tx.max_fee.min(tx.priority_fee.saturating_add(base_fee))
+}
+
+/// The highest gas limit a transaction may set. From Amsterdam only the part up to `MAX_TX_GAS` can
+/// pay for execution.
+pub fn max_gas_limit(fork: beth.primitives.Fork) -> u64 {
+    if fork.at_least(.Amsterdam) { MAX_TOTAL_GAS } else if fork.at_least(.Osaka) { MAX_TX_GAS } else { std.u64.MAX }
+}
+
+/// The checks that need no state. `FeeBelowBase` comes last: it alone may pass in a later block.
+pub fn check_static(tx: beth.primitives.Transaction, from: beth.primitives.Address, env: BlockEnv) fails { Invalid } {
+    let newest: u8 = if env.fork.at_least(.Prague) { 4 } else if env.fork.at_least(.Cancun) { 3 } else { 2 }
+    if tx.ty > newest { fail .TypeNotSupported }
+    if tx.chain_id is .Some(id) && id != env.chain_id { fail .WrongChain }
+    let amsterdam = env.fork.at_least(.Amsterdam)
+    if tx.gas_limit > max_gas_limit(env.fork) { fail .GasAboveCap }
+    if tx.priority_fee.gt(tx.max_fee) { fail .PriorityAboveMax }
+    if tx.to is .None && env.fork.at_least(.Shanghai) && tx.data.len() > (if amsterdam { MAX_INIT_CODE_NOW } else { MAX_INIT_CODE }) { fail .InitCodeTooLarge }
+    let (gas, floor) = intrinsic_gas(tx, from, env.fork)
+    if tx.gas_limit < gas { fail .IntrinsicGas }
+    if tx.gas_limit < floor { fail .FloorGas }
+    if amsterdam && std.num.max(gas, floor) > MAX_TX_GAS { fail .GasAboveCap }
+    if tx.nonce == std.u64.MAX { fail .NonceMax }
+    if tx.ty == 3 {
+        if tx.to is .None { fail .BlobCreate }
+        if tx.blob_hashes.is_empty() { fail .BlobNone }
+        if tx.blob_hashes.len() > env.blobs.max { fail .BlobTooMany }
+        if env.fork.at_least(.Osaka) && tx.blob_hashes.len() > MAX_BLOBS_PER_TX { fail .BlobTooMany }
+        for h in tx.blob_hashes { if h.bytes[0] != 1 { fail .BlobVersion } }
+        if tx.max_blob_fee.lt(env.blob_base_fee) { fail .BlobFeeTooLow }
+    }
+    if tx.ty == 4 {
+        if tx.to is .None { fail .SetCodeCreate }
+        if tx.authorizations.is_empty() { fail .AuthorizationsNone }
+    }
+    if tx.max_fee.lt(env.base_fee) { fail .FeeBelowBase }
+}
+
+/// The most a transaction can take from its sender: value, gas and blob gas at the highest fees it offers.
+pub fn max_cost(tx: beth.primitives.Transaction) -> uint.U256 {
+    let blob_gas = uint.U256.from_u64(beth.primitives.BLOB_GAS * tx.blob_hashes.len())
+    uint.U256.from_u64(tx.gas_limit).saturating_mul(tx.max_fee)
+        .saturating_add(tx.value).saturating_add(blob_gas.saturating_mul(tx.max_blob_fee))
+}
+
+/// The first check the sender's account fails, if any.
+priv fn check_sender(mut m: Machine, tx: beth.primitives.Transaction, from: beth.primitives.Address) -> Option<Invalid>
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    let nonce = m.world.nonce(from)?
+    if tx.nonce < nonce { return .Some(.NonceTooLow) }
+    if tx.nonce > nonce { return .Some(.NonceTooHigh) }
+    let code = m.world.code(m.world.code_hash(from)?)?
+    if !code.is_empty() && delegate_of(code) is .None { return .Some(.SenderNotEoa) }
+    if m.world.balance(from)?.lt(max_cost(tx)) { return .Some(.InsufficientFunds) }
+    .None
+}
+
+/// Who signed an authorization, when it is meant for this chain and correctly signed.
+priv fn authority_of(a: beth.primitives.Authorization, chain_id: u64) -> Option<beth.primitives.Address> {
+    if !a.chain_id.is_zero() && a.chain_id != uint.U256.from_u64(chain_id) { return .None }
+    if a.nonce == std.u64.MAX || beth.crypto.is_high_s(a.s) { return .None }
+    let msg: Vec<u8> = []
+    beth.rlp.put_u256(mut msg, a.chain_id)
+    beth.rlp.put_bytes(mut msg, a.address.bytes)
+    beth.rlp.put_u64(mut msg, a.nonce)
+    beth.rlp.wrap_list(mut msg, 0)
+    let signed: Vec<u8> = [5]
+    signed.push_bytes(msg)
+    beth.crypto.recover_address(beth.primitives.keccak(signed), beth.crypto.Signature { r: a.r, s: a.s, y_parity: a.y_parity })
+}
+
+/// The code that makes an account run the code at `a`.
+priv fn delegation_to(a: beth.primitives.Address) -> Vec<u8> {
+    let mark: Vec<u8> = [0xef, 0x01, 0x00]
+    mark.push_bytes(a.bytes)
+    mark
+}
+
+/// Applies EIP-7702 authorizations; each invalid one is skipped. Returns the gas refund.
+priv fn authorize(mut m: Machine, tx: beth.primitives.Transaction, env: BlockEnv) -> i64 needs { beth.db.Store } fails { beth.db.Error } {
+    let refund: i64 = 0
+    for a in tx.authorizations {
+        let .Some(who) = authority_of(a, env.chain_id) else { continue }
+        let _ = m.world.warm_account(who)?
+        let code = m.world.code(m.world.code_hash(who)?)?
+        if !code.is_empty() && delegate_of(code) is .None { continue }
+        if m.world.nonce(who)? != a.nonce { continue }
+        if !m.world.is_empty(who)? { refund += 12500 }
+        if a.address == beth.primitives.Address.ZERO {
+            m.world.set_code(who, [])?
+        } else {
+            m.world.set_code(who, delegation_to(a.address))?
+        }
+        m.world.set_nonce(who, a.nonce + 1)?
+    }
+    refund
+}
+
+/// Validates and runs one transaction from `from`, whose signature the caller has checked.
+/// `gas_available` is what earlier transactions left of the block's gas. An invalid
+/// transaction leaves the state as it was.
+pub fn Machine.apply(mut m: Machine, env: BlockEnv, tx: beth.primitives.Transaction, from: beth.primitives.Address, gas_available: u64)
+    -> Result<Applied, Invalid> needs { beth.db.Store } fails { beth.db.Error }
+{
+    if tx.gas_limit > gas_available { return .Err(.GasAboveBlock) }
+    if (try { check_static(tx, from, env)? }) is .Err(why) { return .Err(why) }
+    m.world.lists = env.fork.at_least(.Amsterdam)
+    m.world.quiet = true
+    let refused = check_sender(mut m, tx, from)?
+    m.world.quiet = false
+    if refused is .Some(why) { return .Err(why) }
+
+    let price = effective_gas_price(tx, env.base_fee)
+    let blob_gas = uint.U256.from_u64(beth.primitives.BLOB_GAS * tx.blob_hashes.len())
+    let fee = uint.U256.from_u64(tx.gas_limit).wrapping_mul(price).wrapping_add(blob_gas.wrapping_mul(env.blob_base_fee))
+    m.world.set_balance(from, m.world.balance(from)?.wrapping_sub(fee))?
+    m.world.set_nonce(from, tx.nonce + 1)?
+
+    let _ = m.world.warm_account(from)?
+    if env.fork.at_least(.Shanghai) { let _ = m.world.warm_account(env.beneficiary)? }
+    for item in tx.access_list {
+        let _ = m.world.warm_account(item.address)?
+        for k in item.keys { m.world.warm_storage(item.address, k)? }
+    }
+    if env.fork.at_least(.Amsterdam) { return .Ok(apply_now(mut m, env, tx, from, price)?) }
+    let auth_refund: i64 = if tx.ty == 4 { authorize(mut m, tx, env)? } else { 0 }
+
+    let (intrinsic, floor) = intrinsic_gas(tx, from, env.fork)
+    let gas = tx.gas_limit - intrinsic
+    let created: Option<beth.primitives.Address> = .None
+    let msg = if tx.to is .Some(to) {
+        let _ = m.world.warm_account(to)?
+        let target: Option<beth.primitives.Address> = .None
+        if env.fork.at_least(.Prague) { target = delegate_of(m.world.code(m.world.code_hash(to)?)?) }
+        if target is .Some(t) { let _ = m.world.warm_account(t)? }
+        Message {
+            caller: from, address: to, code_from: target ?? to, delegated: target is .Some(_)
+            value: tx.value, moves_value: true, input: tx.data.clone(), gas, is_static: false, creates: false
+        }
+    } else {
+        let a = create_address(from, tx.nonce)
+        created = .Some(a)
+        Message {
+            caller: from, address: a, code_from: a, value: tx.value, moves_value: true
+            input: tx.data.clone(), gas, is_static: false, creates: true
+        }
+    }
+    let txe = TxEnv { origin: from, gas_price: price, blob_hashes: tx.blob_hashes.clone() }
+    let out = execute(mut m, env, txe, move msg)?
+
+    let used = tx.gas_limit - out.gas_left
+    let refund = std.num.max(m.world.refund + auth_refund, 0).to_u64()
+    used -= std.num.min(refund, used / 5)
+    used = std.num.max(used, floor)
+    m.world.credit(from, uint.U256.from_u64(tx.gas_limit - used).wrapping_mul(price))?
+    m.world.credit(env.beneficiary, uint.U256.from_u64(used).wrapping_mul(price.wrapping_sub(env.base_fee)))?
+    let logs = m.world.finish_tx()
+    .Ok(Applied { status: out.status, gas_used: used, logs, output: out.output, created })
+}
+
+/// Runs a call without charging anyone, then undoes it: `eth_call`.
+pub fn Machine.simulate(
+    mut m: Machine, env: BlockEnv, from: beth.primitives.Address, to: Option<beth.primitives.Address>,
+    value: uint.U256, data: Vec<u8>, gas: u64, price: uint.U256,
+) -> Outcome needs { beth.db.Store } fails { beth.db.Error } {
+    let before = m.world.checkpoint()
+    let _ = m.world.warm_account(from)?
+    let address = to ?? create_address(from, m.world.nonce(from)?)
+    let _ = m.world.warm_account(address)?
+    let target: Option<beth.primitives.Address> = .None
+    if env.fork.at_least(.Prague) { target = delegate_of(m.world.code(m.world.code_hash(address)?)?) }
+    let out = if m.world.balance(from)?.lt(value) {
+        Outcome { status: .Reverted, gas_left: gas, output: [] }
+    } else if env.fork.at_least(.Amsterdam) {
+        let tx = beth.primitives.Transaction {
+            nonce: m.world.nonce(from)?, max_fee: price, priority_fee: price, gas_limit: gas, to, value, data: data.clone()
+            access_list: [], max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: []
+            y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+        }
+        let (intrinsic, _) = intrinsic_now(tx, from)
+        let most = if intrinsic < MAX_TX_GAS { MAX_TX_GAS - intrinsic } else { 0 }
+        let top = std.num.min(gas, most)
+        let (done, _) = run_top(mut m, env, tx, from, price, top, gas - top)?
+        Outcome { status: done.status, gas_left: done.gas_left + done.state.left, output: done.output }
+    } else {
+        let msg = Message {
+            caller: from, address, code_from: target ?? address, delegated: target is .Some(_)
+            value, moves_value: true, input: data.clone(), gas, is_static: false, creates: to is .None
+        }
+        execute(mut m, env, TxEnv { origin: from, gas_price: price, blob_hashes: [] }, move msg)?
+    }
+    m.world.revert(before)
+    out
+}
+
+/// A call the protocol itself makes at a block boundary: no fee, no nonce, 30M gas.
+/// Returns `None` when the contract has no code.
+priv fn system_call(mut m: Machine, env: BlockEnv, to: beth.primitives.Address, data: Vec<u8>) -> Option<Outcome>
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    m.world.lists = env.fork.at_least(.Amsterdam)
+    if m.world.code_hash(to)? == beth.trie.EMPTY_CODE { return .None }
+    let msg = Message {
+        caller: SYSTEM, address: to, code_from: to, value: uint.U256.ZERO, moves_value: false
+        input: data.clone(), gas: 30_000_000, is_static: false, creates: false
+        state: StateGas { left: SYSTEM_STATE_GAS, base: SYSTEM_STATE_GAS }
+    }
+    let out = execute(mut m, env, TxEnv { origin: SYSTEM, gas_price: uint.U256.ZERO, blob_hashes: [] }, move msg)?
+    let _ = m.world.finish_tx()
+    .Some(out)
+}

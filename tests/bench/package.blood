@@ -1,0 +1,14 @@
+/// `beth.bench`: the loops of `compare.py` run in-process, for `blood profile beth.bench.main -- NAME`.
+Package {
+    name: "bench"
+    src: "."
+    entry: "beth.bench.main"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "beth-primitives" }
+        Dep { name: "beth-db" }
+        Dep { name: "beth-trie" }
+        Dep { name: "beth-evm" }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

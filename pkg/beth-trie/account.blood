@@ -1,0 +1,72 @@
+namespace beth.trie
+
+/// An account as the state trie holds it.
+@derive(Copy, Eq)
+pub struct Account {
+    pub nonce: u64
+    pub balance: uint.U256
+    pub storage_root: beth.primitives.B256
+    pub code_hash: beth.primitives.B256
+}
+
+/// Hash of no code.
+pub const EMPTY_CODE: beth.primitives.B256 = beth.primitives.B256 { bytes: [
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+] }
+
+/// What an address nobody has used holds.
+pub const Account.EMPTY: Account = Account { nonce: 0, balance: uint.U256.ZERO, storage_root: EMPTY_ROOT, code_hash: EMPTY_CODE }
+
+pub fn Account.encode(a: Account) -> Vec<u8> {
+    let out: Vec<u8> = []
+    beth.rlp.put_u64(mut out, a.nonce)
+    beth.rlp.put_u256(mut out, a.balance)
+    beth.rlp.put_bytes(mut out, a.storage_root.bytes)
+    beth.rlp.put_bytes(mut out, a.code_hash.bytes)
+    beth.rlp.wrap_list(mut out, 0)
+    out
+}
+
+pub fn Account.decode(b: [u8]) -> Account fails { beth.rlp.Error } {
+    let outer = beth.rlp.Reader.new(b)
+    let r = outer.list()?
+    let nonce = r.u64()?
+    let balance = r.u256()?
+    let storage_root = r.b256()?
+    let code_hash = r.b256()?
+    r.finish()?
+    Account { nonce, balance, storage_root, code_hash }
+}
+
+/// The account at `address`, looked up by hashed address.
+pub fn Trie.account(mut t: Trie, address: beth.primitives.Address) -> Option<Account>
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    t.account_at(beth.primitives.keccak(address.bytes))?
+}
+
+/// The account whose address hashes to `key`.
+pub fn Trie.account_at(mut t: Trie, key: beth.primitives.B256) -> Option<Account> needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(b) = t.get(key.bytes)? else { return .None }
+    .Some(Account.decode(b) catch { _ => fail .Corrupt(.Node) })
+}
+
+/// The value of a storage slot, zero when absent.
+pub fn Trie.slot(mut t: Trie, slot: uint.U256) -> uint.U256 needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(b) = t.get(beth.primitives.keccak(slot.to_be_bytes()).bytes)? else { return uint.U256.ZERO }
+    let r = beth.rlp.Reader.new(b)
+    r.u256() catch { _ => fail .Corrupt(.Node) }
+}
+
+/// Writes a slot; zero removes it.
+pub fn Trie.set_slot(mut t: Trie, slot: uint.U256, value: uint.U256) needs { beth.db.Store } fails { beth.db.Error } {
+    let key = beth.primitives.keccak(slot.to_be_bytes())
+    if value.is_zero() {
+        t.remove(key.bytes)?
+        return
+    }
+    let out: Vec<u8> = []
+    beth.rlp.put_u256(mut out, value)
+    t.insert(key.bytes, out)?
+}

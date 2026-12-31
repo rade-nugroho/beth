@@ -1,0 +1,302 @@
+namespace beth.cli
+
+// devp2p over TCP: peers that connect to this node, and those it was told to keep in touch with. Each has
+// a thread and a socket of its own, and whatever goes wrong with it ends there.
+
+/// Peers served at once, and the most that `--peer` may name.
+priv const MAX_GUESTS: u64 = 25
+/// Of those, how many may share an address. This machine's own processes are exempt.
+priv const MAX_PER_ADDRESS: u64 = 3
+
+priv const SECOND: u64 = 1_000_000_000
+/// Time for a peer to finish the handshake, and to answer one request.
+priv const PATIENCE: u64 = 15 * SECOND
+/// Longest wait for a message, or for the peer to take one.
+priv const MAX_SILENCE: u64 = 60 * SECOND
+/// How often a quiet peer is pinged.
+priv const PING_EVERY: u64 = 20 * SECOND
+/// Pause before a lost peer is dialled again, or one that lacks a block is asked again.
+priv const RETRY_AFTER: u64 = 5 * SECOND
+
+/// Waits until the socket can be read or written; false once `until` has passed or the scope is cancelled.
+priv fn is_ready(fd: view std.os.Fd, what: std.sys.Interest, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, what)?
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        // A wait may end early with nothing to show for it.
+        if std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? > 0 { return true }
+    }
+    false
+}
+
+/// When a wait that starts now ends, if nothing may go on past `limit`.
+priv fn deadline(limit: u64) -> u64 needs { std.sys.Clock } { std.num.min(limit, std.sys.Clock.now() + MAX_SILENCE) }
+
+priv fn read_exact(fd: view std.os.Fd, n: u64, until: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, beth.net.Error } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < n {
+        if !is_ready(fd, .of(.Readable), until)? || std.sys.Net.recv_upto(fd, mut buf, n - buf.len())? == 0 { fail .Closed }
+    }
+    buf.into_vec()
+}
+
+priv fn write_all(fd: view std.os.Fd, bytes: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, beth.net.Error } {
+    let out = std.bytes.Bytes.from_vec(bytes.to_vec())
+    let at: u64 = 0
+    while at < out.len() {
+        if !is_ready(fd, .of(.Writable), until)? { fail .Closed }
+        at += std.sys.Net.send_from(fd, out, at)?
+    }
+}
+
+/// The peer's bytes. Every read and write ends by `limit`, and after `MAX_SILENCE` in any case, however
+/// slowly the peer trickles.
+priv layer Tcp(fd: view std.os.Fd, limit: u64): beth.net.Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn read(n: u64) -> Vec<u8> fails { beth.net.Error } { read_exact(fd, n, deadline(limit)) catch { _ => fail .Closed } }
+    fn write(bytes: [u8]) fails { beth.net.Error } { write_all(fd, bytes, deadline(limit)) catch { _ => fail .Closed } }
+}
+
+/// Connects without letting later sends block.
+priv fn open_socket(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Talks to one peer that connected, until it leaves.
+priv fn greet(id: beth.net.Identity, fd: view std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, beth.db.Store } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let e = entropy()?
+        let p = provide { Tcp(fd, std.sys.Clock.now() + PATIENCE) } { beth.net.accept(id, e)? }
+        say("peer ${p.client} joined (eth/${p.version})")
+        provide { Tcp(fd, std.u64.MAX) } { beth.net.serve(mut p)? }
+    } catch {
+        Problem { text } => say("peer refused: $text")
+        std.sys.IoError { path: _, kind } => say("peer left: $kind")
+        beth.net.Error.Store(why) => say("peer dropped: chain store: $why")
+        why => say("peer left: $why")
+    }
+}
+
+/// Whether one more session may start with a peer at `addr`, given the addresses of those open.
+priv fn admits(open: Vec<u32>, addr: u32) -> bool {
+    if open.len() >= MAX_GUESTS { return false }
+    addr >> 24 == 127 || open.count({ x => x == addr }) < MAX_PER_ADDRESS
+}
+
+/// A connection waiting for a thread.
+priv linear struct Guest { fd: std.os.Fd, addr: u32 }
+
+priv fn Guest.hang_up(move g: Guest) needs { std.sys.Net } {
+    let Guest { fd, addr: _ } = move g
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Accepts connections and hands each to a free thread, or hangs up on those over the limits.
+priv fn accept_guests(listener: view std.os.Fd, seats: view std.sync.Channel<Guest>, open: view Shared<Mutex<Vec<u32>>>)
+    needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Clock }
+{
+    while !std.tasks.scope_cancelled() {
+        // A peer that hangs up while it waits fails the accept, which must not stop the node.
+        // The pause keeps a lasting failure, such as too many open files, from spinning.
+        let fd = std.sys.Net.accept(listener) catch { why => {
+            say("peer lost before it was accepted: $why")
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        } }
+        let addr = std.os.peer_addr(fd) catch { std.os.Errno { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        } }
+        let admitted = Shared.with_mutex(open) { mut o =>
+            let yes = admits(o, addr)
+            if yes { o.push(addr) }
+            yes
+        }
+        if !admitted {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        // There are as many seats as sessions, so this never waits.
+        match move seats.send(Guest { fd, addr }) {
+            .Ok(_) => {}
+            .Err(.Full { item: g }) | .Err(.Closed { item: g }) => g.hang_up()
+        }
+    }
+}
+
+/// Serves one connection after another.
+priv fn seat(id: beth.net.Identity, seats: view std.sync.Channel<Guest>, open: view Shared<Mutex<Vec<u32>>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, beth.db.Store }
+{
+    while true {
+        let g = seats.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let addr = g.addr
+        greet(id, g.fd)
+        g.hang_up()
+        Shared.with_mutex(open) { mut o => if o.find_index({ x => x == addr }) is .Some(i) { let _ = o.swap_remove(i) ?? 0 } }
+    }
+}
+
+priv fn serve_guests(id: beth.net.Identity, port: u16)
+    needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let seats = std.sync.Channel.new<Guest>(MAX_GUESTS)
+    defer seats.close_drain { move g => g.hang_up() }
+    let open: Shared<Mutex<Vec<u32>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move open)
+    let _ = all {
+        accept_guests(listener, seats, open)
+        std.tasks.for_n_unordered(MAX_GUESTS, MAX_GUESTS) { _ => seat(id, seats, open) }
+    }
+}
+
+// ---- fetching what the consensus client asks for ----
+
+/// The one download in progress and the peers that may take a step of it, in turn.
+priv struct Crew {
+    job: beth.net.Download
+    busy: bool
+    ready: Vec<bool>
+    last: u64
+}
+
+/// Claims the next step towards `target` for peer `me`, if it is that peer's turn.
+priv fn Crew.claim(mut c: Crew, me: u64, target: beth.primitives.B256) -> Option<beth.net.Download> {
+    if c.busy { return .None }
+    let n = c.ready.len()
+    // Taking turns keeps a slow peer from being the only one asked.
+    for k in 1..n + 1 {
+        let who = (c.last + k) % n
+        if c.ready[who] {
+            if who != me { return .None }
+            break
+        }
+    }
+    c.busy = true
+    c.last = me
+    let d = std.mem.replace(mut c.job, beth.net.Download.to(target))
+    if d.target != target { d.aim(target) }
+    .Some(d)
+}
+
+priv fn Crew.put_back(mut c: Crew, move d: beth.net.Download) {
+    c.job = d
+    c.busy = false
+}
+
+/// Takes one step of a download with this peer. Returns whether the peer had what was needed.
+priv fn step(mut d: beth.net.Download, mut p: beth.net.Peer, fd: view std.os.Fd, node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u64>>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { beth.net.Error }
+{
+    let got = provide { Tcp(fd, std.sys.Clock.now() + PATIENCE) } { d.fetch(mut p)? }
+    let target = d.target
+    let over = false
+    match got {
+        .Closer => Shared.with_mutex(node) { mut n => n.top = d.top }
+        .Blocks(blocks) => {
+            for b in blocks {
+                give_way(urgent)
+                match Shared.with_mutex(node, { mut n => n.fill(target, b) catch { e => fail beth.net.Error.Store(e) } }) {
+                    .Stored => {}
+                    .Moved => break
+                    .Bad(why) => {
+                        say("block ${b.header.number}, which the consensus client's chain needs, is not valid: $why")
+                        break
+                    }
+                }
+            }
+            // Under the lock, so that half of a head change is never what gets written.
+            Shared.with_mutex(node) { mut _n => beth.db.Store.commit() catch { e => fail beth.net.Error.Store(e) } }
+        }
+        .Lacking => return false
+        .Done => over = true
+        .Unreachable => {
+            say("cannot fetch ${target.hex()}: its chain starts at another genesis or is too long")
+            over = true
+        }
+    }
+    if over { Shared.with_mutex(node) { mut n => if n.wanted == .Some(target) { n.wanted = .None } } }
+    true
+}
+
+/// Keeps a session going: takes steps of the download, answers the peer, and pings it when it is quiet.
+priv fn attend(mut p: beth.net.Peer, me: u64, fd: view std.os.Fd, node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u64>>, crew: view Shared<Mutex<Crew>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { beth.net.Error, std.sys.IoError }
+{
+    let heard = std.sys.Clock.now()
+    let pinged = heard
+    let rest_until: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        let rested = now >= rest_until
+        Shared.with_mutex(crew) { mut c => c.ready[me] = rested }
+        let wanted = if rested { Shared.with_mutex(node) { mut n => n.wanted } } else { Option<beth.primitives.B256>.None }
+        if wanted is .Some(target) && Shared.with_mutex(crew, { mut c => c.claim(me, target) }) is .Some(d) {
+            let had = try { step(mut d, mut p, fd, node, urgent)? }
+            Shared.with_mutex(crew) { mut c => c.put_back(d) }
+            match had {
+                .Ok(true) => {}
+                .Ok(false) => rest_until = std.sys.Clock.now() + RETRY_AFTER
+                .Err(e) => fail e
+            }
+            heard = std.sys.Clock.now()
+            continue
+        }
+        // Another peer may be about to finish its step, and then it is this one's turn.
+        let pause = if wanted is .Some(_) { SECOND / 100 } else { SECOND / 5 }
+        if is_ready(fd, .of(.Readable), now + pause)? {
+            // Until the message is dealt with, the others need not wait for this peer.
+            Shared.with_mutex(crew) { mut c => c.ready[me] = false }
+            provide { Tcp(fd, std.sys.Clock.now() + PATIENCE) } { p.turn()? }
+            heard = std.sys.Clock.now()
+        }
+        if now > heard + MAX_SILENCE { fail beth.net.Error.Closed }
+        if now > pinged + PING_EVERY {
+            provide { Tcp(fd, now + PATIENCE) } { p.ping()? }
+            pinged = now
+        }
+    }
+}
+
+/// Dials a peer, and dials it again whenever it is lost.
+priv fn keep_touch(id: beth.net.Identity, peer: Enode, me: u64, node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u64>>, crew: view Shared<Mutex<Crew>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store }
+{
+    while !std.tasks.scope_cancelled() {
+        try {
+            let e = entropy()?
+            let fd = open_socket(peer.addr)?
+            defer std.sys.Net.close_quiet(move fd)
+            let p = provide { Tcp(fd, std.sys.Clock.now() + PATIENCE) } { beth.net.dial(id, peer.key, e)? }
+            say("connected to ${p.client} at ${peer.addr} (eth/${p.version})")
+            attend(mut p, me, fd, node, urgent, crew)?
+        } catch {
+            Problem { text } => say("peer ${peer.addr}: $text")
+            std.sys.IoError { path: _, kind } => say("peer ${peer.addr}: $kind")
+            why => say("peer ${peer.addr}: $why")
+        }
+        Shared.with_mutex(crew) { mut c => c.ready[me] = false }
+        std.tasks.sleep(std.time.nanos(RETRY_AFTER)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+/// Serves peers on `port`, unless it is 0, and keeps in touch with `peers`.
+priv fn serve_peers(node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u64>>, id: beth.net.Identity, port: u16, peers: Vec<Enode>)
+    needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { std.sys.IoError }
+{
+    let crew = Shared.new_mutex(Crew { job: beth.net.Download.to(beth.primitives.B256.ZERO), busy: false, ready: Vec.filled(peers.len(), false), last: 0 })
+    defer Shared.release_mutex(move crew)
+    let _ = all {
+        if port != 0 { serve_guests(id, port)? }
+        if !peers.is_empty() { std.tasks.for_n_unordered(peers.len(), peers.len()) { i => keep_touch(id, peers[i], i, node, urgent, crew) } }
+    }
+}

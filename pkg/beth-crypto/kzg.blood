@@ -1,0 +1,330 @@
+namespace beth.crypto
+
+// Proofs over whole blobs: EIP-4844's blob proofs and EIP-7594's cell proofs, as ethereum/consensus-specs v1.6.1 defines
+// them in specs/deneb/polynomial-commitments.md and specs/fulu/polynomial-commitments-sampling.md. The verifiers return
+// `None` for input the specification rejects and `false` for proofs that do not hold.
+
+pub const CELL_BYTES: u64 = 2048
+priv const BLOB_BYTES: u64 = beth.primitives.BLOB_BYTES
+priv const CELLS_PER_BLOB: u64 = beth.primitives.CELLS_PER_BLOB
+priv const KZG_BYTES: u64 = beth.primitives.KZG_BYTES
+priv const BLOB_FIELDS: u64 = 4096
+priv const CELL_FIELDS: u64 = 64
+/// Points a blob is extended to: twice what it holds.
+priv const EXT_FIELDS: u64 = 8192
+
+priv fn numbers(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+/// The powers of a primitive 8192nd root of unity.
+priv fn blob_roots() -> Vec<Fp4<BlsR>> {
+    let seven = Fp4.from_word_reduced<BlsR>(uint.U256.from_u64(7))
+    let e = uint.U256.from_limbs(BLS_R).shr(13)
+    powers(pow(seven, e.to_limbs()), EXT_FIELDS)
+}
+
+priv fn powers(x: Fp4<BlsR>, n: u64) -> Vec<Fp4<BlsR>> {
+    let out: Vec<Fp4<BlsR>> = Vec.with_capacity(n)
+    let at: Fp4<BlsR> = Field.one()
+    for _ in 0..n {
+        out.push(at)
+        at = Field.mul(at, x)
+    }
+    out
+}
+
+/// 32-byte big-endian field elements; `None` when one is not below the order.
+priv fn read_fields(b: [u8]) -> Option<Vec<Fp4<BlsR>>> requires b.len() % 32 == 0 {
+    let out: Vec<Fp4<BlsR>> = Vec.with_capacity(b.len() / 32)
+    for i in 0..b.len() / 32 {
+        let .Some(x) = Fp4.from_word<BlsR>(uint.U256.from_be_slice(b[i * 32..i * 32 + 32]) ?? uint.U256.MAX) else { return .None }
+        out.push(x)
+    }
+    .Some(out)
+}
+
+priv fn field_bytes(x: Fp4<BlsR>) -> [u8; 32] { x.to_word().to_be_bytes() }
+
+/// `hash_to_bls_field`, from the digest on.
+priv fn challenge(mut h: std.crypto.Sha256) -> Fp4<BlsR> {
+    let x = uint.U256.from_be_bytes(h.finish()).rem(uint.U256.from_limbs(BLS_R)) ?? uint.U256.ZERO
+    Fp4.from_word_reduced(x)
+}
+
+priv fn hash_u64(mut h: std.crypto.Sha256, x: u64) {
+    let b: Vec<u8> = []
+    b.push_u64_be(x)
+    h.update(b)
+}
+
+/// Turns evaluations at the `v.len()`-th roots of unity, in bit-reversed order as blobs hold them, into coefficients.
+priv fn to_coefficients(mut v: [Fp4<BlsR>], roots: [Fp4<BlsR>]) requires v.len() > 0 && roots.len() == EXT_FIELDS {
+    let n = v.len()
+    let half: u64 = 1
+    while half < n {
+        let step = EXT_FIELDS / 2 / half
+        for at in 0..n / 2 / half {
+            let from = at * 2 * half
+            for j in 0..half {
+                let t = Field.mul(v[from + j + half], roots[(EXT_FIELDS - step * j) % EXT_FIELDS])
+                let u = v[from + j]
+                v[from + j] = Field.add(u, t)
+                v[from + j + half] = Field.sub(u, t)
+            }
+        }
+        half *= 2
+    }
+    let k = Field.inv(Fp4.from_word_reduced<BlsR>(uint.U256.from_u64(n)))
+    for i in 0..n { v[i] = Field.mul(v[i], k) }
+}
+
+/// The inverse of `to_coefficients`.
+priv fn to_evaluations(mut v: [Fp4<BlsR>], roots: [Fp4<BlsR>]) requires roots.len() == EXT_FIELDS {
+    let n = v.len()
+    let half = n / 2
+    while half > 0 {
+        let step = EXT_FIELDS / 2 / half
+        for at in 0..n / 2 / half {
+            let from = at * 2 * half
+            for j in 0..half {
+                let u = v[from + j]
+                let t = v[from + j + half]
+                v[from + j] = Field.add(u, t)
+                v[from + j + half] = Field.mul(Field.sub(u, t), roots[step * j])
+            }
+        }
+        half /= 2
+    }
+}
+
+/// `compute_cells`, end to end: the blob itself, then its evaluations at the other half of the 8192nd roots.
+pub fn blob_cells(blob: [u8]) -> Option<Vec<u8>> { extend_blob(blob, blob_roots()) }
+
+priv fn extend_blob(blob: [u8], roots: [Fp4<BlsR>]) -> Option<Vec<u8>> requires roots.len() == EXT_FIELDS {
+    if blob.len() != BLOB_BYTES { return .None }
+    let .Some(v) = read_fields(blob) else { return .None }
+    to_coefficients(mut v, roots)
+    for i in 0..BLOB_FIELDS { v[i] = Field.mul(v[i], roots[i]) }
+    to_evaluations(mut v, roots)
+    let out: Vec<u8> = Vec.with_capacity(2 * BLOB_BYTES)
+    out.push_bytes(blob)
+    for x in v { out.push_bytes(field_bytes(x)) }
+    .Some(out)
+}
+
+/// Compressed points one after another, each checked to be in the subgroup.
+priv fn decompress_all(b: [u8]) -> Option<Vec<Affine<Fp6L<BlsP>>>> needs { std.tasks.Tasks } {
+    let read = std.tasks.par_map_dynamic(numbers(b.len() / KZG_BYTES), 8) { i => decompress_g1(b[i * KZG_BYTES..(i + 1) * KZG_BYTES]) }
+    let out: Vec<Affine<Fp6L<BlsP>>> = Vec.with_capacity(read.len())
+    for p in read {
+        let .Some(q) = p else { return .None }
+        out.push(q)
+    }
+    .Some(out)
+}
+
+/// The `c` bits of `k` from bit `at`.
+@inline
+priv fn digit(k: [u64; 4], at: u64, c: u64) -> u64 requires at < 256 && c < 64 {
+    let s = at % 64
+    let d = k[at / 64] >> s
+    if s + c > 64 && at < 192 { d |= k[at / 64 + 1] << (64 - s) }
+    d & ((1 << c) - 1)
+}
+
+/// Sum of `k[i] * p[i]` for scalars below the group order, one task for each window of bits.
+priv fn msm_wide(points: Vec<Affine<Fp6L<BlsP>>>, scalars: Vec<[u64; 4]>) -> Point<Fp6L<BlsP>> needs { std.tasks.Tasks }
+    requires points.len() == scalars.len()
+{
+    let zero: Fp6L<BlsP> = Field.zero()
+    let c: u64 = if points.len() < 200 { 4 } else { 6 }
+    let sums = std.tasks.par_map_dynamic(numbers((254 + c) / c), 1) { w =>
+        let buckets: Vec<Point<Fp6L<BlsP>>> = Vec.filled(1 << c, Point.infinity())
+        for i in 0..points.len() {
+            let d = digit(scalars[i], w * c, c)
+            if d != 0 && !points[i].inf { buckets[d] = buckets[d].add_affine(points[i].x, points[i].y, zero) }
+        }
+        let run: Point<Fp6L<BlsP>> = Point.infinity()
+        let sum: Point<Fp6L<BlsP>> = Point.infinity()
+        for d in 1..buckets.len() {
+            run = run.add(buckets[buckets.len() - d], zero)
+            sum = sum.add(run, zero)
+        }
+        sum
+    }
+    let total: Point<Fp6L<BlsP>> = Point.infinity()
+    for w in 0..sums.len() {
+        for _ in 0..c { total = total.double(zero) }
+        total = total.add(sums[sums.len() - 1 - w], zero)
+    }
+    total
+}
+
+priv fn limbs_of(x: Fp4<BlsR>) -> [u64; 4] { x.to_word().to_limbs() }
+
+/// `compute_challenge`: where a blob proof opens its polynomial.
+priv fn blob_challenge(blob: [u8], commitment: [u8]) -> Fp4<BlsR> {
+    let h = std.crypto.Sha256.new()
+    h.update(b"FSBLOBVERIFY_V1_")
+    hash_u64(mut h, 0)
+    hash_u64(mut h, BLOB_FIELDS)
+    h.update(blob)
+    h.update(commitment)
+    challenge(mut h)
+}
+
+/// That point and the polynomial's value there.
+priv fn open_blob(blob: [u8], commitment: [u8], roots: [Fp4<BlsR>]) -> Option<(Fp4<BlsR>, Fp4<BlsR>)>
+    requires blob.len() == BLOB_BYTES && roots.len() == EXT_FIELDS
+{
+    let .Some(v) = read_fields(blob) else { return .None }
+    to_coefficients(mut v, roots)
+    let z = blob_challenge(blob, commitment)
+    let y: Fp4<BlsR> = Field.zero()
+    for i in 0..v.len() { y = Field.add(Field.mul(y, z), v[v.len() - 1 - i]) }
+    .Some((z, y))
+}
+
+/// `verify_blob_kzg_proof_batch`: one proof a blob. Each argument holds its items one after another.
+pub fn kzg_verify_blobs(blobs: [u8], commitments: [u8], proofs: [u8]) -> Option<bool> needs { std.tasks.Tasks } {
+    let n = commitments.len() / KZG_BYTES
+    if commitments.len() % KZG_BYTES != 0 || proofs.len() != commitments.len() || blobs.len() != n * BLOB_BYTES { return .None }
+    let .Some(points) = decompress_all(proofs) else { return .None }
+    let .Some(cs) = decompress_all(commitments) else { return .None }
+    let roots = blob_roots()
+    let opened = std.tasks.par_map_dynamic(numbers(n), 1) { i =>
+        open_blob(blobs[i * BLOB_BYTES..(i + 1) * BLOB_BYTES], commitments[i * KZG_BYTES..(i + 1) * KZG_BYTES], roots)
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(b"RCKZGBATCH___V1_")
+    hash_u64(mut h, BLOB_FIELDS)
+    hash_u64(mut h, n)
+    let zs: Vec<Fp4<BlsR>> = []
+    let ys: Vec<Fp4<BlsR>> = []
+    for i in 0..n {
+        let .Some(o) = opened[i] else { return .None }
+        h.update(commitments[i * KZG_BYTES..(i + 1) * KZG_BYTES])
+        h.update(field_bytes(o.0))
+        h.update(field_bytes(o.1))
+        h.update(proofs[i * KZG_BYTES..(i + 1) * KZG_BYTES])
+        zs.push(o.0)
+        ys.push(o.1)
+    }
+    let r = powers(challenge(mut h), n)
+    let left = msm_wide(points, r.map({ x => limbs_of(x) }))
+    // sum r^i (z_i proof_i + commitment_i - y_i G1)
+    let ks: Vec<[u64; 4]> = []
+    let y: Fp4<BlsR> = Field.zero()
+    for i in 0..n {
+        ks.push(limbs_of(Field.mul(r[i], zs[i])))
+        y = Field.add(y, Field.mul(r[i], ys[i]))
+    }
+    for i in 0..n {
+        points.push(cs[i])
+        ks.push(limbs_of(r[i]))
+    }
+    points.push(g1_generator())
+    ks.push(limbs_of(neg(y)))
+    .Some(kzg_balances(msm_wide(points, ks), left, kzg_tau()))
+}
+
+/// The seven bits of a cell's index, reversed: cell `i` starts at that power of the 8192nd root.
+priv fn coset_of(cell: u64) -> u64 { cell.reverse_bits() >> 57 }
+
+/// `compute_verify_cell_kzg_proof_batch_challenge`. `of[k]` is the place of cell `k`'s commitment in `unique`.
+priv fn cells_challenge(unique: [u8], of: [u64], indices: [u64], cells: [u8], proofs: [u8]) -> Fp4<BlsR>
+    requires of.len() == indices.len() && cells.len() == indices.len() * CELL_BYTES && proofs.len() == indices.len() * KZG_BYTES
+{
+    let h = std.crypto.Sha256.new()
+    h.update(b"RCKZGCBATCH__V1_")
+    hash_u64(mut h, BLOB_FIELDS)
+    hash_u64(mut h, CELL_FIELDS)
+    hash_u64(mut h, unique.len() / KZG_BYTES)
+    hash_u64(mut h, indices.len())
+    h.update(unique)
+    for k in 0..indices.len() {
+        hash_u64(mut h, of[k])
+        hash_u64(mut h, indices[k])
+        h.update(cells[k * CELL_BYTES..(k + 1) * CELL_BYTES])
+        h.update(proofs[k * KZG_BYTES..(k + 1) * KZG_BYTES])
+    }
+    challenge(mut h)
+}
+
+/// `verify_cell_kzg_proof_batch`: `commitments`, `cells` and `proofs` hold one item for each of `indices`.
+pub fn kzg_verify_cells(commitments: [u8], indices: [u64], cells: [u8], proofs: [u8]) -> Option<bool> needs { std.tasks.Tasks } {
+    let n = indices.len()
+    if commitments.len() != n * KZG_BYTES || cells.len() != n * CELL_BYTES || proofs.len() != n * KZG_BYTES { return .None }
+    for i in indices { if i >= CELLS_PER_BLOB { return .None } }
+    let unique: Vec<u8> = []
+    let of: Vec<u64> = []
+    for k in 0..n {
+        let c = commitments[k * KZG_BYTES..(k + 1) * KZG_BYTES]
+        let at: u64 = 0
+        while at < unique.len() && unique.view_of()[at..at + KZG_BYTES] != c { at += KZG_BYTES }
+        if at == unique.len() { unique.push_bytes(c) }
+        of.push(at / KZG_BYTES)
+    }
+    let .Some(points) = decompress_all(proofs) else { return .None }
+    let .Some(cs) = decompress_all(unique) else { return .None }
+    let .Some(evals) = read_fields(cells) else { return .None }
+    let r = powers(cells_challenge(unique, of, indices, cells, proofs), n)
+    let roots = blob_roots()
+
+    let weights: Vec<Fp4<BlsR>> = Vec.filled(cs.len(), Field.zero())
+    // Cells at one index share a coset, so their evaluations are summed before they are interpolated.
+    let sums: Vec<Fp4<BlsR>> = Vec.filled(EXT_FIELDS, Field.zero())
+    let ks: Vec<[u64; 4]> = []
+    for k in 0..n {
+        weights[of[k]] = Field.add(weights[of[k]], r[k])
+        ks.push(limbs_of(Field.mul(r[k], roots[CELL_FIELDS * coset_of(indices[k])])))
+        for j in 0..CELL_FIELDS {
+            let to = indices[k] * CELL_FIELDS + j
+            sums[to] = Field.add(sums[to], Field.mul(r[k], evals[k * CELL_FIELDS + j]))
+        }
+    }
+    let interpolated: [Fp4<BlsR>; 64] = [Field.zero(); 64]
+    for i in 0..CELLS_PER_BLOB {
+        let cell = sums.items.slice_mut(i * CELL_FIELDS, (i + 1) * CELL_FIELDS)
+        to_coefficients(mut cell, roots)
+        for j in 0..CELL_FIELDS {
+            let shift = roots[(EXT_FIELDS - coset_of(i) * j % EXT_FIELDS) % EXT_FIELDS]
+            interpolated[j] = Field.add(interpolated[j], Field.mul(cell[j], shift))
+        }
+    }
+
+    let left = msm_wide(points, r.map({ x => limbs_of(x) }))
+    for i in 0..cs.len() {
+        points.push(cs[i])
+        ks.push(limbs_of(weights[i]))
+    }
+    for j in 0..CELL_FIELDS {
+        points.push(Affine<Fp6L<BlsP>> { x: raw1(KZG_G1[j][0]), y: raw1(KZG_G1[j][1]), inf: false })
+        ks.push(limbs_of(neg(interpolated[j])))
+    }
+    let s64 = Affine<Fp2<Fp6L<BlsP>>> { x: raw2(KZG_G2_64_X), y: raw2(KZG_G2_64_Y), inf: false }
+    .Some(kzg_balances(msm_wide(points, ks), left, s64))
+}
+
+/// Whether 128 cell proofs a blob, in order, hold for the cells computed from the blobs.
+pub fn kzg_verify_blob_cells(blobs: [u8], commitments: [u8], proofs: [u8]) -> Option<bool> needs { std.tasks.Tasks } {
+    let n = commitments.len() / KZG_BYTES
+    if commitments.len() % KZG_BYTES != 0 || blobs.len() != n * BLOB_BYTES || proofs.len() != n * CELLS_PER_BLOB * KZG_BYTES { return .None }
+    let roots = blob_roots()
+    let extended = std.tasks.par_map_dynamic(numbers(n), 1) { i => extend_blob(blobs[i * BLOB_BYTES..(i + 1) * BLOB_BYTES], roots) }
+    let cells: Vec<u8> = Vec.with_capacity(2 * blobs.len())
+    let each: Vec<u8> = Vec.with_capacity(proofs.len())
+    let indices: Vec<u64> = []
+    for i in 0..n {
+        let .Some(x) = extended[i] else { return .None }
+        cells.push_bytes(x)
+        for k in 0..CELLS_PER_BLOB {
+            each.push_bytes(commitments[i * KZG_BYTES..(i + 1) * KZG_BYTES])
+            indices.push(k)
+        }
+    }
+    kzg_verify_cells(each, indices, cells, proofs)
+}

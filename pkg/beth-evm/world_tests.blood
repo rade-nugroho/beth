@@ -1,0 +1,48 @@
+namespace beth.evm
+
+priv const TEST_KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([7; 16])
+priv fn who(n: u64) -> beth.primitives.Address { beth.primitives.Address.from_low_u64(n) }
+priv fn n(x: u64) -> uint.U256 { uint.U256.from_u64(x) }
+
+test "a revert restores balances, slots, warmth, logs and refunds" {
+    provide { beth.db.Store.Memory } {
+        let w = World.new(beth.trie.EMPTY_ROOT, TEST_KEY)
+        w.set_balance(who(1), n(10))?
+        w.set_storage(who(1), n(5), n(6))?
+        let c = w.checkpoint()
+        assert w.transfer(who(1), who(2), n(4))?
+        assert !w.transfer(who(1), who(2), n(7))?
+        w.set_storage(who(1), n(5), n(9))?
+        w.transient_store(who(1), n(1), n(1))?
+        assert !w.warm_account(who(3))? && w.warm_account(who(3))?
+        w.add_refund(5)
+        w.log(beth.primitives.Log { address: who(1), topics: [], data: [] })
+        w.revert(c)
+        assert w.balance(who(1))? == n(10) && w.is_empty(who(2))?
+        assert w.storage(who(1), n(5))? == n(6)
+        assert w.transient_load(who(1), n(1))?.is_zero()
+        assert !w.warm_account(who(3))?
+        assert w.finish_tx().is_empty()
+    }
+}
+
+test "state survives commit and destroyed storage does not come back" {
+    provide { beth.db.Store.Memory } {
+        let w = World.new(beth.trie.EMPTY_ROOT, TEST_KEY)
+        w.set_code(who(1), b"\x00")?
+        w.set_storage(who(1), n(5), n(6))?
+        w.set_balance(who(2), n(1))?
+        let _ = w.finish_tx()
+        let root = w.commit()?
+        let v = World.new(root, TEST_KEY)
+        assert v.storage(who(1), n(5))? == n(6) && v.code(v.code_hash(who(1))?)?.len() == 1
+        assert !v.can_create(who(1))? && !v.destroy(who(1), true)?
+        assert v.destroy(who(1), false)?
+        let _ = v.finish_tx()
+        assert v.storage(who(1), n(5))?.is_zero() && v.can_create(who(1))?
+        let after = v.commit()?
+        let only = World.new(beth.trie.EMPTY_ROOT, TEST_KEY)
+        only.set_balance(who(2), n(1))?
+        assert only.commit()? == after
+    }
+}

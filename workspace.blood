@@ -1,0 +1,9 @@
+/// Beth: every package under `pkg/`, the `beth` binary and the EEST runner.
+Workspace {
+    members: ["pkg/**", "apps/*", "tests/*"]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

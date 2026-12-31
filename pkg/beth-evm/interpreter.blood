@@ -21,8 +21,7 @@ priv struct Frame {
     address: beth.primitives.Address
     caller: beth.primitives.Address
     value: uint.U256
-    /// Call data as a range in the parent frame's memory (empty for the root
-    /// frame, whose call data is passed to `run` separately, and for creations).
+    /// Where the call data is in the caller's memory, which stays as it is while this frame runs.
     input_at: u64
     input_len: u64
     is_static: bool
@@ -40,6 +39,9 @@ priv struct Frame {
     memory: Vec<u8>
     /// Output of the last finished sub-call.
     returned: Vec<u8>
+    state: StateGas
+    /// The caller paid for a new account at `address`, and is paid back if it does not come to be.
+    makes_account: bool
 }
 
 /// A call or creation about to start.
@@ -50,8 +52,8 @@ priv struct Message {
     value: uint.U256
     /// Whether `value` moves, rather than only being reported (DELEGATECALL).
     moves_value: bool
-    /// Init code for a creation, or call data for a precompile or top-level call.
-    /// Regular calls leave this empty and pass call data as `input_at`/`input_len`.
+    /// Init code for a creation, or the call data of a transaction. A call made by a contract leaves it
+    /// empty and names a range of the caller's memory: copying that would cost time no gas pays for.
     input: Vec<u8>
     gas: u64
     is_static: bool
@@ -60,7 +62,10 @@ priv struct Message {
     delegated: bool = false
     out_at: u64 = 0
     out_len: u64 = 0
-    /// Call data as a range in the caller's memory, for a regular (non-precompile) call.
+    state: StateGas = StateGas {}
+    makes_account: bool = false
+    /// Position in `Codes` of the code to run, when it has been looked up already.
+    code: Option<u64> = .None
     input_at: u64 = 0
     input_len: u64 = 0
 }
@@ -142,33 +147,53 @@ priv fn take_memory(f: Frame, at: uint.U256, len: uint.U256) -> Vec<u8> {
     f.memory.view_of()[at.low_u64()..at.low_u64() + len.low_u64()].to_vec()
 }
 
-/// Cost of reaching an account: 2600 the first time in a transaction, 100 after.
+/// The price of reaching an account for the first time in a transaction.
+priv fn cold_account(env: BlockEnv) -> u64 { if env.fork.at_least(.Amsterdam) { COLD_ACCOUNT } else { 2600 } }
+
+/// Cost of reaching an account: 100 once it is warm.
 priv fn account_cost(mut w: World, a: beth.primitives.Address, env: BlockEnv) -> u64 needs { beth.db.Store } fails { beth.db.Error } {
     if precompile_at(a, env.fork) is .Some(_) { return 100 }
-    if w.warm_account(a)? { 100 } else { 2600 }
+    if w.warm_account(a)? { 100 } else { cold_account(env) }
 }
 
 /// Whether the frame can pay to reach `a`. Asked before anything is read, so that a frame without
 /// the gas for a cold access cannot make the node do one.
 @inline
 priv fn can_reach(f: Frame, w: World, a: beth.primitives.Address, env: BlockEnv) -> bool {
-    f.gas >= 2600 || (f.gas >= 100 && (precompile_at(a, env.fork) is .Some(_) || is_warm(w, a)))
+    f.gas >= cold_account(env) || (f.gas >= 100 && (precompile_at(a, env.fork) is .Some(_) || is_warm(w, a)))
 }
 
-/// Runs `f` until it finishes or needs something only the driver can do.
-priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv, tx: TxEnv, input: [u8]) -> Step
+/// Hands control back with the frame ready to go on at `pc`.
+@inline
+priv fn pause(mut f: Frame, pc: u64, move s: Step) -> Step {
+    f.pc = pc
+    s
+}
+
+/// Runs `f`, which has `depth` callers and was called with `input`, until it finishes or needs something
+/// only the driver can do.
+priv fn run(mut f: Frame, depth: u64, input: [u8], code: Code, codes: Codes, mut w: World, env: BlockEnv, tx: TxEnv) -> Step
     needs { beth.db.Store } fails { beth.db.Error }
 {
     let fork = rank(env.fork)
+    let amsterdam = fork >= 5
     let size = code.bytes.len()
+    // Locals, because going through memory for every opcode sets the pace of the whole loop. `f.gas` is
+    // out of date except where an opcode copies `gas` there for a helper, and back.
+    let pc = f.pc
+    let gas = f.gas
     while true {
-        let op: u8 = if f.pc < size { code.bytes[f.pc] } else { 0 }
+        let op: u8 = if pc < size { code.bytes[pc] } else { 0 }
         let gate = GATES[fork.to_u64()][op.to_u64()]
         let n = f.stack.len()
         if n.wrapping_sub(gate.needs.to_u64()) > gate.room.to_u64() { return .Halt(gate_failure(op, n, fork)) }
-        if !charge(mut f, gate.gas) { return .Halt(.OutOfGas) }
+        if gas < gate.gas { return .Halt(.OutOfGas) }
+        gas -= gate.gas
         match op {
-            0x00 => return .Return([])
+            0x00 => {
+                f.gas = gas
+                return .Return([])
+            }
             0x01 => give(mut f, 2, top(f, 0).wrapping_add(top(f, 1)))
             0x02 => give(mut f, 2, top(f, 0).wrapping_mul(top(f, 1)))
             0x03 => give(mut f, 2, top(f, 0).wrapping_sub(top(f, 1)))
@@ -179,9 +204,11 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
             0x08 => give(mut f, 3, addmod(top(f, 0), top(f, 1), top(f, 2)))
             0x09 => give(mut f, 3, mulmod(top(f, 0), top(f, 1), top(f, 2)))
             0x0a => {
+                f.gas = gas
                 let e = top(f, 1)
                 if !charge(mut f, 50 * e.byte_len()) { return .Halt(.OutOfGas) }
                 give(mut f, 2, exp(top(f, 0), e))
+                gas = f.gas
             }
             0x0b => give(mut f, 2, signextend(top(f, 0), top(f, 1)))
             0x10 => give(mut f, 2, bool_word(top(f, 0).lt(top(f, 1))))
@@ -200,6 +227,7 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
             0x1d => give(mut f, 2, sar(top(f, 0), top(f, 1)))
             0x1e => give(mut f, 1, uint.U256.from_u64(top(f, 0).leading_zeros()))
             0x20 => {
+                f.gas = gas
                 let at = top(f, 0)
                 let len = top(f, 1)
                 if !grow(mut f, at, len) || !charge(mut f, 6 * words(len.low_u64())) { return .Halt(.OutOfGas) }
@@ -207,13 +235,16 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                     beth.primitives.keccak_word(f.memory.view_of()[at.low_u64()..at.low_u64() + len.low_u64()])
                 }
                 give(mut f, 2, h)
+                gas = f.gas
             }
             0x30 => give(mut f, 0, f.address.to_word())
             0x31 => {
+                f.gas = gas
                 let a = beth.primitives.Address.from_word(top(f, 0))
                 if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
                 if !charge(mut f, account_cost(mut w, a, env)?) { return .Halt(.OutOfGas) }
                 give(mut f, 1, w.balance(a)?)
+                gas = f.gas
             }
             0x32 => give(mut f, 0, tx.origin.to_word())
             0x33 => give(mut f, 0, f.caller.to_word())
@@ -225,6 +256,7 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
             }
             0x36 => give(mut f, 0, uint.U256.from_u64(input.len()))
             0x37 | 0x39 | 0x3e => {
+                f.gas = gas
                 let at = top(f, 0)
                 let from = top(f, 1)
                 let len = top(f, 2)
@@ -245,16 +277,24 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                     }
                 }
                 drop_top(mut f, 3)
+                gas = f.gas
             }
             0x38 => give(mut f, 0, uint.U256.from_u64(size))
             0x3a => give(mut f, 0, tx.gas_price)
             0x3b | 0x3c => {
+                f.gas = gas
+                if amsterdam {
+                    if read_code_now(mut f, mut w, codes, env, op == 0x3c)? is .Some(step) { return pause(mut f, pc, step) }
+                    pc += 1
+                    gas = f.gas
+                    continue
+                }
                 let a = beth.primitives.Address.from_word(top(f, 0))
                 if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
                 let hash = w.code_hash(a)?
                 let .Some(id) = find_code(codes, hash) else {
                     f.gas += gate.gas
-                    return .NeedCode(hash)
+                    return pause(mut f, pc, .NeedCode(hash))
                 }
                 if !charge(mut f, account_cost(mut w, a, env)?) { return .Halt(.OutOfGas) }
                 if op == 0x3b {
@@ -266,13 +306,16 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                     if !len.is_zero() { copy_in(mut f, at.low_u64(), codes.list[id].bytes, top(f, 2), len.low_u64()) }
                     drop_top(mut f, 4)
                 }
+                gas = f.gas
             }
             0x3d => give(mut f, 0, uint.U256.from_u64(f.returned.len()))
             0x3f => {
+                f.gas = gas
                 let a = beth.primitives.Address.from_word(top(f, 0))
                 if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
                 if !charge(mut f, account_cost(mut w, a, env)?) { return .Halt(.OutOfGas) }
                 give(mut f, 1, if w.is_empty(a)? { uint.U256.ZERO } else { w.code_hash(a)?.to_word() })
+                gas = f.gas
             }
             0x40 => {
                 let want = top(f, 0)
@@ -297,15 +340,24 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                 give(mut f, 1, v)
             }
             0x4a => give(mut f, 0, env.blob_base_fee)
+            0x4b => give(mut f, 0, uint.U256.from_u64(env.slot))
             0x50 => drop_top(mut f, 1)
             0x51 => {
                 let at = top(f, 0)
-                if !has_word(f, at) && !grow(mut f, at, uint.U256.from_u64(32)) { return .Halt(.OutOfGas) }
+                if !has_word(f, at) {
+                    f.gas = gas
+                    if !grow(mut f, at, uint.U256.from_u64(32)) { return .Halt(.OutOfGas) }
+                    gas = f.gas
+                }
                 give(mut f, 1, load_word(f.memory, at.low_u64()))
             }
             0x52 => {
                 let at = top(f, 0)
-                if !has_word(f, at) && !grow(mut f, at, uint.U256.from_u64(32)) { return .Halt(.OutOfGas) }
+                if !has_word(f, at) {
+                    f.gas = gas
+                    if !grow(mut f, at, uint.U256.from_u64(32)) { return .Halt(.OutOfGas) }
+                    gas = f.gas
+                }
                 let v = top(f, 1).to_limbs()
                 let to = at.low_u64()
                 f.memory.put_u64_be(to, v[3])
@@ -315,20 +367,27 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                 drop_top(mut f, 2)
             }
             0x53 => {
+                f.gas = gas
                 let at = top(f, 0)
                 if !grow(mut f, at, uint.U256.ONE) { return .Halt(.OutOfGas) }
                 f.memory[at.low_u64()] = top(f, 1).low_u64().to_u8()
                 drop_top(mut f, 2)
+                gas = f.gas
             }
             0x54 => {
+                f.gas = gas
                 if f.gas < 2100 && !is_warm_slot(w, f.address, top(f, 0)) { return .Halt(.OutOfGas) }
                 let (s, warm) = warm_slot(mut w, f.address, top(f, 0))?
                 if !charge(mut f, if warm { 100 } else { 2100 }) { return .Halt(.OutOfGas) }
+                w.slots[s].touched = true
                 give(mut f, 1, w.slots[s].current)
+                gas = f.gas
             }
             0x55 => {
+                f.gas = gas
                 if f.is_static { return .Halt(.StaticViolation) }
-                if !sstore(mut f, mut w)? { return .Halt(.OutOfGas) }
+                if !(if amsterdam { sstore_now(mut f, mut w)? } else { sstore(mut f, mut w)? }) { return .Halt(.OutOfGas) }
+                gas = f.gas
             }
             0x56 | 0x57 => {
                 let to = top(f, 0)
@@ -336,13 +395,13 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                 drop_top(mut f, if op == 0x56 { 1 } else { 2 })
                 if taken {
                     if to.ge(uint.U256.from_u64(size)) || !is_jumpdest(code, to.low_u64()) { return .Halt(.InvalidJump) }
-                    f.pc = to.low_u64()
+                    pc = to.low_u64()
                     continue
                 }
             }
-            0x58 => give(mut f, 0, uint.U256.from_u64(f.pc))
+            0x58 => give(mut f, 0, uint.U256.from_u64(pc))
             0x59 => give(mut f, 0, uint.U256.from_u64(f.memory.len()))
-            0x5a => give(mut f, 0, uint.U256.from_u64(f.gas))
+            0x5a => give(mut f, 0, uint.U256.from_u64(gas))
             0x5b => {}
             0x5c => give(mut f, 1, w.transient_load(f.address, top(f, 0))?)
             0x5d => {
@@ -351,15 +410,18 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                 drop_top(mut f, 2)
             }
             0x5e => {
+                f.gas = gas
                 let to = top(f, 0)
                 let from = top(f, 1)
                 let len = top(f, 2)
                 if !grow(mut f, to.max(from), len) || !charge(mut f, 3 * words(len.low_u64())) { return .Halt(.OutOfGas) }
                 if !len.is_zero() { f.memory.copy_within(to.low_u64(), from.low_u64(), len.low_u64()) }
                 drop_top(mut f, 3)
+                gas = f.gas
             }
             0x5f => give(mut f, 0, uint.U256.ZERO)
             0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => {
+                f.gas = gas
                 if f.is_static { return .Halt(.StaticViolation) }
                 let at = top(f, 0)
                 let len = top(f, 1)
@@ -369,27 +431,44 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                 for i in 0..count { topics.push(beth.primitives.B256.from_word(top(f, 2 + i))) }
                 w.log(beth.primitives.Log { address: f.address, topics, data: take_memory(f, at, len) })
                 drop_top(mut f, 2 + count)
+                gas = f.gas
+            }
+            0xe6 | 0xe7 | 0xe8 => {
+                if deep_stack(mut f, op, if pc + 1 < size { code.bytes[pc + 1] } else { 0 }) is .Some(why) { return .Halt(why) }
+                pc += 2
+                continue
             }
             0xf0 | 0xf5 => {
-                let next = begin_create(mut f, mut w, env, op == 0xf5)?
-                f.pc += 1
-                if next is .Some(step) { return step }
+                f.gas = gas
+                let next = if amsterdam { begin_create_now(mut f, mut w, op == 0xf5, depth)? } else { begin_create(mut f, mut w, env, op == 0xf5)? }
+                pc += 1
+                if next is .Some(step) { return pause(mut f, pc, step) }
+                gas = f.gas
                 continue
             }
             0xf1 | 0xf2 | 0xf4 | 0xfa => {
+                f.gas = gas
+                if amsterdam {
+                    let step = begin_call_now(mut f, mut w, codes, env, op)?
+                    if !(step is .NeedCode(_)) { pc += 1 }
+                    return pause(mut f, pc, step)
+                }
                 let a = beth.primitives.Address.from_word(top(f, 1))
                 if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
                 let hash = w.code_hash(a)?
                 // Only Prague looks inside the target's code before the call starts.
-                if fork >= 3 && find_code(codes, hash) is .None { return .NeedCode(hash) }
+                let found = if fork >= 3 { find_code(codes, hash) } else { Option<u64>.None }
+                if fork >= 3 && found is .None { return pause(mut f, pc, .NeedCode(hash)) }
                 let target: Option<beth.primitives.Address> = .None
-                if fork >= 3 && find_code(codes, hash) is .Some(id) { target = delegate_of(codes.list[id].bytes) }
-                let next = begin_call(mut f, mut w, env, op, target)?
-                f.pc += 1
-                if next is .Some(step) { return step }
+                if found is .Some(id) { target = delegate_of(codes.list[id].bytes) }
+                let next = begin_call(mut f, mut w, env, op, target, found)?
+                pc += 1
+                if next is .Some(step) { return pause(mut f, pc, step) }
+                gas = f.gas
                 continue
             }
             0xf3 | 0xfd => {
+                f.gas = gas
                 let at = top(f, 0)
                 let len = top(f, 1)
                 if !grow(mut f, at, len) { return .Halt(.OutOfGas) }
@@ -397,7 +476,9 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                 return if op == 0xf3 { .Return(out) } else { .Revert(out) }
             }
             0xff => {
+                f.gas = gas
                 if f.is_static { return .Halt(.StaticViolation) }
+                if amsterdam { return selfdestruct_now(mut f, mut w, env)? }
                 let to = beth.primitives.Address.from_word(top(f, 0))
                 if f.gas < 2600 && precompile_at(to, env.fork) is .None && !is_warm(w, to) { return .Halt(.OutOfGas) }
                 let balance = w.balance(f.address)?
@@ -416,16 +497,16 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
             }
             0x60 | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 => {
                 let k = op.to_u64() - 0x5f
-                f.stack.push(uint.U256.from_u64(short_push(code.bytes, f.pc + 1, k)))
-                f.pc += 1 + k
+                f.stack.push(uint.U256.from_u64(short_push(code.bytes, pc + 1, k)))
+                pc += 1 + k
                 continue
             }
             _ => {
                 if op >= 0x60 && op < 0x80 {
                     let k = op.to_u64() - 0x5f
-                    let from = f.pc + 1
+                    let from = pc + 1
                     f.stack.push(long_push(code.bytes, from, k))
-                    f.pc = from + k
+                    pc = from + k
                     continue
                 }
                 if op >= 0x80 && op < 0x90 {
@@ -435,7 +516,7 @@ priv fn run(mut f: Frame, code: Code, codes: Codes, mut w: World, env: BlockEnv,
                 }
             }
         }
-        f.pc += 1
+        pc += 1
     }
     .Return([])
 }
@@ -480,8 +561,9 @@ priv fn sstore(mut f: Frame, mut w: World) -> bool needs { beth.db.Store } fails
 }
 
 /// CALL, CALLCODE, DELEGATECALL and STATICCALL up to the point where the callee starts.
-/// `target` is where the callee's code really lives when it is delegated.
-priv fn begin_call(mut f: Frame, mut w: World, env: BlockEnv, op: u8, target: Option<beth.primitives.Address>) -> Option<Step>
+/// `target` is where the callee's code really lives when it is delegated, and `code` the position of its
+/// own code, if known.
+priv fn begin_call(mut f: Frame, mut w: World, env: BlockEnv, op: u8, target: Option<beth.primitives.Address>, code: Option<u64>) -> Option<Step>
     needs { beth.db.Store } fails { beth.db.Error }
 {
     let has_value = op == 0xf1 || op == 0xf2
@@ -512,12 +594,6 @@ priv fn begin_call(mut f: Frame, mut w: World, env: BlockEnv, op: u8, target: Op
     if !value.is_zero() { gas += 2300 }
     drop_top(mut f, k + 4)
 
-    // A precompile reads its input in `start`, which has no access to this
-    // memory, so copy it there. A regular call instead reads it as a view into
-    // this frame's memory while it runs (see `execute`), which avoids copying
-    // the whole input on every call.
-    let hits_precompile = target is .None && precompile_at(to, env.fork) is .Some(_)
-    let input = if hits_precompile { take_memory(f, in_at, in_len) } else { [] }
     let delegates = op == 0xf4
     .Some(.Start(Message {
         caller: if delegates { f.caller } else { f.address }
@@ -526,13 +602,14 @@ priv fn begin_call(mut f: Frame, mut w: World, env: BlockEnv, op: u8, target: Op
         delegated: target is .Some(_)
         value: if delegates { f.value } else { value }
         moves_value: has_value
-        input, gas
+        input: [], gas
         is_static: f.is_static || op == 0xfa
         creates: false
+        code: if target is .None { code } else { .None }
         out_at: if out_len.is_zero() { 0 } else { out_at.low_u64() }
         out_len: out_len.low_u64()
-        input_at: if hits_precompile || in_len.is_zero() { 0 } else { in_at.low_u64() }
-        input_len: if hits_precompile { 0 } else { in_len.low_u64() }
+        input_at: if in_len.is_zero() { 0 } else { in_at.low_u64() }
+        input_len: in_len.low_u64()
     }))
 }
 

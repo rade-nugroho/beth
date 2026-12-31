@@ -1,0 +1,15 @@
+namespace beth.db
+
+/// The contract every layer must meet; other packages' layers run it too.
+pub fn check_store() -> bool needs { Store } fails { Error } {
+    Store.put(.Code, b"a", b"one")?
+    Store.put(.Node, b"a", b"two")?
+    if Store.get(.Code, b"a")? != .Some(b"one") { return false }
+    if Store.get(.Node, b"a")? != .Some(b"two") { return false }
+    Store.put(.Code, b"a", b"three")?
+    Store.commit()?
+    if Store.get(.Code, b"a")? != .Some(b"three") { return false }
+    Store.remove(.Code, b"a")?
+    Store.commit()?
+    Store.get(.Code, b"a")? is .None && Store.get(.Header, b"a")? is .None
+}

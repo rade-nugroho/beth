@@ -1,0 +1,214 @@
+namespace beth.rpc
+
+/// A payload a consensus client asked for, built when it is collected so it holds the newest transactions.
+priv struct Job { id: u64, parent: beth.primitives.B256, attributes: beth.evm.Attributes, gas_target: u64, built: Option<beth.evm.Built>, bundle: beth.rlp.Sidecar }
+
+/// What the node keeps outside the store.
+pub struct Node {
+    pub config: beth.primitives.ChainConfig
+    pub pool: Pool
+    /// How many recent blocks keep their state; `None` keeps every state.
+    priv keep_states: Option<u64>
+    /// Seeds the hash tables of every execution; random per process.
+    priv key: std.crypto.SipKey
+    priv recent: beth.evm.Recent
+    priv jobs: Vec<Job>
+    /// Refused payloads and the last valid block before each.
+    priv invalid: Vec<(beth.primitives.B256, beth.primitives.B256)>
+    /// The last block the consensus client named that could not be run for want of its ancestors.
+    /// Whoever can reach peers fetches it.
+    pub wanted: Option<beth.primitives.B256>
+    /// Its number once a peer has shown it, for `eth_syncing`.
+    pub top: u64
+}
+
+/// What became of a block fetched from a peer.
+@derive(Copy)
+pub enum Filled {
+    Stored
+    /// The consensus client wants another block by now.
+    Moved
+    /// The block breaks the rules, and with it every block built on it.
+    Bad(beth.evm.BadBlock)
+}
+
+pub const VERSION: str = "Beth/0.1.0"
+/// Largest request accepted. An 8 MiB block is twice that in hex, plus its JSON.
+pub const MAX_BODY: u64 = 64 * 1024 * 1024
+/// Gas limit Beth steers its own blocks towards.
+priv const GAS_TARGET: u64 = 60_000_000
+/// Most gas `eth_call` and `eth_estimateGas` may use.
+priv const CALL_GAS: u64 = 50_000_000
+/// Longest parameters of anything but an Engine API call, as they are read while the node waits.
+priv const MAX_PARAMS: u64 = 2 * 1024 * 1024
+priv const MAX_LOG_BLOCKS: u64 = 10_000
+priv const MAX_PERCENTILES: u64 = 100
+priv const MAX_PROOF_SLOTS: u64 = 1024
+
+pub fn Node.new(config: beth.primitives.ChainConfig, key: std.crypto.SipKey) -> Node {
+    Node { config: config.clone(), pool: Pool.new(), keep_states: .None, key, recent: beth.evm.Recent.new(), jobs: [], invalid: [], wanted: .None, top: 0 }
+}
+
+/// The same, dropping states older than the last `keep` blocks as the chain grows.
+pub fn Node.pruned(config: beth.primitives.ChainConfig, key: std.crypto.SipKey, keep: u64) -> Node {
+    let n = Node.new(config, key)
+    n.keep_states = .Some(keep)
+    n.recent = beth.evm.Recent.with_journal()
+    n
+}
+
+/// Answers one HTTP body holding a request, a notification or a batch; `None` when nothing is owed.
+/// `engine` says the caller proved it is the consensus client; without it `engine_` methods are refused.
+pub fn Node.handle(mut n: Node, body: [u8], engine: bool) -> Option<std.bytes.Bytes> needs { beth.db.Store, std.tasks.Tasks } {
+    respond(body) { method, params, mut w => begin(mut n, method, params, engine, mut w) }
+}
+
+/// `Node.handle` for a node that several threads share. Reads hold the lock only while they look up what
+/// can change, so they never make the Engine API wait for an execution or a scan.
+pub fn handle_shared(node: Shared<Mutex<Node>>, body: [u8], engine: bool) -> Option<std.bytes.Bytes> needs { beth.db.Store, std.tasks.Tasks } {
+    respond(body) { method, params, mut w => Shared.with_mutex(node) { mut n => begin(mut n, method, params, engine, mut w) } }
+}
+
+/// `start` has the node to itself. It answers into the writer, or returns what the rest of a read needs.
+priv fn respond(body: [u8], start: (str, std.json.Cursor, mut std.json.Writer) -> Result<Option<Pin>, jsonrpc.RpcError>) -> Option<std.bytes.Bytes>
+    needs { beth.db.Store }
+{
+    let out = std.bytes.Bytes.new()
+    let packet = jsonrpc.parse_incoming_bytes_with(body, jsonrpc.Options { max_payload_bytes: MAX_BODY }) catch { e => {
+        jsonrpc.encode_error_into(jsonrpc.Id.null(), jsonrpc.RpcError.new(e.code, e.message.clone()), mut out)
+        return .Some(out)
+    } }
+    match packet {
+        .Single(item) => answer(item, mut out, start)
+        .Batch(items) => {
+            out.push_byte('[')
+            for item in items {
+                let before = out.len()
+                if before > 1 { out.push_byte(',') }
+                let mark = out.len()
+                answer(item, mut out, start)
+                if out.len() == mark { out.truncate(before) }
+            }
+            if out.len() == 1 { return .None }
+            out.push_byte(']')
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn answer(item: jsonrpc.IncomingItem, mut out: std.bytes.Bytes, start: (str, std.json.Cursor, mut std.json.Writer) -> Result<Option<Pin>, jsonrpc.RpcError>)
+    needs { beth.db.Store }
+{
+    match item {
+        .Notification(_) => {}
+        .Invalid { id, error } => jsonrpc.encode_error_into(id, error, mut out)
+        .Request(req) => {
+            let w = std.json.Writer.new()
+            let given = req.params ?? "[]"
+            if given.len() > MAX_PARAMS && !req.method.starts_with("engine_") {
+                jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.invalid_params("params are longer than $MAX_PARAMS bytes"), mut out)
+                return
+            }
+            let params = std.json.Cursor.new(std.bytes.of_str(given))
+            let problem: Option<jsonrpc.RpcError> = match move start(req.method, params, mut w) {
+                .Ok(.Some(p)) => finish(p, req.method, params, mut w)
+                .Ok(.None) => .None
+                .Err(e) => .Some(e)
+            }
+            if problem is .Some(e) {
+                jsonrpc.encode_error_into(req.id, e, mut out)
+                return
+            }
+            let text = w.finish()
+            jsonrpc.encode_result_raw_into(req.id, text, mut out) catch {
+                e => jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.internal_error(e.message.clone()), mut out)
+            }
+        }
+    }
+}
+
+priv fn unreadable() -> jsonrpc.RpcError { jsonrpc.RpcError.internal_error("the chain store is not readable") }
+
+priv fn malformed(what: str) -> jsonrpc.RpcError { jsonrpc.RpcError.invalid_params("missing or malformed: $what") }
+
+/// Everything a request does with the node itself.
+priv fn begin(mut n: Node, method: str, params: std.json.Cursor, engine: bool, mut w: std.json.Writer) -> Result<Option<Pin>, jsonrpc.RpcError>
+    needs { beth.db.Store, std.tasks.Tasks }
+{
+    let consensus = method.starts_with("engine_")
+    if consensus && !engine { return .Err(jsonrpc.RpcError.new(-32001, "engine_ methods need the shared JWT secret")) }
+    let done: Result<Option<Pin>, jsonrpc.RpcError> = try {
+        if consensus {
+            engine_call(mut n, method, params, mut w)?
+            .Ok(.None)
+        } else if method == "eth_sendRawTransaction" {
+            send_transaction(mut n, params, mut w)?
+            .Ok(.None)
+        } else {
+            .Ok(.Some(pin(n, method, params)?))
+        }
+    } catch {
+        jsonrpc.RpcError { code, message, data } => .Err(jsonrpc.RpcError { code, message, data })
+        BadJson { what } => .Err(malformed(what))
+        beth.db.Error.Backend(_) | beth.db.Error.Missing(_) | beth.db.Error.Corrupt(_) => return .Err(unreadable())
+    }
+    // Refused payload attributes still leave a new head to keep. A payload waits for the fork choice
+    // that follows it: until then nothing refers to it, and after a crash it is sent again.
+    if consensus && !method.starts_with("engine_newPayload") { beth.db.Store.commit() catch { _ => return .Err(unreadable()) } }
+    done
+}
+
+/// The rest of a read, which needs only the store's blocks and states; those are found by hash and never change.
+priv fn finish(p: Pin, method: str, params: std.json.Cursor, mut w: std.json.Writer) -> Option<jsonrpc.RpcError> needs { beth.db.Store } {
+    try {
+        read(p, method, params, mut w)?
+        .None
+    } catch {
+        jsonrpc.RpcError { code, message, data } => .Some(jsonrpc.RpcError { code, message, data })
+        BadJson { what } => .Some(malformed(what))
+        beth.db.Error.Backend(_) | beth.db.Error.Missing(_) | beth.db.Error.Corrupt(_) => .Some(unreadable())
+    }
+}
+
+/// Stores a block fetched from a peer on the way to `target`.
+pub fn Node.fill(mut n: Node, target: beth.primitives.B256, b: beth.primitives.Block) -> Filled
+    needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
+{
+    if n.wanted != .Some(target) { return .Moved }
+    match beth.evm.import_block(b, beth.evm.Known {}, n.config, n.key, mut n.recent)? {
+        .Ok(hash) => {
+            if hash == target { n.wanted = .None }
+            .Stored
+        }
+        .Err(.UnknownParent) => {
+            // With its parent stored, only the parent's state can be missing: pruned, and out of reach for good.
+            if beth.evm.header(b.header.parent_hash)?.is_some() { n.wanted = .None }
+            .Moved
+        }
+        .Err(why) => {
+            // The target's hash covers this block's, so the target is invalid too.
+            mark_invalid(mut n, beth.rlp.header_hash(b.header), b.header.parent_hash)
+            mark_invalid(mut n, target, b.header.parent_hash)
+            n.wanted = .None
+            .Bad(why)
+        }
+    }
+}
+
+/// Positional parameter `i`; missing and null are the same.
+priv fn arg(params: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    let .Ok(c) = (try { params.index(i)? }) else { return .None }
+    if (c.kind() ?? .Null) is .Null { .None } else { .Some(c) }
+}
+
+priv fn need_arg(params: std.json.Cursor, i: u64, what: str) -> std.json.Cursor fails { BadJson } {
+    arg(params, i) ?? fail BadJson { what: what.clone() }
+}
+
+priv fn head_hash() -> beth.primitives.B256 needs { beth.db.Store } fails { beth.db.Error } {
+    beth.evm.pointer(.Head)? ?? fail beth.db.Error.Missing(.Meta)
+}
+
+priv fn need_header(hash: beth.primitives.B256) -> beth.primitives.Header needs { beth.db.Store } fails { beth.db.Error } {
+    beth.evm.header(hash)? ?? fail beth.db.Error.Missing(.Header)
+}

@@ -1,0 +1,25 @@
+namespace beth.primitives
+
+test "hex round-trips and rejects bad lengths" {
+    assert to_hex(from_hex("0x00ff10")?) == "0x00ff10"
+    assert from_hex("")?.len() == 0
+    assert (try from_hex("0x123")) is .Err(_)
+    assert (try address_from_hex("0x1234")) is .Err(_)
+}
+
+test "quantities drop leading zeros" {
+    assert quantity_u64(0) == "0x0"
+    assert quantity_u64(255) == "0xff"
+    assert quantity_u64(4096) == "0x1000"
+}
+
+test "addresses and words convert both ways" {
+    let a = address_from_hex("0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b")?
+    assert Address.from_word(a.to_word()) == a
+    assert Address.from_low_u64(256).bytes[18] == 1
+    assert Address.from_slice(b"\x01") == Address.from_low_u64(1)
+}
+
+test "keccak of nothing is the empty code hash" {
+    assert keccak(b"").hex() == "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+}

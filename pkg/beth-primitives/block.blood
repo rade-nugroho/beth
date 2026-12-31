@@ -1,0 +1,122 @@
+namespace beth.primitives
+
+pub struct AccessItem { pub address: Address, pub keys: Vec<uint.U256> }
+
+/// An EIP-7702 authorization tuple, exactly as signed.
+@derive(Copy)
+pub struct Authorization {
+    pub chain_id: uint.U256
+    pub address: Address
+    pub nonce: u64
+    pub y_parity: u8
+    pub r: uint.U256
+    pub s: uint.U256
+}
+
+/// Every transaction type in one shape; fields a type lacks keep their defaults.
+pub struct Transaction {
+    /// 0 legacy, 1 access list, 2 dynamic fee, 3 blob, 4 set code.
+    pub ty: u8 = 0
+    /// `None` only for legacy transactions signed before EIP-155.
+    pub chain_id: Option<u64> = .None
+    pub nonce: u64 = 0
+    /// `gasPrice` for types 0 and 1, `maxFeePerGas` otherwise.
+    pub max_fee: uint.U256
+    /// Equals `max_fee` for types 0 and 1.
+    pub priority_fee: uint.U256
+    pub gas_limit: u64
+    /// `None` creates a contract.
+    pub to: Option<Address>
+    pub value: uint.U256
+    pub data: Vec<u8>
+    pub access_list: Vec<AccessItem>
+    pub max_blob_fee: uint.U256
+    pub blob_hashes: Vec<B256>
+    pub authorizations: Vec<Authorization>
+    pub y_parity: u8
+    pub r: uint.U256
+    pub s: uint.U256
+}
+
+@derive(Copy)
+pub struct Withdrawal { pub index: u64, pub validator: u64, pub address: Address, pub gwei: u64 }
+
+pub struct Log { pub address: Address, pub topics: Vec<B256>, pub data: Vec<u8> }
+
+pub struct Receipt {
+    pub ty: u8
+    pub success: bool
+    pub cumulative_gas: u64
+    pub logs: Vec<Log>
+}
+
+/// A post-merge header. Each optional group is present from the fork that introduced it.
+pub struct Header {
+    pub parent_hash: B256
+    pub ommers_hash: B256
+    pub beneficiary: Address
+    pub state_root: B256
+    pub transactions_root: B256
+    pub receipts_root: B256
+    pub bloom: Vec<u8>
+    pub difficulty: uint.U256
+    pub number: u64
+    pub gas_limit: u64
+    pub gas_used: u64
+    pub timestamp: u64
+    pub extra_data: Vec<u8>
+    pub prev_randao: B256
+    pub nonce: [u8; 8]
+    pub base_fee: uint.U256
+    pub withdrawals_root: Option<B256> = .None
+    pub blob_gas_used: Option<u64> = .None
+    pub excess_blob_gas: Option<u64> = .None
+    pub parent_beacon_root: Option<B256> = .None
+    pub requests_hash: Option<B256> = .None
+    /// Hash of the block access list, which travels beside the block (EIP-7928).
+    pub access_list_hash: Option<B256> = .None
+    /// The consensus slot (EIP-7843).
+    pub slot: Option<u64> = .None
+}
+
+pub struct Block {
+    pub header: Header
+    pub transactions: Vec<Transaction>
+    pub withdrawals: Option<Vec<Withdrawal>>
+}
+
+pub const BLOOM_LEN: u64 = 256
+pub const BLOB_GAS: u64 = 131072
+pub const BLOB_BYTES: u64 = 131072
+/// Bytes of a KZG commitment or proof, a compressed BLS12-381 point.
+pub const KZG_BYTES: u64 = 48
+/// Cells of a blob once it is extended, each with a proof (EIP-7594).
+pub const CELLS_PER_BLOB: u64 = 128
+
+/// Adds a log's address and topics to a 2048-bit bloom.
+priv fn bloom_add(mut bloom: Vec<u8>, log: Log) {
+    bloom_add_one(mut bloom, log.address.bytes)
+    for t in log.topics { bloom_add_one(mut bloom, t.bytes) }
+}
+
+priv fn bloom_add_one(mut bloom: Vec<u8>, item: [u8]) {
+    let h = keccak(item)
+    for i in 0..3 {
+        let bit: u64 = (h.bytes[2 * i].to_u64() << 8 | h.bytes[2 * i + 1].to_u64()) & 2047
+        let mask: u8 = 1
+        bloom[255 - bit / 8] |= mask << (bit % 8).to_u8()
+    }
+}
+
+pub fn Receipt.bloom(r: Receipt) -> Vec<u8> {
+    let bloom: Vec<u8> = Vec.filled(BLOOM_LEN, 0)
+    for l in r.logs { bloom_add(mut bloom, l) }
+    bloom
+}
+
+/// The bloom of a whole block's logs.
+pub fn logs_bloom(receipts: Vec<Receipt>) -> Vec<u8> {
+    let bloom: Vec<u8> = Vec.filled(BLOOM_LEN, 0)
+    for r in receipts { for l in r.logs { bloom_add(mut bloom, l) } }
+    bloom
+}

@@ -1,0 +1,89 @@
+namespace beth.db
+
+/// Independent key spaces inside one store.
+@derive(Copy, Eq, Show)
+pub enum Table {
+    /// Trie node RLP and the number of the highest block that wrote it, by the node's place in its trie
+    /// and its hash.
+    Node
+    /// Contract code by hash.
+    Code
+    /// Header RLP by block hash.
+    Header
+    /// Whole-block RLP by block hash.
+    Block
+    /// Receipts of a block, by block hash.
+    Receipts
+    /// Canonical block hash by big-endian number.
+    Canonical
+    /// Block hash and index by transaction hash.
+    TxIndex
+    /// Named chain pointers such as the head.
+    Meta
+    /// RLP of a block's access list, by block hash.
+    AccessList
+    /// Keys of the trie nodes a block replaced, by block hash.
+    Replaced
+}
+
+/// What a storage engine can report, whichever engine it is.
+@derive(Copy, Eq, Show)
+pub enum Fault { Io, Damaged, Locked, Refused }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The storage engine failed; writes since the last commit may be lost.
+    Backend(Fault)
+    /// Something the chain refers to is not stored.
+    Missing(Table)
+    /// Stored bytes do not decode.
+    Corrupt(Table)
+}
+
+/// Byte storage split into tables. Writes are visible at once and durable after `commit`.
+pub shareable service Store {
+    fn get(table: Table, key: [u8]) -> Option<Vec<u8>> fails { Error };
+    fn put(table: Table, key: [u8], value: [u8]) fails { Error };
+    fn remove(table: Table, key: [u8]) fails { Error };
+    /// Makes every write since the last commit durable together.
+    fn commit() fails { Error };
+}
+
+/// The table's tag byte followed by the key: how layers keep tables apart in one key space.
+pub fn full_key(table: Table, key: [u8]) -> Vec<u8> {
+    let tag: u8 = match table {
+        .Node => 0
+        .Code => 1
+        .Header => 2
+        .Block => 3
+        .Receipts => 4
+        .Canonical => 5
+        .TxIndex => 6
+        .Meta => 7
+        .AccessList => 8
+        .Replaced => 9
+    }
+    let k: Vec<u8> = Vec.with_capacity(key.len() + 1)
+    k.push(tag)
+    k.push_bytes(key)
+    k
+}
+
+priv struct MemoryState { rows: Map<Vec<u8>, Vec<u8>> }
+
+/// Everything in RAM, gone when the layer ends. `commit` has nothing to do.
+pub layer Store.Memory(): Store {
+    let state: Shared<Mutex<MemoryState>> = Shared.new_mutex(MemoryState { rows: Map.new() })
+    fn get(table: Table, key: [u8]) -> Option<Vec<u8>> {
+        let k = full_key(table, key)
+        Shared.with_mutex(state) { mut s => s.rows.get_cloned(k) }
+    }
+    fn put(table: Table, key: [u8], value: [u8]) {
+        Shared.with_mutex(state) { mut s => s.rows.insert(full_key(table, key), value.to_vec()) }
+    }
+    fn remove(table: Table, key: [u8]) {
+        let k = full_key(table, key)
+        Shared.with_mutex(state) { mut s => { let _ = s.rows.remove(k) } }
+    }
+    fn commit() {}
+}

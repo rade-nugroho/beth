@@ -1,0 +1,24 @@
+namespace beth.evm
+
+// The interpreter tests one precomputed gate per opcode; this spells the rules out one by one.
+test "every gate agrees with the opcode table for every fork, opcode and stack size" {
+    for f in 0..6 {
+        let fork: u8 = f.to_u8()
+        for i in 0..256 {
+            let o = OPS[i]
+            let gate = GATES[f][i]
+            for n in 0..1025 {
+                let wrong: Option<Halt> = .None
+                if n + o.pushes.to_u64() > 1024 + o.pops.to_u64() { wrong = .Some(.StackOverflow) }
+                if n < o.pops.to_u64() { wrong = .Some(.StackUnderflow) }
+                if o.since > fork { wrong = .Some(.InvalidOpcode) }
+                let stopped = n.wrapping_sub(gate.needs.to_u64()) > gate.room.to_u64()
+                if stopped != wrong.is_some() || (wrong is .Some(why) && gate_failure(i.to_u8(), n, fork) != why) {
+                    assert false
+                }
+            }
+            let cost: u64 = if f == 5 && (i == 0xf0 || i == 0xf5) { 12000 } else { o.gas.to_u64() }
+            assert o.since > fork || gate.gas == cost
+        }
+    }
+}

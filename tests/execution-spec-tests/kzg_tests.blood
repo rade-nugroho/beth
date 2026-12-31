@@ -1,0 +1,124 @@
+namespace beth.eest
+
+priv fn hex(s: str) -> Vec<u8> { beth.primitives.from_hex(s) ?? [] }
+
+/// `n * x mod m`, for `x` below `m` and `m` below 2^255.
+priv fn times(x: uint.U256, n: u64, m: uint.U256) -> uint.U256 {
+    let sum = uint.U256.ZERO
+    for _ in 0..n {
+        sum = sum.wrapping_add(x)
+        if sum.ge(m) { sum = sum.wrapping_sub(m) }
+    }
+    sum
+}
+
+/// The blob a vector names: a value for each of its 4,096 elements.
+priv fn named_blob(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if name == "ones" { return Vec.filled(beth.primitives.BLOB_BYTES, 0xff) }
+    let base: u64 = match name {
+        "r1" | "r1-short" => 2
+        "r2" => 3
+        "r3" => 5
+        _ => 1
+    }
+    let order = uint.U256.from_limbs([0xffffffff00000001, 0x53bda402fffe5bfe, 0x3339d80809a1d805, 0x73eda753299d7d48])
+    let x = uint.U256.ONE
+    for _ in 0..256 { x = times(x, base, order) }
+    for i in 0..4096 {
+        let v = match name {
+            "twos" => uint.U256.from_u64(2)
+            "minus1" => order.wrapping_sub(uint.U256.ONE)
+            "one" => if i == 3211 { uint.U256.ONE } else { uint.U256.ZERO }
+            "order" => if i == 2111 { order } else { uint.U256.ZERO }
+            "zeros" => uint.U256.ZERO
+            _ => x
+        }
+        out.push_bytes(v.to_be_bytes())
+        x = times(x, base, order)
+    }
+    if name == "r1-short" { out.truncate(beth.primitives.BLOB_BYTES - 1) }
+    out
+}
+
+/// Joins the items of a vector's list: `0x` bytes as they are, anything else through `named`, `*n` times.
+priv fn joined(list: str, named: str -> Vec<u8> from {}) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if list.is_empty() { return out }
+    for item in list.split(" ") {
+        let parts = item.split("*")
+        let one = if parts[0].starts_with("0x") { hex(parts[0]) } else { named(parts[0]) }
+        for _ in 0..if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 1 } { out.push_bytes(one) }
+    }
+    out
+}
+
+priv fn commitments_of(list: str) -> Vec<u8> {
+    joined(list) { name =>
+        for c in COMMITMENTS { if c.0 == name { return hex(c.1) } }
+        []
+    }
+}
+
+priv fn proofs_of(list: str) -> Vec<u8> {
+    joined(list) { name =>
+        match name {
+            "r1" => hex(PROOFS_R1)
+            "r2" => hex(PROOFS_R2)
+            _ => hex("0xc0${"00".repeat(47)}")
+        }
+    }
+}
+
+priv fn cells_of(list: str) -> Vec<u8> {
+    joined(list) { name =>
+        let parts = name.split("/")
+        let k = std.num.parse_u64(parts[1]) ?? 0
+        let all = beth.crypto.blob_cells(named_blob(parts[0])) ?? []
+        all.slice(k * beth.crypto.CELL_BYTES, (k + 1) * beth.crypto.CELL_BYTES)
+    }
+}
+
+/// `r1` or another blob's cells whole, instead of extending it once for each.
+priv fn case_cells(c: CellCase) -> Vec<u8> {
+    if c.indices.len() != beth.primitives.CELLS_PER_BLOB { return cells_of(c.cells) }
+    beth.crypto.blob_cells(named_blob(c.commitments.split("*")[0])) ?? []
+}
+
+test "blobs extend to the official cells" {
+    for d in CELL_DIGESTS { assert beth.primitives.to_hex(std.crypto.sha256(beth.crypto.blob_cells(named_blob(d.0)) ?? [])) == d.1 }
+    for bad in ["ones", "order", "r1-short"] { assert beth.crypto.blob_cells(named_blob(bad)) is .None }
+}
+
+test "official blob proof batches" {
+    provide { std.tasks.PoolTasks } {
+        for c in blob_cases() {
+            let blobs = joined(c.blobs) { name => named_blob(name) }
+            std.test.assert_eq(c.name, beth.crypto.kzg_verify_blobs(blobs, commitments_of(c.commitments), proofs_of(c.proofs)), c.want)
+        }
+    }
+}
+
+test "official cell proof batches" {
+    provide { std.tasks.PoolTasks } {
+        for c in cell_cases() {
+            std.test.assert_eq(c.name, beth.crypto.kzg_verify_cells(commitments_of(c.commitments), c.indices, case_cells(c), proofs_of(c.proofs)), c.want)
+        }
+    }
+}
+
+test "whole blobs are checked against their cell proofs" {
+    provide { std.tasks.PoolTasks } {
+        let blobs = named_blob("r1")
+        blobs.push_bytes(named_blob("r2"))
+        let commitments = commitments_of("r1 r2")
+        let proofs = proofs_of("r1 r2")
+        assert beth.crypto.kzg_verify_blob_cells(blobs, commitments, proofs) == .Some(true)
+        // The last byte of the first blob.
+        blobs[beth.primitives.BLOB_BYTES - 1] ^= 1
+        assert beth.crypto.kzg_verify_blob_cells(blobs, commitments, proofs) == .Some(false)
+        blobs[beth.primitives.BLOB_BYTES - 1] ^= 1
+        assert beth.crypto.kzg_verify_blob_cells(blobs, commitments_of("r2 r1"), proofs) == .Some(false)
+        assert beth.crypto.kzg_verify_blob_cells(blobs, commitments, proofs_of("r1")) is .None
+    }
+}

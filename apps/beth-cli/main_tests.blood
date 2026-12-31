@@ -1,0 +1,224 @@
+namespace beth.cli
+
+priv const KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([5; 16])
+priv const GENESIS: str = "{\"config\":{\"chainId\":7,\"terminalTotalDifficulty\":0,\"shanghaiTime\":0,\"cancunTime\":0},\"gasLimit\":\"0x1c9c380\",\"alloc\":{\"0x0000000000000000000000000000000000001234\":{\"balance\":\"1\"}}}"
+
+priv fn identity(secret: u64, config: beth.primitives.ChainConfig) -> beth.net.Identity {
+    beth.net.Identity { secret: uint.U256.from_u64(secret), client: "beth-test", config: config.clone() }
+}
+
+/// Extends the head by `count` blocks without transactions, `step` seconds apart.
+priv fn grow(config: beth.primitives.ChainConfig, count: u64, step: u64) -> beth.primitives.B256 needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error } {
+    let head = beth.evm.pointer(.Head)? ?? beth.primitives.B256.ZERO
+    let recent = beth.evm.Recent.new()
+    for _ in 0..count {
+        let .Some(h) = beth.evm.header(head)? else { fail .Missing(.Header) }
+        let a = beth.evm.Attributes {
+            timestamp: h.timestamp + step, prev_randao: beth.primitives.B256.ZERO, beneficiary: beth.primitives.Address.ZERO
+            withdrawals: .Some([beth.primitives.Withdrawal { index: h.number, validator: 1, address: beth.primitives.Address.ZERO, gwei: 3 }])
+            parent_beacon_root: .Some(beth.primitives.B256.ZERO)
+        }
+        let .Ok(b) = beth.evm.build_block(head, a, [], config, 30_000_000, KEY, mut recent)? else { fail .Missing(.Block) }
+        let .Ok(hash) = beth.evm.import_block(b.block, beth.evm.Known {}, config, KEY, mut recent)? else { fail .Missing(.Block) }
+        head = hash
+        beth.evm.set_head(head)?
+    }
+    head
+}
+
+priv fn serve_one(listener: view std.os.Fd, id: beth.net.Identity) -> beth.primitives.B256
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Problem, beth.db.Error, std.sys.IoError }
+{
+    provide { beth.db.Store.Memory } {
+        let bytes = std.bytes.of_str(GENESIS)
+        let _ = open_chain(bytes, parse_genesis(bytes)?, KEY)?
+        let head = grow(id.config, 130, 12)?
+        let fd = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move fd) ?? () }
+        greet(id, fd)
+        head
+    }
+}
+
+/// Replaces a short branch of its own by the peer's chain, then finds nothing left to fetch.
+priv fn follow(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKey) -> beth.primitives.B256
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem, beth.db.Error, beth.net.Error, std.sys.IoError }
+{
+    let e = entropy()?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    provide { beth.db.Store.Memory, Tcp(fd, std.u64.MAX) } {
+        let bytes = std.bytes.of_str(GENESIS)
+        let _ = open_chain(bytes, parse_genesis(bytes)?, KEY)?
+        let own = grow(id.config, 2, 13)?
+        let p = beth.net.dial(id, remote, e)?
+        assert p.version == 69 && p.client == "beth-test"
+        assert beth.net.sync(mut p, id.config, KEY, .None)? is .UpToDate(130)
+        assert beth.evm.canonical_hash(2)? != .Some(own)
+        assert beth.net.sync(mut p, id.config, KEY, .None)? is .UpToDate(0)
+        beth.evm.pointer(.Head)? ?? beth.primitives.B256.ZERO
+    }
+}
+
+test "one node copies another's chain over a real socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = parse_genesis(std.bytes.of_str(GENESIS))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let server = identity(11, g.config)
+        let remote = beth.crypto.public_key(server.secret)?
+        let (theirs, ours) = all { serve_one(listener, server)?, follow(port, identity(12, g.config), remote)? }
+        assert theirs == ours
+    }
+}
+
+test "a new head reaches the disk even when the payload attributes with it are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("beth-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = chain_dir(dir.path())?
+        let bytes = std.bytes.of_str(GENESIS)
+        let g = parse_genesis(bytes)?
+        let genesis = beth.primitives.B256.ZERO
+        provide { beth.db.disk.Disk(path) } {
+            genesis = open_chain(bytes, g, KEY)?
+            let _ = grow(g.config, 1, 12)?
+            beth.db.Store.commit()?
+            let n = beth.rpc.Node.new(g.config, KEY)
+            let zero = beth.primitives.B256.ZERO.hex()
+            let state = "{\"headBlockHash\":\"${genesis.hex()}\",\"safeBlockHash\":\"$zero\",\"finalizedBlockHash\":\"$zero\"}"
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[$state,{\"timestamp\":\"0x0\"}]}"
+            assert std.text.from_utf8_lossy(n.handle(std.bytes.of_str(body), true) ?? std.bytes.Bytes.new()).contains("-38003")
+        }
+        provide { beth.db.disk.Disk(path) } { assert beth.evm.pointer(.Head)? == .Some(genesis) && beth.evm.canonical_hash(1)? is .None }
+    }
+}
+
+/// Serves one connection from the chain `grow` makes. `damaged` puts another block's body under one hash.
+priv fn host(listener: view std.os.Fd, id: beth.net.Identity, damaged: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Problem, beth.db.Error, std.sys.IoError }
+{
+    provide { beth.db.Store.Memory } {
+        let bytes = std.bytes.of_str(GENESIS)
+        let _ = open_chain(bytes, parse_genesis(bytes)?, KEY)?
+        let _ = grow(id.config, 200, 12)?
+        if damaged {
+            let hash = beth.evm.canonical_hash(20)? ?? fail beth.db.Error.Missing(.Canonical)
+            let other = beth.evm.canonical_hash(21)? ?? fail beth.db.Error.Missing(.Canonical)
+            beth.db.Store.put(.Block, hash.bytes, beth.db.Store.get(.Block, other.bytes)? ?? [])?
+        }
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        greet(id, fd)
+    }
+}
+
+/// Fetches and imports until the target is stored or the peer fails.
+priv fn drain(mut d: beth.net.Download, id: beth.net.Identity, remote: beth.crypto.PublicKey, port: u16) -> Result<u64, beth.net.Error>
+    needs { beth.db.Store, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem, beth.db.Error, std.sys.IoError }
+{
+    let e = entropy()?
+    let fd = open_socket(std.sys.SocketAddr.localhost(port))?
+    defer std.sys.Net.close_quiet(move fd)
+    let imported: u64 = 0
+    provide { Tcp(fd, std.sys.Clock.now() + 60 * SECOND) } {
+        let p = match move try { beth.net.dial(id, remote, e)? } {
+            .Ok(p) => p
+            .Err(why) => return .Err(why)
+        }
+        let recent = beth.evm.Recent.new()
+        while true {
+            match move try { d.fetch(mut p)? } {
+                .Ok(.Blocks(blocks)) => for b in blocks {
+                    let .Ok(_) = beth.evm.import_block(b, beth.evm.Known {}, id.config, KEY, mut recent)? else { fail .Missing(.Block) }
+                    imported += 1
+                }
+                .Ok(.Closer) => {}
+                .Ok(.Done) => return .Ok(imported)
+                .Ok(_) => fail .Missing(.Block)
+                .Err(why) => return .Err(why)
+            }
+        }
+    }
+    .Ok(imported)
+}
+
+/// Asks the damaged peer first and then the sound one, keeping what the first did deliver.
+priv fn fetch_from_two(ports: (u16, u16), id: beth.net.Identity, remote: beth.crypto.PublicKey) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem, beth.db.Error, std.sys.IoError }
+{
+    let bytes = std.bytes.of_str(GENESIS)
+    let g = parse_genesis(bytes)?
+    // The same chain, made apart to learn its hashes.
+    let (first, last) = provide { beth.db.Store.Memory } {
+        let _ = open_chain(bytes, g, KEY)?
+        let a = grow(g.config, 190, 12)?
+        (a, grow(g.config, 10, 12)?)
+    }
+    provide { beth.db.Store.Memory } {
+        let _ = open_chain(bytes, g, KEY)?
+        let d = beth.net.Download.to(first)
+        assert drain(mut d, id, remote, ports.0)? is .Err(.Malformed)
+        assert beth.evm.header(first)? is .None
+        d.aim(last)
+        let rest = drain(mut d, id, remote, ports.1)?
+        assert d.top == 200 && beth.evm.header(last)? is .Some(_)
+        beth.evm.set_head(last)?
+        match rest { .Ok(n) => n, .Err(_) => 0 }
+    }
+}
+
+test "a peer can hold blocks back but not pass off others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = parse_genesis(std.bytes.of_str(GENESIS))?
+        let one = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move one)
+        let two = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move two)
+        let ports = (std.sys.Net.local_port(one)?, std.sys.Net.local_port(two)?)
+        let server = identity(11, g.config)
+        let remote = beth.crypto.public_key(server.secret)?
+        let (_, _, rest) = all { host(one, server, true)?, host(two, server, false)?, fetch_from_two(ports, identity(12, g.config), remote)? }
+        assert rest == 200
+    }
+}
+
+test "sessions are limited in all and per address" {
+    let lan: u32 = 0x0a000001
+    assert admits([lan, lan, 0x0a000002], lan) && !admits([lan, lan, lan], lan) && admits([lan, lan, lan], 0x0a000002)
+    let here: u32 = 0x7f000001
+    assert admits(Vec.filled(MAX_GUESTS - 1, here), here) && !admits(Vec.filled(MAX_GUESTS, here), lan)
+}
+
+test "a silent or trickling peer runs out of time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let there = open_socket(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?))?
+        defer std.sys.Net.close_quiet(move there)
+        let here = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move here)
+        std.sys.Net.set_nonblocking(here, true)?
+        std.sys.Net.send(there, b"abc")?
+        let until = std.sys.Clock.now() + SECOND / 5
+        provide { Tcp(here, until) } {
+            assert beth.net.Wire.read(2)? == b"ab"
+            assert (try { beth.net.Wire.read(2)? }) is .Err(.Closed) && std.sys.Clock.now() >= until
+        }
+        // Nor may a peer that never reads hold a sender.
+        let later = std.sys.Clock.now() + SECOND / 5
+        provide { Tcp(here, later) } { assert (try { beth.net.Wire.write(std.bytes.of_str("x".repeat(16 * 1024 * 1024)))? }) is .Err(.Closed) }
+    }
+}
+
+test "parameters too long to read while the node waits are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, beth.db.Store.Memory } {
+        let bytes = std.bytes.of_str(GENESIS)
+        let g = parse_genesis(bytes)?
+        let _ = open_chain(bytes, g, KEY)?
+        let n = beth.rpc.Node.new(g.config, KEY)
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x${"00".repeat(1_100_000)}\"]}"
+        assert std.text.from_utf8_lossy(n.handle(std.bytes.of_str(body), true) ?? std.bytes.Bytes.new()).contains("longer than")
+    }
+}

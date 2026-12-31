@@ -1,0 +1,105 @@
+namespace beth.primitives
+
+/// Hard forks Beth executes, oldest first. Pre-merge forks are not supported.
+@derive(Copy, Eq, Ord, Show)
+pub enum Fork { Paris, Shanghai, Cancun, Prague, Osaka, Amsterdam }
+
+pub fn Fork.at_least(f: Fork, other: Fork) -> bool { !(f.cmp(other) is .Less) }
+
+pub fn Fork.name(f: Fork) -> str {
+    match f {
+        .Paris => "Paris"
+        .Shanghai => "Shanghai"
+        .Cancun => "Cancun"
+        .Prague => "Prague"
+        .Osaka => "Osaka"
+        .Amsterdam => "Amsterdam"
+    }
+}
+
+pub fn Fork.parse(name: str) -> Option<Fork> {
+    match name {
+        "Paris" | "Merge" => .Some(.Paris)
+        "Shanghai" => .Some(.Shanghai)
+        "Cancun" => .Some(.Cancun)
+        "Prague" => .Some(.Prague)
+        "Osaka" => .Some(.Osaka)
+        "Amsterdam" => .Some(.Amsterdam)
+        _ => .None
+    }
+}
+
+/// Blob gas market settings, in blobs (EIP-7840).
+@derive(Copy, Eq, Show)
+pub struct BlobParams { pub target: u64, pub max: u64, pub update_fraction: u64 }
+
+pub const BlobParams.CANCUN: BlobParams = BlobParams { target: 3, max: 6, update_fraction: 3338477 }
+pub const BlobParams.PRAGUE: BlobParams = BlobParams { target: 6, max: 9, update_fraction: 5007716 }
+
+/// A blob-parameter-only change (EIP-7892).
+@derive(Copy)
+pub struct BlobUpdate { pub time: u64, pub params: BlobParams }
+
+/// When each fork starts; `None` when it never does.
+pub struct ChainConfig {
+    pub chain_id: u64
+    pub shanghai: Option<u64> = .None
+    pub cancun: Option<u64> = .None
+    pub prague: Option<u64> = .None
+    pub osaka: Option<u64> = .None
+    pub amsterdam: Option<u64> = .None
+    pub deposit_contract: Address
+    /// Ascending by time; the last entry at or before a block's timestamp applies.
+    pub blobs: Vec<BlobUpdate>
+}
+
+pub const DEPOSIT_CONTRACT: Address = Address { bytes: [
+    0, 0, 0, 0, 0x21, 0x9a, 0xb5, 0x40, 0x35, 0x6c, 0xbb, 0x83, 0x9c, 0xbe, 0x05, 0x30, 0x3d, 0x77, 0x05, 0xfa,
+] }
+
+/// Ethereum mainnet, including the two blob-parameter forks that followed Osaka.
+pub fn ChainConfig.mainnet() -> ChainConfig {
+    ChainConfig {
+        chain_id: 1
+        shanghai: .Some(1681338455)
+        cancun: .Some(1710338135)
+        prague: .Some(1746612311)
+        osaka: .Some(1764798551)
+        amsterdam: .Some(1800974423)
+        deposit_contract: DEPOSIT_CONTRACT
+        blobs: [
+            BlobUpdate { time: 1710338135, params: BlobParams.CANCUN },
+            BlobUpdate { time: 1746612311, params: BlobParams.PRAGUE },
+            BlobUpdate { time: 1765290071, params: BlobParams { target: 10, max: 15, update_fraction: 8346193 } },
+            BlobUpdate { time: 1767747671, params: BlobParams { target: 14, max: 21, update_fraction: 11684671 } },
+        ]
+    }
+}
+
+priv fn started(at: Option<u64>, time: u64) -> bool { if at is .Some(t) { t <= time } else { false } }
+
+pub fn ChainConfig.fork_at(c: ChainConfig, time: u64) -> Fork {
+    if started(c.amsterdam, time) { return .Amsterdam }
+    if started(c.osaka, time) { return .Osaka }
+    if started(c.prague, time) { return .Prague }
+    if started(c.cancun, time) { return .Cancun }
+    if started(c.shanghai, time) { return .Shanghai }
+    .Paris
+}
+
+pub fn ChainConfig.blobs_at(c: ChainConfig, time: u64) -> BlobParams {
+    let found = BlobParams.CANCUN
+    for b in c.blobs { if b.time <= time { found = b.params } }
+    found
+}
+
+test "mainnet forks by time" {
+    let c = ChainConfig.mainnet()
+    assert c.fork_at(1681338454) is .Paris
+    assert c.fork_at(1710338135) is .Cancun
+    assert c.fork_at(1764798551) is .Osaka && c.fork_at(1800974422) is .Osaka
+    assert c.fork_at(1800974423) is .Amsterdam
+    assert c.blobs_at(1764798551) == BlobParams.PRAGUE
+    assert c.blobs_at(1767747671).max == 21
+    assert Fork.Prague.at_least(.Cancun) && !Fork.Paris.at_least(.Shanghai)
+}

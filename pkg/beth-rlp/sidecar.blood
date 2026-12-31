@@ -1,0 +1,46 @@
+namespace beth.rlp
+
+/// The blobs of a type 3 transaction, which travel beside it and never enter a block. Each field holds its items one
+/// after another.
+pub struct Sidecar {
+    /// Whether `proofs` holds 128 cell proofs a blob (EIP-7594) and not one proof a blob (EIP-4844).
+    pub cells: bool
+    pub blobs: Vec<u8>
+    pub commitments: Vec<u8>
+    pub proofs: Vec<u8>
+}
+
+pub fn Sidecar.empty() -> Sidecar { Sidecar { cells: false, blobs: [], commitments: [], proofs: [] } }
+pub fn Sidecar.size(s: Sidecar) -> u64 { s.blobs.len() + s.commitments.len() + s.proofs.len() }
+
+/// The items of a list, each `size` bytes, joined.
+priv fn read_joined(mut r: Reader, size: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let items = r.list()?
+    while !items.is_done() {
+        let b = items.bytes()?
+        if b.len() != size { fail .WrongLength }
+        out.push_bytes(b)
+    }
+    out
+}
+
+/// Reads a transaction as a sender submits it: a blob transaction may be wrapped with its sidecar, in either form.
+pub fn decode_submitted(src: [u8]) -> (beth.primitives.Transaction, Option<Sidecar>) fails { Error } {
+    if src.len() < 2 || src[0] != 3 { return (decode_tx(src)?, .None) }
+    let outer = Reader.new(src[1..])
+    let r = outer.list()?
+    outer.finish()?
+    // A bare transaction starts with its chain id, a wrapped one with the transaction itself.
+    if !r.is_list()? { return (decode_tx(src)?, .None) }
+    let envelope: Vec<u8> = [3]
+    envelope.push_bytes(r.raw()?)
+    let tx = decode_tx(envelope)?
+    let cells = !r.is_list()?
+    if cells && r.u64()? != 1 { fail .UnknownType }
+    let blobs = read_joined(mut r, beth.primitives.BLOB_BYTES)?
+    let commitments = read_joined(mut r, beth.primitives.KZG_BYTES)?
+    let proofs = read_joined(mut r, beth.primitives.KZG_BYTES)?
+    r.finish()?
+    (tx, .Some(Sidecar { cells, blobs, commitments, proofs }))
+}

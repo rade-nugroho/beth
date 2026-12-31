@@ -1,0 +1,123 @@
+namespace beth.cli
+
+// JSON-RPC over HTTP. One thread moves bytes; workers in three lanes answer. Engine API calls have a worker
+// of their own, which keeps them in order and lets no other request take its place. The consensus client's
+// other requests, such as `eth_syncing`, do not wait behind anonymous ones either.
+
+/// Requests answered at once for the consensus client, besides the Engine API, and for everyone else.
+priv const CONSENSUS_READERS: u64 = 2
+priv const READERS: u64 = 4
+/// Requests each lane holds, running and waiting. One more is answered 503.
+priv const MAX_WAITING: u64 = 64
+
+/// Lets a waiting Engine API request, which `urgent` counts, have the node first. A mutex alone does not: a thread that takes it
+/// again at once usually beats one that has to wake up. Gives up after a while, so nothing waits for ever.
+priv fn give_way(urgent: view Shared<Atomic<u64>>) needs { std.sys.Clock } {
+    for _ in 0..100 {
+        if Shared.with(urgent, { a => a.load(.Acquire) }) == 0 { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn json_reply(body: std.bytes.Bytes) -> http.Response {
+    let r = http.Response.bytes(200, body.view_of().to_vec())
+    r.content_type = "application/json"
+    r
+}
+
+priv fn is_consensus(req: http.Request, jwt: [u8; 32]) -> bool needs { std.sys.Clock } {
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    if req.bearer() is .Some(token) { valid_jwt(token, jwt, now) } else { false }
+}
+
+/// The root path takes JSON-RPC, on the workers. Anything else is answered here.
+priv layer Paths(): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add_with_plan(.Post, "/", 1, .Worker {})? }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.text(503, "no worker\n"))
+    }
+}
+
+/// Answers one request on a worker. A valid JWT in it unlocks the Engine API.
+priv layer Desk(move node: Shared<Mutex<beth.rpc.Node>>, move urgent: Shared<Atomic<u64>>, jwt: [u8; 32]): http.WorkerHandler needs { beth.db.Store, std.sys.Clock, std.tasks.Tasks } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let engine = is_consensus(req, jwt)
+        // A token that does not check out is an error, not an anonymous request.
+        if req.bearer() is .Some(_) && !engine { return .Reply(http.Response.text(401, "invalid JWT\n")) }
+        let first = engine && names_engine(req.body_bytes())
+        if first { let _ = Shared.with(urgent) { a => a.fetch_add(1, .AcqRel) } } else { give_way(urgent) }
+        let answer = beth.rpc.handle_shared(node, req.body_bytes(), engine)
+        if first { let _ = Shared.with(urgent) { a => a.fetch_sub(1, .AcqRel) } }
+        .Reply(if answer is .Some(body) { json_reply(body) } else { http.Response.text(204, "") })
+    }
+}
+
+/// Whether a body may hold an `engine_` call. It only chooses the lane; the handler reads the method itself.
+priv fn names_engine(body: [u8]) -> bool { std.bytes.find(body, 0, body.len(), b"\"engine_") < body.len() }
+
+priv layer Lanes(engine: http.WorkerPool, consensus: http.WorkerPool, public: http.WorkerPool, jwt: [u8; 32]): http.WorkerLane
+    needs { http.SseHub, std.sys.Clock }
+{
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { provide { http.WorkerLane.FromPool(engine) } { http.WorkerLane.is_closed() } }
+    fn max_response_bytes() -> u64 { provide { http.WorkerLane.FromPool(engine) } { http.WorkerLane.max_response_bytes() } }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        let second = wake.share()
+        let third = wake.share()
+        let a = provide { http.WorkerLane.FromPool(engine) } { http.WorkerLane.claim_reactor(id, move wake) }
+        let b = provide { http.WorkerLane.FromPool(consensus) } { http.WorkerLane.claim_reactor(id, move second) }
+        let c = provide { http.WorkerLane.FromPool(public) } { http.WorkerLane.claim_reactor(id, move third) }
+        a && b && c
+    }
+    fn release_reactor(id: u64) {
+        provide { http.WorkerLane.FromPool(engine) } { http.WorkerLane.release_reactor(id) }
+        provide { http.WorkerLane.FromPool(consensus) } { http.WorkerLane.release_reactor(id) }
+        provide { http.WorkerLane.FromPool(public) } { http.WorkerLane.release_reactor(id) }
+    }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody)
+        -> Result<(), (http.Overloaded, http.Request)>
+    {
+        if !is_consensus(req, jwt) {
+            provide { http.WorkerLane.FromPool(public) } { http.WorkerLane.try_submit(id, conn, meta, move req, move body) }
+        } else if names_engine(req.body_bytes()) {
+            provide { http.WorkerLane.FromPool(engine) } { http.WorkerLane.try_submit(id, conn, meta, move req, move body) }
+        } else {
+            provide { http.WorkerLane.FromPool(consensus) } { http.WorkerLane.try_submit(id, conn, meta, move req, move body) }
+        }
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let a = provide { http.WorkerLane.FromPool(engine) } { http.WorkerLane.drain_into(id, mut out) }
+        let b = provide { http.WorkerLane.FromPool(consensus) } { http.WorkerLane.drain_into(id, mut out) }
+        a + b + provide { http.WorkerLane.FromPool(public) } { http.WorkerLane.drain_into(id, mut out) }
+    }
+    fn in_flight() -> u64 { engine.in_flight() + consensus.in_flight() + public.in_flight() }
+}
+
+priv fn workers(count: u64) -> http.WorkerPool needs { std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
+    // A reply is built before it is measured, so the limit only has to be out of the way.
+    http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: MAX_WAITING }, workers: count, max_response_bytes: 16 * beth.rpc.MAX_BODY
+    })?
+}
+
+priv fn serve_rpc(node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u64>>, jwt: [u8; 32], port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, beth.db.Store }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    let options = http.ServeOptions { config: http.Config { max_body: beth.rpc.MAX_BODY } }
+    let engine = workers(1)?
+    defer engine.release()
+    let consensus = workers(CONSENSUS_READERS)?
+    defer consensus.release()
+    let public = workers(READERS)?
+    defer public.release()
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None, Paths, Desk(node.share(), urgent.share(), jwt), Lanes(engine, consensus, public, jwt) } {
+        let _ = all {
+            engine.run(), consensus.run(), public.run(), {
+                // The workers end once their pool is closed, however the server ended.
+                defer { engine.close(); consensus.close(); public.close() }
+                http.serve_exchange(port, options)?
+            }
+        }
+    }
+}

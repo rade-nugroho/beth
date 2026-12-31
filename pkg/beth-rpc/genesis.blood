@@ -1,0 +1,113 @@
+namespace beth.rpc
+
+/// A `genesis.json` in geth's format: chain rules, the first header and where its accounts are.
+pub struct Genesis {
+    pub config: beth.primitives.ChainConfig
+    /// Complete except for `state_root`.
+    pub header: beth.primitives.Header
+}
+
+/// A JSON number, decimal text or `0x` hex: genesis files use all three.
+priv fn loose_u256(c: std.json.Cursor, what: str) -> uint.U256 fails { BadJson } {
+    if (try { c.as_u64()? }) is .Ok(n) { return uint.U256.from_u64(n) }
+    let s = text(c, what)?
+    uint.U256.parse(s) catch { _ => fail BadJson { what: what.clone() } }
+}
+
+priv fn loose_u64(c: std.json.Cursor, what: str) -> u64 fails { BadJson } {
+    loose_u256(c, what)?.to_u64_checked() catch { _ => fail BadJson { what: what.clone() } }
+}
+
+priv fn opt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { BadJson } {
+    let .Some(v) = maybe(c, key)? else { return .None }
+    .Some(loose_u64(v, key)?)
+}
+
+pub fn read_genesis(doc: std.json.Cursor) -> Genesis fails { BadJson } {
+    let c = need(doc, "config")?
+    let config = beth.primitives.ChainConfig {
+        chain_id: loose_u64(need(c, "chainId")?, "chainId")?
+        shanghai: opt_u64(c, "shanghaiTime")?, cancun: opt_u64(c, "cancunTime")?
+        prague: opt_u64(c, "pragueTime")?, osaka: opt_u64(c, "osakaTime")?, amsterdam: opt_u64(c, "amsterdamTime")?
+        deposit_contract: if maybe(c, "depositContractAddress")? is .Some(v) { read_address(v, "depositContractAddress")? } else { beth.primitives.DEPOSIT_CONTRACT }
+        blobs: []
+    }
+    // Beth runs post-merge rules from block 0.
+    let ttd = if maybe(c, "terminalTotalDifficulty")? is .Some(v) { loose_u256(v, "terminalTotalDifficulty")? } else { uint.U256.ONE }
+    if !ttd.is_zero() { fail BadJson { what: "terminalTotalDifficulty (must be 0: Beth does not run pre-merge blocks)" } }
+    let schedule = maybe(c, "blobSchedule")?
+    let known: [(str, str); 9] = [
+        ("cancun", "cancunTime"), ("prague", "pragueTime"), ("osaka", "osakaTime"), ("bpo1", "bpo1Time"),
+        ("bpo2", "bpo2Time"), ("bpo3", "bpo3Time"), ("bpo4", "bpo4Time"), ("bpo5", "bpo5Time"),
+        ("amsterdam", "amsterdamTime"),
+    ]
+    for k in known {
+        let .Some(time) = opt_u64(c, k.1)? else { continue }
+        let params = match k.0 {
+            "cancun" => beth.primitives.BlobParams.CANCUN
+            "prague" => beth.primitives.BlobParams.PRAGUE
+            _ => config.blobs_at(time)
+        }
+        if schedule is .Some(s) && maybe(s, k.0)? is .Some(b) {
+            params = beth.primitives.BlobParams {
+                target: loose_u64(need(b, "target")?, "target")?
+                max: loose_u64(need(b, "max")?, "max")?
+                update_fraction: loose_u64(need(b, "baseFeeUpdateFraction")?, "baseFeeUpdateFraction")?
+            }
+        }
+        if params.max == 0 || params.target > params.max || params.update_fraction == 0 { fail BadJson { what: "blobSchedule" } }
+        config.blobs.push(beth.primitives.BlobUpdate { time, params })
+    }
+
+    let zero = beth.primitives.B256.ZERO
+    let time = opt_u64(doc, "timestamp")? ?? 0
+    let fork = config.fork_at(time)
+    let header = beth.primitives.Header {
+        parent_hash: zero, ommers_hash: beth.evm.EMPTY_OMMERS
+        beneficiary: if maybe(doc, "coinbase")? is .Some(v) { read_address(v, "coinbase")? } else { beth.primitives.Address.ZERO }
+        state_root: zero, transactions_root: beth.trie.EMPTY_ROOT, receipts_root: beth.trie.EMPTY_ROOT
+        bloom: Vec.filled(beth.primitives.BLOOM_LEN, 0)
+        difficulty: if maybe(doc, "difficulty")? is .Some(v) { loose_u256(v, "difficulty")? } else { uint.U256.ZERO }
+        number: opt_u64(doc, "number")? ?? 0, gas_limit: loose_u64(need(doc, "gasLimit")?, "gasLimit")?
+        gas_used: 0, timestamp: time
+        extra_data: if maybe(doc, "extraData")? is .Some(v) { read_data(v, "extraData")? } else { [] }
+        prev_randao: if maybe(doc, "mixHash")? is .Some(v) { read_b256(v, "mixHash")? } else { zero }
+        nonce: [0; 8]
+        base_fee: if maybe(doc, "baseFeePerGas")? is .Some(v) { loose_u256(v, "baseFeePerGas")? } else { uint.U256.from_u64(1_000_000_000) }
+    }
+    let nonce = opt_u64(doc, "nonce")? ?? 0
+    for i in 0..8 { header.nonce[i] = (nonce >> (56 - 8 * i)).to_u8() }
+    if fork.at_least(.Shanghai) { header.withdrawals_root = .Some(beth.trie.EMPTY_ROOT) }
+    if fork.at_least(.Cancun) {
+        header.blob_gas_used = .Some(opt_u64(doc, "blobGasUsed")? ?? 0)
+        header.excess_blob_gas = .Some(opt_u64(doc, "excessBlobGas")? ?? 0)
+        header.parent_beacon_root = .Some(zero)
+    }
+    if fork.at_least(.Prague) { header.requests_hash = .Some(beth.evm.requests_hash([])) }
+    if fork.at_least(.Amsterdam) {
+        header.access_list_hash = .Some(beth.primitives.keccak(b"\xc0"))
+        header.slot = .Some(opt_u64(doc, "slotNumber")? ?? 0)
+    }
+    Genesis { config, header }
+}
+
+/// Writes the genesis block unless the store already has a chain; refuses a store with a different one.
+/// Returns the genesis hash.
+pub fn init_chain(doc: std.json.Cursor, g: Genesis, key: std.crypto.SipKey) -> beth.primitives.B256
+    needs { beth.db.Store, std.tasks.Tasks } fails { BadJson, beth.db.Error }
+{
+    let w = beth.evm.World.new(beth.trie.EMPTY_ROOT, key)
+    load_accounts(mut w, need(doc, "alloc")?)?
+    let h = g.header.clone()
+    let fresh: Vec<beth.trie.Encoded> = []
+    h.state_root = w.seal(mut fresh)?
+    let hash = beth.rlp.header_hash(h)
+    if beth.evm.pointer(.Genesis)? is .Some(have) {
+        if have != hash { fail BadJson { what: "genesis: the data directory holds another chain, ${have.hex()}" } }
+        return hash
+    }
+    w.store(fresh)?
+    let _ = beth.evm.store_genesis(h)?
+    beth.db.Store.commit()?
+    hash
+}

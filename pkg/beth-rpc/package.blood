@@ -1,0 +1,16 @@
+/// `beth.rpc`: Ethereum JSON, the chain it describes, and the JSON-RPC and Engine API methods over it.
+Package {
+    name: "beth-rpc"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "beth-primitives" }
+        Dep { name: "beth-rlp" }
+        Dep { name: "beth-crypto" }
+        Dep { name: "beth-db" }
+        Dep { name: "beth-trie" }
+        Dep { name: "beth-evm" }
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

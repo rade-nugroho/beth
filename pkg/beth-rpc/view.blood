@@ -1,0 +1,195 @@
+namespace beth.rpc
+
+// How blocks, transactions, receipts and logs look in JSON.
+
+priv fn put_quantity(mut w: std.json.Writer, name: str, v: uint.U256) { w.field_str(name, beth.primitives.quantity(v)) }
+priv fn put_u64(mut w: std.json.Writer, name: str, v: u64) { w.field_str(name, beth.primitives.quantity_u64(v)) }
+priv fn put_data(mut w: std.json.Writer, name: str, v: [u8]) { w.field_str(name, beth.primitives.to_hex(v)) }
+
+priv fn put_opt_address(mut w: std.json.Writer, name: str, a: Option<beth.primitives.Address>) {
+    if a is .Some(x) { w.field_str(name, x.hex()) } else { w.field_null(name) }
+}
+
+/// Where a transaction was included.
+priv struct Place { block: beth.primitives.B256, number: u64, time: u64, index: u64, base_fee: uint.U256 }
+
+priv fn put_transaction(mut w: std.json.Writer, tx: beth.primitives.Transaction, place: Option<Place>) {
+    w.begin_object()
+    w.field_str("hash", beth.rlp.tx_hash(tx).hex())
+    put_u64(mut w, "type", tx.ty.to_u64())
+    if (try { beth.evm.sender(tx)? }) is .Ok(a) { w.field_str("from", a.hex()) } else { w.field_null("from") }
+    put_opt_address(mut w, "to", tx.to)
+    put_u64(mut w, "nonce", tx.nonce)
+    put_u64(mut w, "gas", tx.gas_limit)
+    put_quantity(mut w, "value", tx.value)
+    put_data(mut w, "input", tx.data)
+    if tx.chain_id is .Some(id) { put_u64(mut w, "chainId", id) }
+    let price = if place is .Some(p) { beth.evm.effective_gas_price(tx, p.base_fee) } else { tx.max_fee }
+    put_quantity(mut w, "gasPrice", price)
+    if tx.ty >= 2 {
+        put_quantity(mut w, "maxFeePerGas", tx.max_fee)
+        put_quantity(mut w, "maxPriorityFeePerGas", tx.priority_fee)
+    }
+    if tx.ty >= 1 {
+        w.key("accessList")
+        w.begin_array()
+        for item in tx.access_list {
+            w.begin_object()
+            w.field_str("address", item.address.hex())
+            w.key("storageKeys")
+            w.begin_array()
+            for k in item.keys { w.str(beth.primitives.B256.from_word(k).hex()) }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if tx.ty == 3 {
+        put_quantity(mut w, "maxFeePerBlobGas", tx.max_blob_fee)
+        w.key("blobVersionedHashes")
+        w.begin_array()
+        for h in tx.blob_hashes { w.str(h.hex()) }
+        w.end_array()
+    }
+    if tx.ty == 4 {
+        w.key("authorizationList")
+        w.begin_array()
+        for a in tx.authorizations {
+            w.begin_object()
+            put_quantity(mut w, "chainId", a.chain_id)
+            w.field_str("address", a.address.hex())
+            put_u64(mut w, "nonce", a.nonce)
+            put_u64(mut w, "yParity", a.y_parity.to_u64())
+            put_quantity(mut w, "r", a.r)
+            put_quantity(mut w, "s", a.s)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if tx.ty != 0 { put_u64(mut w, "yParity", tx.y_parity.to_u64()) }
+    put_quantity(mut w, "v", beth.rlp.signature_v(tx))
+    put_quantity(mut w, "r", tx.r)
+    put_quantity(mut w, "s", tx.s)
+    if place is .Some(p) {
+        w.field_str("blockHash", p.block.hex())
+        put_u64(mut w, "blockNumber", p.number)
+        put_u64(mut w, "transactionIndex", p.index)
+    } else {
+        w.field_null("blockHash")
+        w.field_null("blockNumber")
+        w.field_null("transactionIndex")
+    }
+    w.end_object()
+}
+
+priv fn put_block(mut w: std.json.Writer, b: beth.primitives.Block, hash: beth.primitives.B256, full: bool) {
+    let h = b.header
+    w.begin_object()
+    w.field_str("hash", hash.hex())
+    w.field_str("parentHash", h.parent_hash.hex())
+    w.field_str("sha3Uncles", h.ommers_hash.hex())
+    w.field_str("miner", h.beneficiary.hex())
+    w.field_str("stateRoot", h.state_root.hex())
+    w.field_str("transactionsRoot", h.transactions_root.hex())
+    w.field_str("receiptsRoot", h.receipts_root.hex())
+    put_data(mut w, "logsBloom", h.bloom)
+    put_quantity(mut w, "difficulty", h.difficulty)
+    put_u64(mut w, "number", h.number)
+    put_u64(mut w, "gasLimit", h.gas_limit)
+    put_u64(mut w, "gasUsed", h.gas_used)
+    put_u64(mut w, "timestamp", h.timestamp)
+    put_data(mut w, "extraData", h.extra_data)
+    w.field_str("mixHash", h.prev_randao.hex())
+    put_data(mut w, "nonce", h.nonce)
+    put_quantity(mut w, "baseFeePerGas", h.base_fee)
+    if h.withdrawals_root is .Some(x) { w.field_str("withdrawalsRoot", x.hex()) }
+    if h.blob_gas_used is .Some(x) { put_u64(mut w, "blobGasUsed", x) }
+    if h.excess_blob_gas is .Some(x) { put_u64(mut w, "excessBlobGas", x) }
+    if h.parent_beacon_root is .Some(x) { w.field_str("parentBeaconBlockRoot", x.hex()) }
+    if h.requests_hash is .Some(x) { w.field_str("requestsHash", x.hex()) }
+    if h.access_list_hash is .Some(x) { w.field_str("blockAccessListHash", x.hex()) }
+    if h.slot is .Some(x) { put_u64(mut w, "slotNumber", x) }
+    put_u64(mut w, "size", beth.rlp.encode_block(b).len())
+    w.key("uncles")
+    w.begin_array()
+    w.end_array()
+    w.key("transactions")
+    w.begin_array()
+    for i in 0..b.transactions.len() {
+        if full {
+            put_transaction(mut w, b.transactions[i], .Some(Place { block: hash, number: h.number, time: h.timestamp, index: i, base_fee: h.base_fee }))
+        } else {
+            w.str(beth.rlp.tx_hash(b.transactions[i]).hex())
+        }
+    }
+    w.end_array()
+    if b.withdrawals is .Some(ws) { put_withdrawals(mut w, ws) }
+    w.end_object()
+}
+
+priv fn put_withdrawals(mut w: std.json.Writer, ws: Vec<beth.primitives.Withdrawal>) {
+    w.key("withdrawals")
+    w.begin_array()
+    for x in ws {
+        w.begin_object()
+        put_u64(mut w, "index", x.index)
+        put_u64(mut w, "validatorIndex", x.validator)
+        w.field_str("address", x.address.hex())
+        put_u64(mut w, "amount", x.gwei)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_log(mut w: std.json.Writer, l: beth.primitives.Log, p: Place, tx: beth.primitives.B256, log_index: u64) {
+    w.begin_object()
+    w.field_str("address", l.address.hex())
+    w.key("topics")
+    w.begin_array()
+    for t in l.topics { w.str(t.hex()) }
+    w.end_array()
+    put_data(mut w, "data", l.data)
+    w.field_str("blockHash", p.block.hex())
+    put_u64(mut w, "blockNumber", p.number)
+    put_u64(mut w, "blockTimestamp", p.time)
+    w.field_str("transactionHash", tx.hex())
+    put_u64(mut w, "transactionIndex", p.index)
+    put_u64(mut w, "logIndex", log_index)
+    w.field_bool("removed", false)
+    w.end_object()
+}
+
+/// The receipt of transaction `i`; `rs` are the whole block's.
+priv fn put_receipt(mut w: std.json.Writer, b: beth.primitives.Block, hash: beth.primitives.B256, rs: Vec<beth.primitives.Receipt>, i: u64, blobs: beth.primitives.BlobParams) {
+    let tx = b.transactions[i]
+    let r = rs[i]
+    let p = Place { block: hash, number: b.header.number, time: b.header.timestamp, index: i, base_fee: b.header.base_fee }
+    let txh = beth.rlp.tx_hash(tx)
+    let first_log: u64 = 0
+    for k in 0..i { first_log += rs[k].logs.len() }
+    let before: u64 = if i == 0 { 0 } else { rs[i - 1].cumulative_gas }
+    let from = beth.evm.sender(tx) ?? beth.primitives.Address.ZERO
+    w.begin_object()
+    w.field_str("transactionHash", txh.hex())
+    put_u64(mut w, "transactionIndex", i)
+    w.field_str("blockHash", hash.hex())
+    put_u64(mut w, "blockNumber", p.number)
+    w.field_str("from", from.hex())
+    put_opt_address(mut w, "to", tx.to)
+    put_u64(mut w, "type", tx.ty.to_u64())
+    put_u64(mut w, "status", if r.success { 1 } else { 0 })
+    put_u64(mut w, "gasUsed", r.cumulative_gas - before)
+    put_u64(mut w, "cumulativeGasUsed", r.cumulative_gas)
+    put_quantity(mut w, "effectiveGasPrice", beth.evm.effective_gas_price(tx, p.base_fee))
+    if tx.ty == 3 {
+        put_u64(mut w, "blobGasUsed", tx.blob_hashes.len() * beth.primitives.BLOB_GAS)
+        put_quantity(mut w, "blobGasPrice", beth.evm.blob_base_fee(b.header.excess_blob_gas ?? 0, blobs))
+    }
+    put_opt_address(mut w, "contractAddress", if tx.to is .None { .Some(beth.evm.create_address(from, tx.nonce)) } else { .None })
+    put_data(mut w, "logsBloom", r.bloom())
+    w.key("logs")
+    w.begin_array()
+    for k in 0..r.logs.len() { put_log(mut w, r.logs[k], p, txh, first_log + k) }
+    w.end_array()
+    w.end_object()
+}

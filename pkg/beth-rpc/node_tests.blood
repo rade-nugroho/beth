@@ -1,0 +1,101 @@
+namespace beth.rpc
+
+priv const KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([3; 16])
+priv const RICH: u64 = 0x1234
+
+/// A Cancun chain with one funded account whose key is `RICH`.
+priv fn small_chain() -> Node needs { beth.db.Store, std.tasks.Tasks } fails { BadJson, beth.db.Error, beth.crypto.KeyError } {
+    let who = beth.crypto.public_key(uint.U256.from_u64(RICH))?.address().hex()
+    let text = "{\"config\":{\"chainId\":7,\"terminalTotalDifficulty\":0,\"shanghaiTime\":0,\"cancunTime\":0},\"gasLimit\":\"0x1c9c380\",\"alloc\":{\"$who\":{\"balance\":\"1000000000000000000\"}}}"
+    let doc = std.json.Cursor.new(std.bytes.of_str(text))
+    let g = read_genesis(doc)?
+    let _ = init_chain(doc, g, KEY)?
+    Node.new(g.config, KEY)
+}
+
+priv fn ask(mut n: Node, method: str, params: str) -> str needs { beth.db.Store, std.tasks.Tasks } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
+    if n.handle(std.bytes.of_str(body), false) is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+}
+
+priv fn transfer(nonce: u64, fee: u64) -> str fails { beth.crypto.KeyError } { transfer_with(nonce, fee, 21000, 0)? }
+
+priv fn transfer_with(nonce: u64, fee: u64, gas_limit: u64, data_len: u64) -> str fails { beth.crypto.KeyError } {
+    let tx = beth.primitives.Transaction {
+        ty: 2, chain_id: .Some(7), nonce, max_fee: uint.U256.from_u64(fee), priority_fee: uint.U256.from_u64(fee), gas_limit
+        to: .Some(beth.primitives.Address.from_low_u64(99)), value: uint.U256.ONE, data: Vec.filled(data_len, 0), access_list: []
+        max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+    let sig = beth.crypto.sign(beth.rlp.signing_hash(tx), uint.U256.from_u64(RICH))?
+    tx.y_parity = sig.y_parity
+    tx.r = sig.r
+    tx.s = sig.s
+    beth.primitives.to_hex(beth.rlp.encode_tx(tx))
+}
+
+test "requests, batches and notifications" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let n = small_chain()?
+        assert ask(mut n, "eth_chainId", "[]") == "{\"jsonrpc\":\"2.0\",\"result\":\"0x7\",\"id\":1}"
+        assert ask(mut n, "eth_nope", "[]").contains("-32601")
+        assert ask(mut n, "eth_getBalance", "[\"0x12\"]").contains("-32602")
+        assert ask(mut n, "eth_getBalance", "[\"${beth.primitives.Address.ZERO.hex()}\",\"0x5\"]").contains("unknown block")
+        assert ask(mut n, "engine_getPayloadV3", "[]").contains("-32001")
+        assert n.handle(b"nonsense", false) is .Some(_)
+        assert n.handle(b"{\"jsonrpc\":\"2.0\",\"method\":\"eth_chainId\"}", false) is .None
+        let two = n.handle(b"[{\"jsonrpc\":\"2.0\",\"method\":\"x\"},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"eth_blockNumber\"}]", false)
+        assert (two ?? std.bytes.Bytes.new()).to_str()? == "[{\"jsonrpc\":\"2.0\",\"result\":\"0x0\",\"id\":4}]"
+    }
+}
+
+test "the pool orders by nonce, replaces only for a tenth more and refuses what cannot run" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let n = small_chain()?
+        let gwei: u64 = 1_000_000_000
+        for raw in [transfer(1, 5 * gwei)?, transfer(0, 2 * gwei)?] { assert ask(mut n, "eth_sendRawTransaction", "[\"$raw\"]").contains("result") }
+        let order = n.pool.candidates(uint.U256.from_u64(gwei), uint.U256.ONE, false)
+        assert order.len() == 2 && order[0].0.nonce == 0 && order[1].0.nonce == 1
+        assert ask(mut n, "eth_sendRawTransaction", "[\"${transfer(0, 2 * gwei + 1)?}\"]").contains("Underpriced")
+        assert ask(mut n, "eth_sendRawTransaction", "[\"${transfer(0, 3 * gwei)?}\"]").contains("result")
+        assert n.pool.len() == 2 && n.pool.candidates(uint.U256.from_u64(4 * gwei), uint.U256.ONE, false).is_empty()
+        assert ask(mut n, "eth_sendRawTransaction", "[\"${transfer(2, 900_000 * gwei)?}\"]").contains("InsufficientFunds")
+        assert ask(mut n, "eth_sendRawTransaction", "[\"0x01\"]").contains("Undecodable")
+        // Too little gas can never run, whatever the base fee falls to.
+        assert ask(mut n, "eth_sendRawTransaction", "[\"${transfer_with(2, 1, 20999, 0)?}\"]").contains("IntrinsicGas")
+        assert ask(mut n, "eth_sendRawTransaction", "[\"${transfer_with(2, 1, 1_000_000, 131072)?}\"]").contains("TooLarge")
+        assert ask(mut n, "eth_sendRawTransaction", "[\"${transfer(2, 1)?}\"]").contains("result")
+    }
+}
+
+test "a data directory keeps its own genesis" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let _ = small_chain()?
+        let doc = std.json.Cursor.new(b"{\"config\":{\"chainId\":8,\"terminalTotalDifficulty\":0},\"gasLimit\":\"0x1c9c380\",\"alloc\":{\"0x0000000000000000000000000000000000001234\":{\"balance\":\"1\"}}}")
+        let g = read_genesis(doc)?
+        assert (try { init_chain(doc, g, KEY) ?? fail std.NotFound {} }) is .Err(_)
+        let w = beth.evm.World.new(beth.trie.EMPTY_ROOT, KEY)
+        load_accounts(mut w, need(doc, "alloc")?)?
+        let unused: Vec<beth.trie.Encoded> = []
+        assert !beth.evm.has_state(w.seal(mut unused)?)?
+    }
+}
+
+test "a blob schedule whose target is above its maximum is refused" {
+    let doc = std.json.Cursor.new(b"{\"config\":{\"chainId\":8,\"terminalTotalDifficulty\":0,\"cancunTime\":0,\"blobSchedule\":{\"cancun\":{\"target\":7,\"max\":6,\"baseFeeUpdateFraction\":3338477}}},\"gasLimit\":\"0x1c9c380\",\"alloc\":{}}")
+    assert (try { read_genesis(doc)? }) is .Err(_)
+}
+
+test "hostile requests are answered within bounds" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let n = small_chain()?
+        assert n.handle(std.bytes.of_str("[".repeat(1_000_000)), false) is .Some(_)
+        assert ask(mut n, "eth_getLogs", "[${"[".repeat(100_000)}${"]".repeat(100_000)}]").contains("error")
+        assert ask(mut n, "eth_feeHistory", "[\"0x400\",\"latest\",[${"1,".repeat(99)}1]]").contains("reward")
+        assert ask(mut n, "eth_feeHistory", "[\"0x400\",\"latest\",[${"1,".repeat(100)}1]]").contains("-32602")
+        let who = beth.primitives.Address.ZERO.hex()
+        assert ask(mut n, "eth_getProof", "[\"$who\",[${"\"0x1\",".repeat(1024)}\"0x1\"],\"latest\"]").contains("-32602")
+        assert ask(mut n, "eth_getProof", "[\"$who\",[\"0x1\"],\"latest\"]").contains("storageProof")
+        assert ask(mut n, "eth_getBlockByNumber", "[\"0xffffffffffffffff\",true]").contains("null")
+        assert ask(mut n, "eth_getStorageAt", "[\"$who\",\"0x${"f".repeat(65)}\",\"latest\"]").contains("-32602")
+    }
+}

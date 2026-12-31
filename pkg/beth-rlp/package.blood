@@ -1,0 +1,7 @@
+/// `beth.rlp`: strict RLP plus the wire form of transactions, headers, blocks and receipts.
+Package {
+    name: "beth-rlp"
+    src: "."
+    caps: []
+    deps: [Dep { name: "beth-primitives" }, Dep { name: "uint", source: .Blood }]
+}

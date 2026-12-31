@@ -1,0 +1,171 @@
+namespace beth.net
+
+// EIP-2124's published mainnet checksums.
+test "mainnet fork ids" {
+    let c = beth.primitives.ChainConfig.mainnet()
+    let g = beth.primitives.b256_from_hex("0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3")?
+    assert fork_id(c, g, 0, 0) == (0xfc64ec04, 1150000)
+    assert fork_id(c, g, 0, 15050000) == (0xf0afd0e3, 1681338455)
+    assert fork_id(c, g, 0, 1681338455) == (0xdce96c2d, 1710338135)
+    assert fork_id(c, g, 0, 1710338135) == (0x9f3d2254, 1746612311)
+    assert knows_fork(c, g, 0, 0xdce96c2d) && !knows_fork(c, g, 0, 1)
+}
+
+priv const KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([5; 16])
+
+priv fn rules() -> beth.primitives.ChainConfig {
+    beth.primitives.ChainConfig { chain_id: 7, shanghai: .Some(0), cancun: .Some(0), deposit_contract: beth.primitives.DEPOSIT_CONTRACT, blobs: [] }
+}
+
+/// A block on `parent` with one transfer, imported but not made the head.
+priv fn add_block(parent: beth.primitives.B256, time: u64, nonce: u64) -> beth.primitives.B256
+    needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error, beth.crypto.KeyError }
+{
+    let nine = uint.U256.from_u64(9)
+    let zero = uint.U256.ZERO
+    let tx = beth.primitives.Transaction {
+        ty: 2, chain_id: .Some(7), nonce, max_fee: uint.U256.from_u64(5000), priority_fee: zero, gas_limit: 21000
+        to: .Some(beth.primitives.Address.from_low_u64(4096)), value: zero, data: [], access_list: [], max_blob_fee: zero
+        blob_hashes: [], authorizations: [], y_parity: 0, r: zero, s: zero
+    }
+    let sig = beth.crypto.sign(beth.rlp.signing_hash(tx), nine)?
+    tx.y_parity = sig.y_parity
+    tx.r = sig.r
+    tx.s = sig.s
+    let a = beth.evm.Attributes {
+        timestamp: time, prev_randao: beth.primitives.B256.ZERO, beneficiary: beth.primitives.Address.ZERO
+        withdrawals: .Some([]), parent_beacon_root: .Some(beth.primitives.B256.ZERO)
+    }
+    let from = beth.crypto.public_key(nine)?.address()
+    let .Ok(b) = beth.evm.build_block(parent, a, [(tx, from)], rules(), 30_000_000, KEY, mut beth.evm.Recent.new())? else { fail .Missing(.Block) }
+    let .Ok(hash) = beth.evm.import_block(b.block, beth.evm.Known {}, rules(), KEY, mut beth.evm.Recent.new())? else { fail .Missing(.Block) }
+    hash
+}
+
+/// Hashes of a canonical chain of `len` blocks after genesis, genesis first.
+priv fn make_chain(len: u64) -> Vec<beth.primitives.B256> needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error, beth.crypto.KeyError } {
+    let w = beth.evm.World.new(beth.trie.EMPTY_ROOT, KEY)
+    w.set_balance(beth.crypto.public_key(uint.U256.from_u64(9))?.address(), uint.U256.ONE.shl(80))?
+    let none = beth.trie.EMPTY_ROOT
+    let zero = beth.primitives.B256.ZERO
+    let out = [beth.evm.store_genesis(beth.primitives.Header {
+        parent_hash: zero, ommers_hash: beth.evm.EMPTY_OMMERS, beneficiary: beth.primitives.Address.ZERO, state_root: w.commit()?
+        transactions_root: none, receipts_root: none, bloom: Vec.filled(256, 0), difficulty: uint.U256.ZERO, number: 0
+        gas_limit: 30_000_000, gas_used: 0, timestamp: 0, extra_data: [], prev_randao: zero, nonce: [0; 8]
+        base_fee: uint.U256.from_u64(1000), withdrawals_root: .Some(none), blob_gas_used: .Some(0), excess_blob_gas: .Some(0)
+        parent_beacon_root: .Some(zero)
+    })?].to_vec()
+    for i in 0..len { out.push(add_block(out[i], 12 * (i + 1), i)?) }
+    beth.evm.set_head(out[len])?
+    out
+}
+
+/// A GetBlockHeaders message from a block hash, or from a number when there is none.
+priv fn header_query(from: Result<beth.primitives.B256, u64>, amount: u64, skip: u64, reverse: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_u64(mut b, 5)
+    match from {
+        .Ok(h) => beth.rlp.put_bytes(mut b, h.bytes)
+        .Err(n) => beth.rlp.put_u64(mut b, n)
+    }
+    beth.rlp.put_u64(mut b, amount)
+    beth.rlp.put_u64(mut b, skip)
+    beth.rlp.put_u64(mut b, reverse)
+    beth.rlp.wrap_list(mut b, 1)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+/// The items of a reply to request 5.
+priv fn items_of(reply: Vec<u8>) -> Vec<Vec<u8>> fails { beth.rlp.Error } {
+    let top = beth.rlp.Reader.new(reply)
+    let r = top.list()?
+    if r.u64()? != 5 { fail .WrongLength }
+    let items = r.list()?
+    let out: Vec<Vec<u8>> = []
+    while !items.is_done() { out.push(items.raw()?.to_vec()) }
+    r.finish()?
+    out
+}
+
+priv fn numbers(query: Vec<u8>) -> Vec<u64> needs { beth.db.Store } fails { Error, beth.rlp.Error } {
+    let out: Vec<u64> = []
+    for raw in items_of(answer_headers(query)?)? { out.push(beth.rlp.decode_header(raw)?.number) }
+    out
+}
+
+test "headers are served by hash or number, in either direction and with gaps" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let c = make_chain(5)?
+        assert numbers(header_query(.Err(1), 3, 0, 0))? == [1, 2, 3]
+        assert numbers(header_query(.Ok(c[5]), 10, 1, 1))? == [5, 3, 1]
+        assert numbers(header_query(.Err(4), 10, 0, 0))? == [4, 5]
+        assert numbers(header_query(.Err(2), 10, std.u64.MAX, 0))? == [2] && numbers(header_query(.Err(2), 10, std.u64.MAX, 1))? == [2]
+        assert numbers(header_query(.Err(std.u64.MAX), 10, 0, 0))? == [] && numbers(header_query(.Err(0), 0, 0, 0))? == []
+        assert numbers(header_query(.Ok(beth.primitives.B256.ZERO), 10, 0, 0))? == []
+        // A block off the canonical chain is served alone.
+        let side = add_block(c[1], 30, 1)?
+        assert numbers(header_query(.Ok(side), 10, 0, 0))? == [2]
+        // Unless its ancestors are asked for.
+        assert numbers(header_query(.Ok(side), 10, 0, 1))? == [2, 1, 0] && numbers(header_query(.Ok(side), 2, 0, 1))? == [2, 1]
+        assert (try { answer_headers(b"\xc2\x05\x05")? }) is .Err(.Malformed)
+    }
+}
+
+priv fn hash_query(hashes: Vec<beth.primitives.B256>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_u64(mut b, 5)
+    for h in hashes { beth.rlp.put_bytes(mut b, h.bytes) }
+    beth.rlp.wrap_list(mut b, 1)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+test "bodies and receipts are served by hash, skipping unknown blocks" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let c = make_chain(2)?
+        let q = hash_query([c[1], beth.primitives.B256.ZERO, c[2]])
+        let bodies = items_of(answer_by_hash(q, .Bodies, 68)?)?
+        assert bodies.len() == 2
+        let h = beth.evm.header(c[1])? ?? fail std.NotFound {}
+        let b = beth.rlp.decode_body(h, bodies[0])?
+        assert b.transactions.len() == 1 && beth.evm.transactions_root(b.transactions) == h.transactions_root
+
+        let old = items_of(answer_by_hash(q, .Receipts, 68)?)?
+        let new = items_of(answer_by_hash(q, .Receipts, 69)?)?
+        assert old.len() == 2 && new.len() == 2
+        let old_list = beth.rlp.Reader.new(old[0])
+        let old_items = old_list.list()?
+        assert beth.evm.receipts_root([beth.rlp.decode_receipt(old_items.bytes()?)?]) == h.receipts_root
+        // eth/69: type, status, gas and logs, with no bloom.
+        let new_list = beth.rlp.Reader.new(new[0])
+        let new_items = new_list.list()?
+        let r = new_items.list()?
+        assert r.u64()? == 2 && r.u64()? == 1 && r.u64()? == 21000 && r.list()?.is_done() && r.is_done()
+
+        assert items_of(answer_by_hash(q, .Nothing, 68)?)?.is_empty()
+    }
+}
+
+test "a damaged store is reported as this node's fault, not the peer's" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let c = make_chain(1)?
+        beth.db.Store.put(.Block, c[1].bytes, b"damaged")?
+        assert (try { answer_by_hash(hash_query([c[1]]), .Bodies, 68)? }) is .Err(.Store(.Corrupt(.Block)))
+    }
+}
+
+test "a status is accepted only from the same chain" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let _ = make_chain(1)?
+        let t = chain_tip()?
+        for version in [68u64, 69] {
+            let mine = status(rules(), t, version)
+            assert read_status(rules(), t, version, mine)? == t.head
+            let other = rules()
+            other.chain_id = 8
+            assert (try { read_status(other, t, version, mine)? }) is .Err(.Incompatible)
+            for i in 0..mine.len() { assert (try { read_status(rules(), t, version, mine.slice(0, i))? }) is .Err(.Malformed) }
+        }
+    }
+}

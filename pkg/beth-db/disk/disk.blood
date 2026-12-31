@@ -1,0 +1,58 @@
+namespace beth.db.disk
+
+priv fn fault(e: kv.Error) -> beth.db.Fault {
+    match e {
+        .Corrupt | .CommitUnknown | .Poisoned => .Damaged
+        .Locked => .Locked
+        .Io => .Io
+        _ => .Refused
+    }
+}
+
+/// An open engine plus the writes not yet committed; `None` marks a removal.
+priv linear struct DiskState { db: kv.KvDb, pending: Map<Vec<u8>, Option<Vec<u8>>> }
+
+priv fn open_disk(dir: str) -> Shared<Mutex<DiskState>> needs { std.sys.Fs } fails { beth.db.Error } {
+    // Trie nodes are written once and never updated, so large tables beat frequent small flushes.
+    let config = kv.Config { memtable_bytes: 64 * 1024 * 1024 }
+    let db = kv.KvDb.open_with(dir, config) catch { e => fail .Backend(fault(e)) }
+    Shared.new_mutex(DiskState { db, pending: Map.new() })
+}
+
+priv fn close_disk(move state: Shared<Mutex<DiskState>>) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move state) { move s =>
+        let DiskState { db, pending: _ } = move s
+        kv.KvDb.close_quiet(move db)
+    }
+}
+
+priv fn disk_get(mut s: DiskState, k: Vec<u8>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { beth.db.Error } {
+    if s.pending.get_cloned(k) is .Some(v) { return v }
+    s.db.get(k) catch { e => fail .Backend(fault(e)) }
+}
+
+priv fn disk_commit(mut s: DiskState) needs { std.sys.Fs } fails { beth.db.Error } {
+    let batch = kv.WriteBatch.new()
+    s.pending.for_each { k, v => if v is .Some(b) { batch.put(k, b) } else { batch.delete(k) } }
+    if batch.is_empty() { return }
+    s.db.write_batch(batch) catch { e => fail .Backend(fault(e)) }
+    s.pending.clear()
+}
+
+/// An LSM engine in `dir`. One process at a time; uncommitted writes are lost on exit by design,
+/// so the chain on disk always ends at a whole block.
+pub layer Disk(dir: str): beth.db.Store needs { std.sys.Fs } fails { beth.db.Error } {
+    let state: Shared<Mutex<DiskState>> = open_disk(dir)?
+    defer close_disk(move state)
+    fn get(table: beth.db.Table, key: [u8]) -> Option<Vec<u8>> fails { beth.db.Error } {
+        let k = beth.db.full_key(table, key)
+        Shared.with_mutex(state) { mut s => disk_get(mut s, k)? }
+    }
+    fn put(table: beth.db.Table, key: [u8], value: [u8]) {
+        Shared.with_mutex(state) { mut s => s.pending.insert(beth.db.full_key(table, key), .Some(value.to_vec())) }
+    }
+    fn remove(table: beth.db.Table, key: [u8]) {
+        Shared.with_mutex(state) { mut s => s.pending.insert(beth.db.full_key(table, key), .None) }
+    }
+    fn commit() fails { beth.db.Error } { Shared.with_mutex(state) { mut s => disk_commit(mut s)? } }
+}

@@ -1,0 +1,369 @@
+namespace beth.rpc
+
+/// `sidecar` is there for blob transactions and no others.
+priv struct Pooled { hash: beth.primitives.B256, from: beth.primitives.Address, tx: beth.primitives.Transaction, sidecar: Option<beth.rlp.Sidecar> }
+
+/// A blob transaction that a block on the chain holds, kept because a block has no sidecars: if a reorganization drops
+/// that block, only this can bring the transaction back.
+priv struct Taken { block: beth.primitives.B256, number: u64, was: Pooled }
+
+/// Transactions waiting for a block. At most one per sender and nonce. A sender's blob transactions follow its account's
+/// nonce without a gap, and its balance covers all of them.
+pub struct Pool { priv txs: Vec<Pooled>, priv taken: Vec<Taken> }
+
+/// Why the pool turned a transaction away.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    Undecodable(beth.rlp.Error)
+    Invalid(beth.evm.Invalid)
+    AlreadyKnown
+    Underpriced
+    TooLarge
+    Full
+    /// A blob transaction has to come with its blobs, commitments and proofs.
+    SidecarMissing
+    /// From Osaka a sidecar has version 1 and 128 cell proofs a blob (EIP-7594).
+    SidecarNeedsCellProofs
+    /// Before Osaka it has no version and one proof a blob (EIP-4844).
+    SidecarNeedsBlobProofs
+    /// Blobs, commitments and proofs do not match the versioned hashes in number.
+    SidecarCount
+    /// A versioned hash is not that of its commitment.
+    SidecarHash
+    SidecarProof
+    /// One account cannot have blob transactions and others waiting at once.
+    MixedTypes
+    TooManyFromSender
+    /// Sidecars fill their share of memory, and none of them pays less than this one.
+    SidecarsFull
+}
+
+priv const MAX_POOLED: u64 = 4096
+/// Largest encoded transaction kept; the same limit as geth, and room for the biggest contract.
+priv const MAX_TX_BYTES: u64 = 128 * 1024
+/// Room for one blob in a submitted transaction, with its commitment, its 128 cell proofs and their RLP headers.
+priv const MAX_WRAPPED_BLOB: u64 = 138_000
+/// Most bytes of sidecars waiting for a block: 977 blobs with cell proofs, which is 46 full blocks at mainnet's 21 blobs.
+/// They stay in memory, so this is a small part of what a node has to have anyway.
+priv const MAX_SIDECAR_BYTES: u64 = 128 * 1024 * 1024
+/// Most bytes of `taken`: 23 such blocks. Older ones go first.
+priv const MAX_TAKEN_BYTES: u64 = 64 * 1024 * 1024
+/// The same limit as geth.
+priv const MAX_BLOB_TXS_PER_SENDER: u64 = 16
+
+pub fn Pool.new() -> Pool { Pool { txs: [], taken: [] } }
+pub fn Pool.len(p: Pool) -> u64 { p.txs.len() }
+
+pub fn Pool.find(p: Pool, hash: beth.primitives.B256) -> Option<(beth.primitives.Transaction, beth.primitives.Address)> {
+    for t in p.txs { if t.hash == hash { return .Some((t.tx.clone(), t.from)) } }
+    .None
+}
+
+/// The senders of those of `txs` that are in the pool, which recovered them when they arrived. A hash
+/// covers the signature too, so it stands for one sender only.
+pub fn Pool.senders(p: Pool, txs: Vec<beth.primitives.Transaction>) -> Vec<Option<beth.primitives.Address>> needs { std.tasks.Tasks } {
+    if p.txs.is_empty() { return [] }
+    let from: Map<beth.primitives.B256, beth.primitives.Address> = Map.new()
+    for t in p.txs { from.insert(t.hash, t.from) }
+    let hashes = std.tasks.par_map_dynamic(txs, 64) { t => beth.rlp.tx_hash(t) }
+    hashes.map({ h => from.get_cloned(h) })
+}
+
+/// Checks a raw transaction against the head state and keeps it. A replacement for the same nonce must raise both fees by
+/// a tenth, or double them and the blob fee for a blob transaction. The proofs of a sidecar are checked last, once
+/// everything cheaper holds.
+pub fn Pool.add(mut p: Pool, raw: [u8], env: beth.evm.BlockEnv, mut w: beth.evm.World) -> Result<beth.primitives.B256, Refused>
+    needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
+{
+    let blobs: u64 = if !raw.is_empty() && raw[0] == 3 { env.blobs.max } else { 0 }
+    if raw.len() > MAX_TX_BYTES.saturating_add(blobs.saturating_mul(MAX_WRAPPED_BLOB)) { return .Err(.TooLarge) }
+    let (tx, sidecar) = match move try { beth.rlp.decode_submitted(raw)? } {
+        .Ok(t) => t
+        .Err(e) => return .Err(.Undecodable(e))
+    }
+    if tx.ty == 3 && check_sidecar(tx, sidecar, env.fork) is .Some(why) { return .Err(why) }
+    let sidecar_size: u64 = if sidecar is .Some(s) { s.size() } else { 0 }
+    if raw.len() - sidecar_size > MAX_TX_BYTES { return .Err(.TooLarge) }
+    let from = match try { beth.evm.sender(tx)? } {
+        .Ok(a) => a
+        .Err(e) => return .Err(.Invalid(e))
+    }
+    if tx.gas_limit > env.gas_limit { return .Err(.Invalid(.GasAboveBlock)) }
+    if (try { beth.evm.check_static(tx, from, env)? }) is .Err(e) {
+        // The base fees may still fall to what it offers, but the one for blobs never falls to nothing.
+        if e != .FeeBelowBase && (e != .BlobFeeTooLow || tx.max_blob_fee.is_zero()) { return .Err(.Invalid(e)) }
+    }
+    let nonce = w.nonce(from)?
+    if tx.nonce < nonce { return .Err(.Invalid(.NonceTooLow)) }
+    let code = w.code(w.code_hash(from)?)?
+    if !code.is_empty() && beth.evm.delegate_of(code) is .None { return .Err(.Invalid(.SenderNotEoa)) }
+    let owed = beth.evm.max_cost(tx)
+    if w.balance(from)?.lt(owed) { return .Err(.Invalid(.InsufficientFunds)) }
+
+    let hash = beth.rlp.tx_hash(tx)
+    let old: Option<u64> = .None
+    let pending: u64 = 0
+    for i in 0..p.txs.len() {
+        if p.txs[i].hash == hash { return .Err(.AlreadyKnown) }
+        if p.txs[i].from != from { continue }
+        if (p.txs[i].tx.ty == 3) != (tx.ty == 3) { return .Err(.MixedTypes) }
+        pending += 1
+        if p.txs[i].tx.nonce == tx.nonce { old = .Some(i) } else { owed = owed.saturating_add(beth.evm.max_cost(p.txs[i].tx)) }
+    }
+    if old is .Some(i) {
+        if !outbids(p.txs[i].tx, tx) { return .Err(.Underpriced) }
+    } else if p.txs.len() >= MAX_POOLED {
+        return .Err(.Full)
+    }
+    let evicted: Vec<beth.primitives.B256> = []
+    if sidecar is .Some(s) {
+        if tx.nonce - nonce > pending { return .Err(.Invalid(.NonceTooHigh)) }
+        if old is .None && pending >= MAX_BLOB_TXS_PER_SENDER { return .Err(.TooManyFromSender) }
+        if w.balance(from)?.lt(owed) { return .Err(.Invalid(.InsufficientFunds)) }
+        let .Some(found) = room_for(p, s.size(), tx, from, env, MAX_SIDECAR_BYTES) else { return .Err(.SidecarsFull) }
+        evicted = found
+        let held = if s.cells { beth.crypto.kzg_verify_blob_cells(s.blobs, s.commitments, s.proofs) } else { beth.crypto.kzg_verify_blobs(s.blobs, s.commitments, s.proofs) }
+        if held != .Some(true) { return .Err(.SidecarProof) }
+    }
+    let new = Pooled { hash, from, tx, sidecar }
+    if old is .Some(i) { p.txs[i] = new } else { p.txs.push(new) }
+    if !evicted.is_empty() { p.txs.retain { t => !evicted.contains(t.hash) } }
+    .Ok(hash)
+}
+
+/// Why a sidecar is not the one the transaction names, short of checking its proofs.
+priv fn check_sidecar(tx: beth.primitives.Transaction, sidecar: Option<beth.rlp.Sidecar>, fork: beth.primitives.Fork) -> Option<Refused> {
+    let .Some(s) = sidecar else { return .Some(.SidecarMissing) }
+    if s.cells != fork.at_least(.Osaka) { return .Some(if s.cells { .SidecarNeedsBlobProofs } else { .SidecarNeedsCellProofs }) }
+    let n = tx.blob_hashes.len()
+    let size = beth.primitives.KZG_BYTES
+    let proofs: u64 = if s.cells { beth.primitives.CELLS_PER_BLOB } else { 1 }
+    if s.blobs.len() != n * beth.primitives.BLOB_BYTES || s.commitments.len() != n * size || s.proofs.len() != n * proofs * size {
+        return .Some(.SidecarCount)
+    }
+    for i in 0..n {
+        let h = std.crypto.sha256(s.commitments.view_of()[i * size..(i + 1) * size])
+        h[0] = 1
+        if h != tx.blob_hashes[i].bytes { return .Some(.SidecarHash) }
+    }
+    .None
+}
+
+priv fn outbids(old: beth.primitives.Transaction, new: beth.primitives.Transaction) -> bool {
+    if new.ty == 3 { return raised(old.max_fee, new.max_fee, 100) && raised(old.priority_fee, new.priority_fee, 100) && raised(old.max_blob_fee, new.max_blob_fee, 100) }
+    raised(old.max_fee, new.max_fee, 10) && raised(old.priority_fee, new.priority_fee, 10)
+}
+
+priv fn raised(old: uint.U256, new: uint.U256, percent: u64) -> bool {
+    new.gt(old) && new.saturating_mul(uint.U256.from_u64(100)).ge(old.saturating_mul(uint.U256.from_u64(100 + percent)))
+}
+
+/// What a blob transaction pays the proposer for each gas in the next block, and nothing while it cannot be in it.
+priv fn worth(tx: beth.primitives.Transaction, env: beth.evm.BlockEnv) -> uint.U256 {
+    if tx.max_fee.lt(env.base_fee) || tx.max_blob_fee.lt(env.blob_base_fee) { uint.U256.ZERO } else { tip(tx, env.base_fee) }
+}
+
+/// The blob transactions of senders other than `except`, by sender and then nonce.
+priv fn Pool.blob_order(p: Pool, except: Option<beth.primitives.Address>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..p.txs.len() { if p.txs[i].tx.ty == 3 && except != .Some(p.txs[i].from) { order.push(i) } }
+    p.by_sender(mut order)
+    order
+}
+
+priv fn Pool.by_sender(p: Pool, mut order: Vec<u64>) {
+    order.sort_by { a, b => match p.txs[a].from.cmp(p.txs[b].from) {
+        .Equal => p.txs[a].tx.nonce.cmp(p.txs[b].tx.nonce)
+        o => o
+    } }
+}
+
+/// Each sender's run in an order `by_sender` made, as its start and its end.
+priv fn Pool.runs(p: Pool, order: Vec<u64>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 1..order.len() + 1 {
+        if i == order.len() || p.txs[order[i]].from != p.txs[order[from]].from {
+            if from < order.len() { out.push((from, i)) }
+            from = i
+        }
+    }
+    out
+}
+
+/// The blob transactions to evict so that `size` more bytes of sidecars stay within `limit`, or `None` when one of them
+/// is worth as much as `tx`. A transaction is worth no more than those that have to run before it, and only a sender's
+/// last one can go.
+priv fn room_for(p: Pool, size: u64, tx: beth.primitives.Transaction, from: beth.primitives.Address, env: beth.evm.BlockEnv, limit: u64)
+    -> Option<Vec<beth.primitives.B256>>
+{
+    let used = size
+    let value = worth(tx, env)
+    for t in p.txs {
+        let own = t.from == from
+        if t.sidecar is .Some(s) && !(own && t.tx.nonce == tx.nonce) { used += s.size() }
+        if own && t.tx.nonce < tx.nonce { value = value.min(worth(t.tx, env)) }
+    }
+    let out: Vec<beth.primitives.B256> = []
+    if used <= limit { return .Some(out) }
+    let order = p.blob_order(.Some(from))
+    let runs = p.runs(order)
+    let worths: Vec<uint.U256> = []
+    for r in runs {
+        let least = uint.U256.MAX
+        for k in r.0..r.1 {
+            least = least.min(worth(p.txs[order[k]].tx, env))
+            worths.push(least)
+        }
+    }
+    while used > limit {
+        let worst: Option<u64> = .None
+        for q in 0..runs.len() {
+            if runs[q].0 == runs[q].1 { continue }
+            if worst is .Some(b) && !worths[runs[q].1 - 1].lt(worths[runs[b].1 - 1]) { continue }
+            worst = .Some(q)
+        }
+        let .Some(q) = worst else { return .None }
+        let (start, end) = runs[q]
+        if !value.gt(worths[end - 1]) { return .None }
+        let t = order[end - 1]
+        if p.txs[t].sidecar is .Some(s) { used -= s.size() }
+        out.push(p.txs[t].hash)
+        runs[q] = (start, end - 1)
+    }
+    .Some(out)
+}
+
+/// Follows the head to the state `w`: forgets transactions it has used up, and blob transactions that their sender can no
+/// longer pay for or whose sidecars are not the form `fork` takes. Those in blocks that left the chain wait again.
+pub fn Pool.prune(mut p: Pool, mut w: beth.evm.World, fork: beth.primitives.Fork) needs { beth.db.Store } fails { beth.db.Error } {
+    let final: u64 = 0
+    if beth.evm.pointer(.Finalized)? is .Some(f) && beth.evm.header(f)? is .Some(h) { final = h.number }
+    for t in move std.mem.take(mut p.taken) {
+        if beth.evm.find_transaction(t.was.hash)? is .Some(place) {
+            if place.0 != t.block && beth.evm.header(place.0)? is .Some(h) {
+                t.block = place.0
+                t.number = h.number
+            }
+            if t.number > final { p.taken.push(t) }
+        } else if !p.txs.any({ o => o.from == t.was.from && (o.tx.ty != 3 || o.tx.nonce == t.was.tx.nonce) }) {
+            p.txs.push(t.was)
+        }
+    }
+    for t in move std.mem.take(mut p.txs) {
+        if t.tx.nonce >= w.nonce(t.from)? {
+            p.txs.push(t)
+        } else if t.sidecar is .Some(_) && beth.evm.find_transaction(t.hash)? is .Some(place) && beth.evm.header(place.0)? is .Some(h) {
+            p.taken.push(Taken { block: place.0, number: h.number, was: t })
+        }
+    }
+    let kept: u64 = 0
+    let from = p.taken.len()
+    while from > 0 {
+        let size: u64 = if p.taken[from - 1].was.sidecar is .Some(s) { s.size() } else { 0 }
+        if kept + size > MAX_TAKEN_BYTES { break }
+        kept += size
+        from -= 1
+    }
+    p.taken.drop_front(from)
+
+    let gone: Vec<beth.primitives.B256> = []
+    let order = p.blob_order(.None)
+    let used: u64 = 0
+    for r in p.runs(order) {
+        let who = p.txs[order[r.0]].from
+        let next = w.nonce(who)?
+        let left = w.balance(who)?
+        for k in r.0..r.1 {
+            let t = p.txs[order[k]]
+            let .Some(s) = t.sidecar else { continue }
+            let cost = beth.evm.max_cost(t.tx)
+            // One that goes leaves a gap, so those after it go too.
+            if t.tx.nonce != next || left.lt(cost) || s.cells != fork.at_least(.Osaka) || used + s.size() > MAX_SIDECAR_BYTES {
+                gone.push(t.hash)
+                continue
+            }
+            next += 1
+            left = left.wrapping_sub(cost)
+            used += s.size()
+        }
+    }
+    if !gone.is_empty() { p.txs.retain { t => !gone.contains(t.hash) } }
+}
+
+/// One blob and its proof, or its 128 cell proofs.
+@derive(Copy)
+pub struct PooledBlob { pub blob: [u8], pub proofs: [u8] }
+
+/// The blob a versioned hash names, waiting or lately included, if its sidecar has the form asked for.
+pub fn Pool.blob(p: Pool, hash: beth.primitives.B256, cells: bool) -> Option<PooledBlob> from { p } {
+    for i in 0..p.txs.len() { if blob_in(p.txs[i], hash, cells) is .Some(b) { return .Some(b) } }
+    for i in 0..p.taken.len() { if blob_in(p.taken[i].was, hash, cells) is .Some(b) { return .Some(b) } }
+    .None
+}
+
+priv fn blob_in(t: Pooled, hash: beth.primitives.B256, cells: bool) -> Option<PooledBlob> from { t } {
+    let .Some(s) = t.sidecar else { return .None }
+    if s.cells != cells { return .None }
+    let size = beth.primitives.BLOB_BYTES
+    let proofs = beth.primitives.KZG_BYTES * if cells { beth.primitives.CELLS_PER_BLOB } else { 1 }
+    for i in 0..t.tx.blob_hashes.len() {
+        if t.tx.blob_hashes[i] == hash {
+            return .Some(PooledBlob { blob: s.blobs.view_of()[i * size..(i + 1) * size], proofs: s.proofs.view_of()[i * proofs..(i + 1) * proofs] })
+        }
+    }
+    .None
+}
+
+/// The sidecars of the blob transactions among `txs`, joined in order; `None` when one is not here.
+pub fn Pool.bundle(p: Pool, txs: Vec<beth.primitives.Transaction>) -> Option<beth.rlp.Sidecar> {
+    let out = beth.rlp.Sidecar.empty()
+    for tx in txs {
+        if tx.ty != 3 { continue }
+        let hash = beth.rlp.tx_hash(tx)
+        let .Some(i) = p.txs.find_index({ t => t.hash == hash }) else { return .None }
+        let .Some(s) = p.txs[i].sidecar else { return .None }
+        out.cells = s.cells
+        out.blobs.push_bytes(s.blobs)
+        out.commitments.push_bytes(s.commitments)
+        out.proofs.push_bytes(s.proofs)
+    }
+    .Some(out)
+}
+
+/// Transactions in the order a block should try them, with their senders: best tip first, each sender's by nonce.
+/// `cells` says which form of sidecar the block's bundle takes. Blobs have a fee market of their own that pays the
+/// proposer nothing, so blob transactions compete by tip like the others.
+// shortcut: every pick scans all senders, use a heap if MAX_POOLED grows.
+pub fn Pool.candidates(p: Pool, base_fee: uint.U256, blob_fee: uint.U256, cells: bool) -> Vec<(beth.primitives.Transaction, beth.primitives.Address)> {
+    let order: Vec<u64> = []
+    for i in 0..p.txs.len() { order.push(i) }
+    p.by_sender(mut order)
+    let queues = p.runs(order)
+    let out: Vec<(beth.primitives.Transaction, beth.primitives.Address)> = []
+    while true {
+        let best: Option<u64> = .None
+        let best_tip = uint.U256.ZERO
+        for q in 0..queues.len() {
+            let (at, end) = queues[q]
+            if at == end { continue }
+            // A sender whose next transaction cannot pay the base fee blocks its later ones.
+            if p.txs[order[at]].tx.max_fee.lt(base_fee) { continue }
+            if p.txs[order[at]].sidecar is .Some(s) && (s.cells != cells || p.txs[order[at]].tx.max_blob_fee.lt(blob_fee)) { continue }
+            let t = tip(p.txs[order[at]].tx, base_fee)
+            if best is .None || t.gt(best_tip) {
+                best = .Some(q)
+                best_tip = t
+            }
+        }
+        let .Some(q) = best else { break }
+        let (at, end) = queues[q]
+        out.push((p.txs[order[at]].tx.clone(), p.txs[order[at]].from))
+        queues[q] = (at + 1, end)
+    }
+    out
+}
+
+priv fn tip(tx: beth.primitives.Transaction, base_fee: uint.U256) -> uint.U256 {
+    beth.evm.effective_gas_price(tx, base_fee).saturating_sub(base_fee)
+}

@@ -1,0 +1,331 @@
+namespace beth.evm
+
+/// Why a block is not valid on top of its parent.
+@derive(Copy, Eq, Show)
+pub enum BadBlock {
+    UnknownParent
+    Number
+    Timestamp
+    GasLimit
+    GasUsed
+    BaseFee
+    ExtraData
+    NotProofOfStake
+    /// A header field is missing or present in the wrong fork.
+    FieldForFork
+    ExcessBlobGas
+    BlobGasUsed
+    TooLarge
+    TransactionsRoot
+    WithdrawalsRoot
+    Transaction { index: u64, why: Invalid }
+    SystemContract
+    DepositLog
+    RequestsHash
+    ReceiptsRoot
+    LogsBloom
+    StateRoot
+    AccessList
+    /// More accounts and slots than the gas limit allows an access list to name.
+    AccessListTooLong
+}
+
+pub const EMPTY_OMMERS: beth.primitives.B256 = beth.primitives.B256 { bytes: [
+    0x1d, 0xcc, 0x4d, 0xe8, 0xde, 0xc7, 0x5d, 0x7a, 0xab, 0x85, 0xb5, 0x67, 0xb6, 0xcc, 0xd4, 0x1a,
+    0xd3, 0x12, 0x45, 0x1b, 0x94, 0x8a, 0x74, 0x13, 0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47,
+] }
+
+/// EIP-7934's limit on an encoded block, from Osaka.
+priv const MAX_BLOCK_BYTES: u64 = 8388608
+
+/// `keccak256("DepositEvent(bytes,bytes,bytes,bytes,bytes)")`
+priv const DEPOSIT_TOPIC: beth.primitives.B256 = beth.primitives.B256 { bytes: [
+    0x64, 0x9b, 0xbc, 0x62, 0xd0, 0xe3, 0x13, 0x42, 0xaf, 0xea, 0x4e, 0x5c, 0xd8, 0x2d, 0x40, 0x49,
+    0xe7, 0xe1, 0xee, 0x91, 0x2f, 0xc0, 0x88, 0x9a, 0xa7, 0x90, 0x80, 0x3b, 0xe3, 0x90, 0x38, 0xc5,
+] }
+
+// ---- rules that link a header to its parent ----
+
+/// EIP-1559 base fee of the block after `parent`.
+pub fn next_base_fee(parent: beth.primitives.Header) -> uint.U256 {
+    let target = parent.gas_limit / 2
+    let fee = parent.base_fee
+    if parent.gas_used == target || target == 0 { return fee }
+    let gap = if parent.gas_used > target { parent.gas_used - target } else { target - parent.gas_used }
+    let delta = div(div(fee.wrapping_mul(uint.U256.from_u64(gap)), uint.U256.from_u64(target)), uint.U256.from_u64(8))
+    if parent.gas_used > target { fee.wrapping_add(delta.max(uint.U256.ONE)) } else { fee.wrapping_sub(delta) }
+}
+
+/// Excess blob gas of the block after `parent` (EIP-4844, and EIP-7918's reserve price from Osaka).
+pub fn next_excess_blob_gas(parent: beth.primitives.Header, fork: beth.primitives.Fork, p: beth.primitives.BlobParams) -> u64 {
+    let excess = parent.excess_blob_gas ?? 0
+    let used = parent.blob_gas_used ?? 0
+    let target = p.target * beth.primitives.BLOB_GAS
+    if excess + used < target { return 0 }
+    if fork.at_least(.Osaka) {
+        let reserve = parent.base_fee.saturating_mul(uint.U256.from_u64(8192))
+        let price = blob_base_fee(excess, p).saturating_mul(uint.U256.from_u64(beth.primitives.BLOB_GAS))
+        if reserve.gt(price) { return excess + used * (p.max - p.target) / p.max }
+    }
+    excess + used - target
+}
+
+/// Everything a header must satisfy before its block runs.
+pub fn check_header(h: beth.primitives.Header, parent: beth.primitives.Header, config: beth.primitives.ChainConfig) fails { BadBlock } {
+    let fork = config.fork_at(h.timestamp)
+    if h.number != parent.number + 1 { fail .Number }
+    if h.timestamp <= parent.timestamp { fail .Timestamp }
+    let drift = if h.gas_limit > parent.gas_limit { h.gas_limit - parent.gas_limit } else { parent.gas_limit - h.gas_limit }
+    if drift >= parent.gas_limit / 1024 || h.gas_limit < 5000 || h.gas_limit >> 63 == 1 { fail .GasLimit }
+    if h.gas_used > h.gas_limit { fail .GasUsed }
+    if h.base_fee != next_base_fee(parent) { fail .BaseFee }
+    if h.extra_data.len() > 32 { fail .ExtraData }
+    if !h.difficulty.is_zero() || h.nonce != [0; 8] || h.ommers_hash != EMPTY_OMMERS { fail .NotProofOfStake }
+    let cancun = fork.at_least(.Cancun)
+    if h.withdrawals_root.is_some() != fork.at_least(.Shanghai) || h.blob_gas_used.is_some() != cancun
+        || h.excess_blob_gas.is_some() != cancun || h.parent_beacon_root.is_some() != cancun
+        || h.requests_hash.is_some() != fork.at_least(.Prague)
+        || h.access_list_hash.is_some() != fork.at_least(.Amsterdam) || h.slot.is_some() != fork.at_least(.Amsterdam) { fail .FieldForFork }
+    if cancun {
+        let p = config.blobs_at(h.timestamp)
+        if (h.excess_blob_gas ?? 0) != next_excess_blob_gas(parent, fork, p) { fail .ExcessBlobGas }
+        let used = h.blob_gas_used ?? 0
+        if used > p.max * beth.primitives.BLOB_GAS || used % beth.primitives.BLOB_GAS != 0 { fail .BlobGasUsed }
+    }
+}
+
+pub fn block_env(h: beth.primitives.Header, config: beth.primitives.ChainConfig, move ancestors: Vec<beth.primitives.B256>) -> BlockEnv {
+    let blobs = config.blobs_at(h.timestamp)
+    BlockEnv {
+        fork: config.fork_at(h.timestamp), chain_id: config.chain_id, number: h.number, timestamp: h.timestamp
+        beneficiary: h.beneficiary, gas_limit: h.gas_limit, base_fee: h.base_fee, prev_randao: h.prev_randao
+        blob_base_fee: blob_base_fee(h.excess_blob_gas ?? 0, blobs), blobs, ancestors
+        slot: h.slot ?? 0
+    }
+}
+
+// ---- running a block ----
+
+/// What running a block produced, before it is compared with the header or sealed into one.
+pub struct BlockRun {
+    pub receipts: Vec<beth.primitives.Receipt>
+    /// What the senders paid for, as the receipts count it.
+    pub gas_used: u64
+    pub execution_gas: u64 = 0
+    pub state_gas: u64 = 0
+    pub blobs_used: u64
+    /// Execution-layer requests, each a type byte and its data; empty ones are left out (EIP-7685).
+    pub requests: Vec<Vec<u8>>
+    /// Empty before Amsterdam.
+    pub access_list: Vec<u8> = []
+    /// The trie nodes the block makes.
+    priv nodes: Vec<beth.trie.Encoded> = []
+}
+
+/// The gas the header reports. From Amsterdam refunds do not count and the larger dimension does.
+pub fn BlockRun.header_gas(r: BlockRun, fork: beth.primitives.Fork) -> u64 {
+    if fork.at_least(.Amsterdam) { std.num.max(r.execution_gas, r.state_gas) } else { r.gas_used }
+}
+
+/// The block's access list, unless it names more than the gas limit allows (EIP-7928).
+priv fn access_list_of(m: Machine, gas_limit: u64) -> Result<AccessList, BadBlock> needs { beth.db.Store } fails { beth.db.Error } {
+    let list = m.world.access_list()?
+    if list.items > gas_limit / 2000 { return .Err(.AccessListTooLong) }
+    .Ok(list)
+}
+
+/// Stores the beacon root and parent hash where contracts can read them (EIP-4788, EIP-2935).
+pub fn Machine.begin_block(mut m: Machine, env: BlockEnv, beacon_root: Option<beth.primitives.B256>) needs { beth.db.Store } fails { beth.db.Error } {
+    m.world.lists = env.fork.at_least(.Amsterdam)
+    if beacon_root is .Some(root) {
+        let _ = system_call(mut m, env, BEACON_ROOTS, root.bytes.to_vec())?
+    }
+    if env.fork.at_least(.Prague) && !env.ancestors.is_empty() {
+        let _ = system_call(mut m, env, HISTORY, env.ancestors[0].bytes.to_vec())?
+    }
+    m.world.end_index()
+}
+
+priv const BEACON_ROOTS: beth.primitives.Address = beth.primitives.Address { bytes: [
+    0x00, 0x0f, 0x3d, 0xf6, 0xd7, 0x32, 0x80, 0x7e, 0xf1, 0x31, 0x9f, 0xb7, 0xb8, 0xbb, 0x85, 0x22, 0xd0, 0xbe, 0xac, 0x02,
+] }
+priv const HISTORY: beth.primitives.Address = beth.primitives.Address { bytes: [
+    0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53, 0x20, 0x00, 0x29, 0x35,
+] }
+priv const WITHDRAWAL_REQUESTS: beth.primitives.Address = beth.primitives.Address { bytes: [
+    0x00, 0x00, 0x09, 0x61, 0xef, 0x48, 0x0e, 0xb5, 0x5e, 0x80, 0xd1, 0x9a, 0xd8, 0x35, 0x79, 0xa6, 0x4c, 0x00, 0x70, 0x02,
+] }
+priv const CONSOLIDATION_REQUESTS: beth.primitives.Address = beth.primitives.Address { bytes: [
+    0x00, 0x00, 0xbb, 0xdd, 0xc7, 0xce, 0x48, 0x86, 0x42, 0xfb, 0x57, 0x9f, 0x8b, 0x00, 0xf3, 0xa5, 0x90, 0x00, 0x72, 0x51,
+] }
+priv const BUILDER_DEPOSITS: beth.primitives.Address = beth.primitives.Address { bytes: [
+    0x00, 0x00, 0xbf, 0xf4, 0x69, 0x84, 0xe3, 0x72, 0x56, 0x91, 0xfa, 0x54, 0x0a, 0x8c, 0x75, 0x89, 0x30, 0x0d, 0x82, 0x82,
+] }
+priv const BUILDER_EXITS: beth.primitives.Address = beth.primitives.Address { bytes: [
+    0x00, 0x00, 0x64, 0xd6, 0x78, 0x50, 0x5a, 0xd4, 0x8f, 0x8c, 0xcb, 0x09, 0x3b, 0xc6, 0x56, 0x13, 0x80, 0x0e, 0x82, 0x82,
+] }
+
+/// Pays withdrawals and collects requests. `.Err` when a request contract or deposit log is unusable.
+pub fn Machine.end_block(
+    mut m: Machine, env: BlockEnv, deposit_contract: beth.primitives.Address,
+    receipts: Vec<beth.primitives.Receipt>, withdrawals: Option<Vec<beth.primitives.Withdrawal>>,
+) -> Result<Vec<Vec<u8>>, BadBlock> needs { beth.db.Store } fails { beth.db.Error } {
+    if withdrawals is .Some(ws) {
+        for w in ws {
+            m.world.credit(w.address, uint.U256.from_u64(w.gwei).wrapping_mul(uint.U256.from_u64(1_000_000_000)))?
+        }
+        let _ = m.world.finish_tx()
+    }
+    let requests: Vec<Vec<u8>> = []
+    if !env.fork.at_least(.Prague) { return .Ok(requests) }
+    let deposits: Vec<u8> = [0]
+    for r in receipts {
+        for l in r.logs {
+            if l.address != deposit_contract || l.topics.is_empty() || l.topics[0] != DEPOSIT_TOPIC { continue }
+            if !put_deposit(mut deposits, l.data) { return .Err(.DepositLog) }
+        }
+    }
+    if deposits.len() > 1 { requests.push(deposits) }
+    let kinds: Vec<(u8, beth.primitives.Address)> = [(1, WITHDRAWAL_REQUESTS), (2, CONSOLIDATION_REQUESTS)]
+    if env.fork.at_least(.Amsterdam) {
+        kinds.push((3, BUILDER_DEPOSITS))
+        kinds.push((4, BUILDER_EXITS))
+    }
+    for k in kinds {
+        let .Some(out) = system_call(mut m, env, k.1, [])? else { return .Err(.SystemContract) }
+        if !(out.status is .Success) { return .Err(.SystemContract) }
+        if out.output.is_empty() { continue }
+        let req: Vec<u8> = [k.0]
+        req.push_bytes(out.output)
+        requests.push(req)
+    }
+    m.world.end_index()
+    .Ok(requests)
+}
+
+/// Unpacks the deposit event's five ABI-encoded byte strings, which always sit at the same offsets.
+priv fn put_deposit(mut out: Vec<u8>, d: [u8]) -> bool {
+    if d.len() != 576 { return false }
+    let offsets: [u64; 5] = [160, 256, 320, 384, 512]
+    let sizes: [u64; 5] = [48, 32, 8, 96, 8]
+    for i in 0..5 {
+        if word_at(d, 32 * i) != uint.U256.from_u64(offsets[i]) || word_at(d, offsets[i]) != uint.U256.from_u64(sizes[i]) { return false }
+        out.push_bytes(d[offsets[i] + 32..offsets[i] + 32 + sizes[i]])
+    }
+    true
+}
+
+pub fn requests_hash(requests: Vec<Vec<u8>>) -> beth.primitives.B256 {
+    let all: Vec<u8> = []
+    for r in requests { all.push_bytes(std.crypto.sha256(r)) }
+    beth.primitives.B256 { bytes: std.crypto.sha256(all) }
+}
+
+pub fn transactions_root(txs: Vec<beth.primitives.Transaction>) -> beth.primitives.B256 needs { std.tasks.Tasks } {
+    beth.trie.ordered_root_wide(std.tasks.par_map_dynamic(txs, 64) { t => beth.rlp.encode_tx(t) })
+}
+
+pub fn receipts_root(receipts: Vec<beth.primitives.Receipt>) -> beth.primitives.B256 needs { std.tasks.Tasks } {
+    beth.trie.ordered_root_wide(std.tasks.par_map_dynamic(receipts, 64) { r => beth.rlp.encode_receipt(r) })
+}
+
+pub fn withdrawals_root(ws: Vec<beth.primitives.Withdrawal>) -> beth.primitives.B256 {
+    let items: Vec<Vec<u8>> = []
+    for w in ws { items.push(beth.rlp.encode_withdrawal(w)) }
+    beth.trie.ordered_root(items)
+}
+
+/// Adds one transaction, already known to be signed by `from`, to the block being run.
+pub fn Machine.include(mut m: Machine, env: BlockEnv, mut so_far: BlockRun, tx: beth.primitives.Transaction, from: beth.primitives.Address) -> Result<Applied, Invalid>
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    if so_far.blobs_used + tx.blob_hashes.len() > env.blobs.max { return .Err(.BlobTooMany) }
+    let amsterdam = env.fork.at_least(.Amsterdam)
+    // From Amsterdam each kind of gas has the whole limit to itself, and no receipt total is limited.
+    let free = if amsterdam { env.gas_limit - so_far.state_gas } else { env.gas_limit - so_far.gas_used }
+    if amsterdam && std.num.min(tx.gas_limit, MAX_TX_GAS) > env.gas_limit - so_far.execution_gas { return .Err(.GasAboveBlock) }
+    let done = match move m.apply(env, tx, from, free)? {
+        .Ok(a) => a
+        .Err(why) => return .Err(why)
+    }
+    m.world.end_index()
+    so_far.gas_used += done.gas_used
+    so_far.execution_gas += done.execution_gas
+    so_far.state_gas += done.state_gas
+    so_far.blobs_used += tx.blob_hashes.len()
+    so_far.receipts.push(beth.primitives.Receipt {
+        ty: tx.ty, success: done.status is .Success, cumulative_gas: so_far.gas_used, logs: done.logs.clone()
+    })
+    .Ok(done)
+}
+
+/// What the caller of `import_block` has already worked out from the block's own transactions.
+pub struct Known {
+    /// One entry for each transaction, `None` where the sender still has to be recovered; or empty.
+    pub senders: Vec<Option<beth.primitives.Address>> = []
+    pub transactions_root: Option<beth.primitives.B256> = .None
+}
+
+/// The sender of each transaction, taking those in `known` as they are. Nobody can sign for the zero
+/// address, so it marks a signature that recovers nothing.
+priv fn all_senders(txs: Vec<beth.primitives.Transaction>, known: Vec<Option<beth.primitives.Address>>) -> Vec<beth.primitives.Address>
+    needs { std.tasks.Tasks } requires known.is_empty() || known.len() == txs.len()
+{
+    let order: Vec<u64> = []
+    for i in 0..txs.len() { order.push(i) }
+    std.tasks.par_map_dynamic(order, 16) { i =>
+        if !known.is_empty() && known[i] is .Some(a) { a } else { sender(txs[i]) ?? beth.primitives.Address.ZERO }
+    }
+}
+
+/// Runs a block whose header already passed `check_header`, and compares every result with it.
+/// Stores nothing.
+priv fn run_block(mut m: Machine, env: BlockEnv, b: beth.primitives.Block, known: Known, config: beth.primitives.ChainConfig)
+    -> Result<BlockRun, BadBlock> needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
+{
+    let h = b.header
+    if env.fork.at_least(.Osaka) && beth.rlp.encode_block(b).len() > MAX_BLOCK_BYTES { return .Err(.TooLarge) }
+    // Neither needs the state, so they share the cores.
+    let (txs_root, senders) = all {
+        if known.transactions_root is .Some(r) { r } else { transactions_root(b.transactions) }
+        all_senders(b.transactions, known.senders)
+    }
+    if txs_root != h.transactions_root { return .Err(.TransactionsRoot) }
+    let ws_root: Option<beth.primitives.B256> = if b.withdrawals is .Some(ws) { .Some(withdrawals_root(ws)) } else { .None }
+    if ws_root != h.withdrawals_root { return .Err(.WithdrawalsRoot) }
+
+    m.begin_block(env, h.parent_beacon_root)?
+    let ran = BlockRun { receipts: [], gas_used: 0, blobs_used: 0, requests: [] }
+    for i in 0..b.transactions.len() {
+        if senders[i] == beth.primitives.Address.ZERO { return .Err(.Transaction { index: i, why: .BadSignature }) }
+        if m.include(env, mut ran, b.transactions[i], senders[i])? is .Err(why) { return .Err(.Transaction { index: i, why }) }
+    }
+    match move m.end_block(env, config.deposit_contract, ran.receipts, b.withdrawals)? {
+        .Ok(r) => ran.requests = r
+        .Err(why) => return .Err(why)
+    }
+    if ran.header_gas(env.fork) != h.gas_used { return .Err(.GasUsed) }
+    if ran.blobs_used * beth.primitives.BLOB_GAS != (h.blob_gas_used ?? 0) { return .Err(.BlobGasUsed) }
+    if h.requests_hash is .Some(want) && requests_hash(ran.requests) != want { return .Err(.RequestsHash) }
+    if beth.primitives.logs_bloom(ran.receipts) != h.bloom { return .Err(.LogsBloom) }
+    if h.access_list_hash is .Some(want) {
+        match move access_list_of(m, env.gas_limit)? {
+            .Ok(list) => {
+                if beth.primitives.keccak(list.rlp) != want { return .Err(.AccessList) }
+                ran.access_list = list.rlp
+            }
+            .Err(why) => return .Err(why)
+        }
+    }
+    let fresh: Vec<beth.trie.Encoded> = []
+    let (root, rs_root) = scope {
+        let other = fork { receipts_root(ran.receipts) }
+        let root = try { m.world.seal_wide(mut fresh)? }
+        let of_receipts = other.join_ok()
+        (match root { .Ok(x) => x, .Err(e) => fail e }, of_receipts)
+    }
+    if rs_root != h.receipts_root { return .Err(.ReceiptsRoot) }
+    if root != h.state_root { return .Err(.StateRoot) }
+    ran.nodes = fresh
+    .Ok(ran)
+}

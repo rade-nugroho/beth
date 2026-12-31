@@ -1,0 +1,40 @@
+namespace beth.cli
+
+/// Whether `token` is an HS256 JWT made with `secret` within a minute of `now`, as the Engine API requires.
+priv fn valid_jwt(token: str, secret: [u8], now: u64) -> bool {
+    let parts = token.split(".")
+    if parts.len() != 3 { return false }
+    let head = std.enc.base64_decode_vec(std.bytes.of_str(parts[0]), .UrlNoPad) ?? []
+    let claims = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) ?? []
+    let given = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) ?? []
+    let signed = "${parts[0]}.${parts[1]}"
+    if !std.crypto.ct_eq(std.crypto.hmac_sha256(secret, std.bytes.of_str(signed)), given) { return false }
+    // Only after the signature holds is the content worth reading.
+    let alg = std.json.Cursor.new(head).opt_str("alg") ?? .None
+    if alg != .Some("HS256") { return false }
+    let .Ok(iat) = (try { std.json.Cursor.new(claims).field("iat")?.as_u64()? }) else { return false }
+    let gap = if iat > now { iat - now } else { now - iat }
+    gap <= 60
+}
+
+priv fn make_jwt(secret: [u8], alg: str, iat: u64) -> str {
+    let head = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"$alg\",\"typ\":\"JWT\"}"), .UrlNoPad)
+    let body = std.enc.base64_str(std.bytes.of_str("{\"iat\":$iat}"), .UrlNoPad)
+    let sig = std.enc.base64_str(std.crypto.hmac_sha256(secret, std.bytes.of_str("$head.$body")), .UrlNoPad)
+    "$head.$body.$sig"
+}
+
+// Made with Python's hmac and base64 from the key 0x0909...09.
+test "a JWT from another implementation is accepted" {
+    let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOiAxNzAwMDAwMDAwfQ.HKcLxLb3avSFk_rdaNg6pqe--kVBjkDO5-2WxNtzwFA"
+    assert valid_jwt(token, [9; 32], 1700000030) && !valid_jwt(token, [9; 32], 1700000100)
+}
+
+test "JWT checks signature, algorithm and age" {
+    let secret: [u8; 32] = [9; 32]
+    assert valid_jwt(make_jwt(secret, "HS256", 1000), secret, 1050)
+    assert !valid_jwt(make_jwt(secret, "HS256", 1000), secret, 1061)
+    assert !valid_jwt(make_jwt(secret, "none", 1000), secret, 1000)
+    assert !valid_jwt(make_jwt([8; 32], "HS256", 1000), secret, 1000)
+    assert !valid_jwt("a.b", secret, 1000) && !valid_jwt("", secret, 1000)
+}

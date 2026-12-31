@@ -1,0 +1,253 @@
+namespace beth.cli
+
+/// A problem to print as it is.
+priv struct Problem { text: str }
+
+@derive(cli.Command)
+pub struct Where {
+    @cli.Command(help: "Genesis file in geth's format")
+    genesis: str,
+    @cli.Command(help: "Directory for the chain and this node's keys", default: "beth-data")
+    datadir: str,
+}
+
+@derive(cli.Command)
+pub struct NodeArgs {
+    @cli.Command(help: "Genesis file in geth's format")
+    genesis: str,
+    @cli.Command(help: "Directory for the chain and this node's keys", default: "beth-data")
+    datadir: str,
+    @cli.Command(help: "Port for JSON-RPC and the Engine API, on 127.0.0.1", default: "8545")
+    http_port: u64,
+    @cli.Command(help: "Port for devp2p peers, on every address; 0 turns it off", default: "0")
+    p2p_port: u64,
+    @cli.Command(help: "Peer to fetch missing blocks from: enode://KEY@IP:PORT; may be repeated")
+    peer: Vec<str>,
+    @cli.Command(help: "File with the 32-byte hex secret shared with the consensus client", default: "")
+    jwt_secret: str,
+    @cli.Command(help: "Recent blocks whose state stays readable; 0 keeps every state", default: "1024")
+    keep_states: u64,
+}
+
+@derive(cli.Command)
+pub struct SyncArgs {
+    @cli.Command(help: "Genesis file in geth's format")
+    genesis: str,
+    @cli.Command(help: "Directory for the chain and this node's keys", default: "beth-data")
+    datadir: str,
+    @cli.Command(help: "Peer to follow: enode://KEY@IP:PORT")
+    peer: str,
+    @cli.Command(help: "Hash of the block to end at; without it the peer chooses the chain", default: "")
+    head: str,
+    @cli.Command(help: "Recent blocks whose state stays readable; 0 keeps every state", default: "1024")
+    keep_states: u64,
+}
+
+priv const USAGE: str = """
+    beth: Blood Ethereum
+
+    usage:
+      beth init --genesis FILE [--datadir DIR]     write the genesis block and print its hash
+      beth node --genesis FILE [--datadir DIR] [--http-port N] [--p2p-port N] [--peer ENODE]... [--jwt-secret FILE]
+                [--keep-states N]
+                                                  serve JSON-RPC, the Engine API and peers
+      beth sync --genesis FILE [--datadir DIR] --peer ENODE [--head HASH] [--keep-states N]
+                                                  copy and verify a peer's chain, then exit
+      beth version
+    """
+
+priv fn io(e: std.sys.IoError) -> Problem { Problem { text: "$e" } }
+
+/// Prints why the program stops and returns its exit status.
+priv fn stop(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("beth: $why")
+    1
+}
+
+priv fn stop_store(e: beth.db.Error) -> u8 needs { std.sys.Stdio } {
+    stop(if e == .Backend(.Locked) { "the data directory is in use by another beth" } else { "chain store: $e" })
+}
+
+/// Reads a 32-byte hex secret, creating it for this user alone when `create` says so and it is missing.
+priv fn secret_file(path: str, create: bool) -> uint.U256 needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    if create && !(std.sys.Fs.exists(path) catch { e => fail io(e) }) {
+        let bytes = std.sys.Random.bytes(32) catch { _ => fail Problem { text: "no randomness available" } }
+        let text = std.enc.hex_str(bytes)
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        } catch { e => fail io(e) }
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Problem { text: "cannot read $path" } }
+    let h = beth.primitives.b256_from_hex(text.trim()) catch { _ => fail Problem { text: "$path does not hold 32 bytes of hex" } }
+    h.to_word()
+}
+
+priv fn load_genesis(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } { std.sys.Fs.read(path) catch { e => fail io(e) } }
+
+priv fn parse_genesis(bytes: [u8]) -> beth.rpc.Genesis fails { Problem } {
+    beth.rpc.read_genesis(std.json.Cursor.new(bytes)) catch { beth.rpc.BadJson { what } => fail Problem { text: "genesis: missing or malformed: $what" } }
+}
+
+/// Opens or creates the chain and returns the genesis hash.
+priv fn open_chain(bytes: [u8], g: beth.rpc.Genesis, key: std.crypto.SipKey) -> beth.primitives.B256 needs { beth.db.Store, std.tasks.Tasks } fails { Problem } {
+    let doc = std.json.Cursor.new(bytes)
+    try { beth.rpc.init_chain(doc, g, key)? } catch {
+        beth.rpc.BadJson { what } => fail Problem { text: "$what" }
+        _ => fail Problem { text: "the chain store is not readable" }
+    }
+}
+
+priv fn hash_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Problem } {
+    std.crypto.SipKey.random() catch { _ => fail Problem { text: "no randomness available" } }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn chain_dir(datadir: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let dir = std.path.join(datadir, "chain")
+    std.sys.Fs.make_dir_all(dir) catch { e => fail io(e) }
+    dir
+}
+
+priv fn run_init(a: Where) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Problem, beth.db.Error } {
+    let bytes = load_genesis(a.genesis)?
+    let g = parse_genesis(bytes)?
+    let key = hash_key()?
+    let dir = chain_dir(a.datadir)?
+    provide { beth.db.disk.Disk(dir) } { say("genesis ${open_chain(bytes, g, key)?.hex()}") }
+}
+
+priv fn array32(b: Vec<u8>) -> [u8; 32] { beth.primitives.B256.from_slice(b).bytes }
+
+priv fn entropy() -> beth.net.Entropy needs { std.sys.Random } fails { Problem } {
+    try {
+        let iv: [u8; 16] = [0; 16]
+        let raw = std.sys.Random.bytes(16)?
+        for i in 0..16 { iv[i] = raw[i] }
+        beth.net.Entropy {
+            ephemeral: array32(std.sys.Random.bytes(32)?), ecies: array32(std.sys.Random.bytes(32)?)
+            nonce: array32(std.sys.Random.bytes(32)?), iv
+        }
+    } catch { _ => fail Problem { text: "no randomness available" } }
+}
+
+priv fn port_of(n: u64, what: str) -> u16 fails { Problem } {
+    if n > 65535 { fail Problem { text: "$what must be at most 65535" } }
+    n.to_u16()
+}
+
+priv fn run_node(a: NodeArgs)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { Problem, beth.db.Error, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    let bytes = load_genesis(a.genesis)?
+    let g = parse_genesis(bytes)?
+    let http_port = port_of(a.http_port, "--http-port")?
+    let p2p_port = port_of(a.p2p_port, "--p2p-port")?
+    let dir = chain_dir(a.datadir)?
+    let jwt_path = if a.jwt_secret.is_empty() { std.path.join(a.datadir, "jwt.hex") } else { a.jwt_secret.clone() }
+    let jwt = secret_file(jwt_path, a.jwt_secret.is_empty())?.to_be_bytes()
+    let secret = secret_file(std.path.join(a.datadir, "nodekey"), true)?
+    let key = hash_key()?
+    let peers: Vec<Enode> = []
+    if a.peer.len() > MAX_GUESTS { fail Problem { text: "at most $MAX_GUESTS --peer options" } }
+    for p in a.peer { peers.push(parse_enode(p)?) }
+    let node = Shared.new_mutex(if kept_states(a.keep_states)? is .Some(k) { beth.rpc.Node.pruned(g.config, key, k) } else { beth.rpc.Node.new(g.config, key) })
+    defer Shared.release_mutex(move node)
+    let urgent = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move urgent)
+    let id = beth.net.Identity { secret, client: beth.rpc.VERSION.clone(), config: g.config.clone() }
+    let public = beth.crypto.public_key(secret) catch { _ => fail Problem { text: "nodekey is not a valid key" } }
+    provide { beth.db.disk.Disk(dir) } {
+        say("genesis ${open_chain(bytes, g, key)?.hex()}")
+        say("json-rpc http://127.0.0.1:$http_port (engine api secret: $jwt_path)")
+        if p2p_port != 0 { say("enode://${std.enc.hex_str(public.bytes)}@127.0.0.1:$p2p_port") }
+        // Either server failing stops the other.
+        let _ = all { serve_peers(node, urgent, id, p2p_port, peers)?, serve_rpc(node, urgent, jwt, http_port)? }
+    }
+}
+
+/// How many states to keep, or `None` for all of them.
+priv fn kept_states(n: u64) -> Option<u64> fails { Problem } {
+    if n == 0 { return .None }
+    if n < 128 { fail Problem { text: "--keep-states must be 0 or at least 128, which reorgs may need" } }
+    .Some(n)
+}
+
+priv struct Enode { key: beth.crypto.PublicKey, addr: std.sys.SocketAddr }
+
+priv fn parse_enode(s: str) -> Enode fails { Problem } {
+    let bad = Problem { text: "--peer must look like enode://<128 hex digits>@<ip>:<port>" }
+    if !s.starts_with("enode://") || s.len() < 138 || s.byte(136) != '@' { fail bad }
+    let raw = std.enc.hex_decode_vec(s[8..136]) catch { _ => fail bad }
+    let k: [u8; 64] = [0; 64]
+    for i in 0..64 { k[i] = raw[i] }
+    let end = s.find("?") ?? s.len()
+    Enode { key: beth.crypto.PublicKey { bytes: k }, addr: std.sys.SocketAddr.parse(s[137..end]) catch { _ => fail bad } }
+}
+
+priv fn run_sync(a: SyncArgs) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Problem, beth.db.Error, beth.net.Error } {
+    let bytes = load_genesis(a.genesis)?
+    let g = parse_genesis(bytes)?
+    let peer = parse_enode(a.peer)?
+    let keep = kept_states(a.keep_states)?
+    let dir = chain_dir(a.datadir)?
+    let secret = secret_file(std.path.join(a.datadir, "nodekey"), true)?
+    let key = hash_key()?
+    let head: Option<beth.primitives.B256> = if a.head.is_empty() { .None } else {
+        .Some(beth.primitives.b256_from_hex(a.head) catch { _ => fail Problem { text: "--head must be a block hash" } })
+    }
+    let e = entropy()?
+    let id = beth.net.Identity { secret, client: beth.rpc.VERSION.clone(), config: g.config.clone() }
+    let fd = open_socket(peer.addr) catch { err => fail io(err) }
+    defer { std.sys.Net.close(move fd) ?? () }
+    provide { beth.db.disk.Disk(dir), Tcp(fd, std.u64.MAX) } {
+        let _ = open_chain(bytes, g, key)?
+        let p = beth.net.dial(id, peer.key, e) catch { why => fail Problem { text: "cannot open a session with the peer: $why" } }
+        say("connected to ${p.client} (eth/${p.version})")
+        if head is .None { say("taking the peer's word for which chain to follow; name a block with --head to choose") }
+        let ended = if head is .Some(h) { beth.net.sync_to(mut p, h, g.config, key, keep)? } else { beth.net.sync(mut p, g.config, key, keep)? }
+        match ended {
+            .UpToDate(n) => say("imported $n blocks")
+            .BadBlock { number, why } => fail Problem { text: "block $number from the peer is not valid: $why" }
+            .Unreachable => fail Problem { text: "the peer does not have block ${a.head}, or its chain starts at another genesis" }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let command = if args.is_empty() { "" } else { args[0].clone() }
+        let rest: Vec<str> = if args.is_empty() { [] } else { args.slice(1, args.len()) }
+        try {
+            match command {
+                "init" => run_init(cli.parse<Where>(rest)?)?
+                "node" => run_node(cli.parse<NodeArgs>(rest)?)?
+                "sync" => run_sync(cli.parse<SyncArgs>(rest)?)?
+                "version" => say(beth.rpc.VERSION)
+                _ => {
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 2
+                }
+            }
+            0
+        } catch {
+            Problem { text } => stop(text)
+            std.sys.IoError { path, kind } => stop("$path: $kind")
+            cli.Usage { message, code, .. } => {
+                if code == 0 { say(message) } else { std.sys.Stdio.eprintln(message) }
+                code
+            }
+            beth.db.Error.Backend(why) => stop_store(.Backend(why))
+            beth.db.Error.Missing(what) => stop_store(.Missing(what))
+            beth.db.Error.Corrupt(what) => stop_store(.Corrupt(what))
+            _ => {
+                std.sys.Stdio.eprintln("beth: the connection to the peer failed")
+                1
+            }
+        }
+    }
+}

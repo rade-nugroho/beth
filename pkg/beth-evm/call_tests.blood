@@ -1,0 +1,48 @@
+namespace beth.evm
+
+priv fn call_env(fork: beth.primitives.Fork) -> BlockEnv {
+    BlockEnv {
+        fork, chain_id: 1, number: 1, timestamp: 1, beneficiary: beth.primitives.Address.ZERO, gas_limit: 30_000_000
+        base_fee: uint.U256.ZERO, prev_randao: beth.primitives.B256.ZERO, blob_base_fee: uint.U256.ONE
+        blobs: beth.primitives.BlobParams.PRAGUE, ancestors: []
+    }
+}
+
+/// Calls `to` with no gas and 200,000 bytes of input until gas runs out; returns the bytes allocated.
+priv fn heap_of_calls(to: u8, fork: beth.primitives.Fork) -> u64 needs { beth.db.Store } fails { beth.db.Error } {
+    // MSTORE8 grows memory once, and the JUMPDEST at 7 starts the loop.
+    let code: Vec<u8> = [0x60, 0x00, 0x62, 0x03, 0x0d, 0x40, 0x53, 0x5b]
+    code.push_bytes([0x5f, 0x5f, 0x62, 0x03, 0x0d, 0x40, 0x5f, 0x5f, 0x60, to, 0x5f, 0xf1, 0x50, 0x60, 0x07, 0x56])
+    let m = Machine.new(beth.trie.EMPTY_ROOT, std.crypto.SipKey.from_bytes([1; 16]))
+    let before = std.perf.heap_bytes()
+    let out = m.simulate(call_env(fork), beth.primitives.Address.ZERO, .None, uint.U256.ZERO, code, 3_000_000, uint.U256.ZERO)?
+    assert out.status is .Halted(.OutOfGas)
+    std.perf.heap_bytes() - before
+}
+
+// Input costs gas only when it first grows memory, so copying it on every call would be free work.
+test "calls do not copy their input" {
+    provide { beth.db.Store.Memory } {
+        for fork in [beth.primitives.Fork.Osaka, beth.primitives.Fork.Amsterdam] {
+            // An empty account, a precompile that fails for lack of gas.
+            for to in [0x99u8, 0x02u8] { assert heap_of_calls(to, fork)? < 5_000_000 }
+        }
+    }
+}
+
+test "a call reads its input from the caller, however the output overlaps it" {
+    provide { beth.db.Store.Memory } {
+        for fork in [beth.primitives.Fork.Osaka, beth.primitives.Fork.Amsterdam] {
+            let m = Machine.new(beth.trie.EMPTY_ROOT, std.crypto.SipKey.from_bytes([1; 16]))
+            // Returns its 32 bytes of input plus one, then copies input again past the end.
+            m.world.set_code(who(500), [0x5f, 0x35, 0x60, 0x01, 0x01, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3])?
+            // memory[0..32] = 41; CALL(500, in 0..32, out 0..32); return memory[0..32]
+            let code: Vec<u8> = [
+                0x60, 41, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x61, 0x01, 0xf4, 0x5a, 0xf1, 0x50, 0x60, 0x20, 0x5f, 0xf3,
+            ]
+            m.world.set_code(who(501), code)?
+            let out = m.simulate(call_env(fork), who(1), .Some(who(501)), uint.U256.ZERO, [], 1_000_000, uint.U256.ZERO)?
+            assert out.status is .Success && out.output == n(42).to_be_bytes().to_vec()
+        }
+    }
+}

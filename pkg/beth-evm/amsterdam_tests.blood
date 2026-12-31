@@ -1,0 +1,85 @@
+namespace beth.evm
+
+test "stack operands of EIP-8024 decode as its examples say" {
+    // Its reference decoder: 17 to 235, and pairs below the top.
+    assert deep_index(0) == .Some(145) && deep_index(90) == .Some(235)
+    assert deep_index(128) == .Some(17) && deep_index(255) == .Some(144)
+    assert deep_index(91) is .None && deep_index(127) is .None
+    assert deep_pair(82) is .None && deep_pair(127) is .None
+    for b in 0..256 {
+        if deep_pair(b.to_u8()) is .Some(p) { assert p.0 >= 1 && p.0 < p.1 && p.0 + p.1 <= 30 }
+    }
+}
+
+test "state gas returns to where it came from" {
+    let gas: u64 = 1000
+    let s = StateGas { left: 300, base: 300 }
+    assert charge_state(mut gas, mut s, 500) && gas == 800 && s.left == 0 && s.spilled == 200
+    assert !charge_state(mut gas, mut s, 801) && gas == 800
+    credit_state(mut gas, mut s, 250)
+    assert gas == 1000 && s.left == 50 && s.spilled == 0
+    assert charge_state(mut gas, mut s, 100) && gas == 950
+    restore_state(mut gas, mut s)
+    assert gas == 1000 && s.left == 300 && s.spilled == 0
+}
+
+priv fn amsterdam_rules() -> beth.primitives.ChainConfig {
+    let c = chain_rules()
+    c.prague = .Some(0)
+    c.osaka = .Some(0)
+    c.amsterdam = .Some(0)
+    c
+}
+
+/// A stored genesis that funds the account of secret 9 and holds the four contracts every block calls
+/// at its end, each with code that returns nothing.
+priv fn begin_amsterdam() -> beth.primitives.B256 needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error, beth.crypto.KeyError } {
+    let w = World.new(beth.trie.EMPTY_ROOT, CHAIN_KEY)
+    w.set_balance(beth.crypto.public_key(n(9))?.address(), uint.U256.ONE.shl(80))?
+    for a in [WITHDRAWAL_REQUESTS, CONSOLIDATION_REQUESTS, BUILDER_DEPOSITS, BUILDER_EXITS] {
+        w.set_code(a, [0])?
+        w.set_nonce(a, 1)?
+    }
+    let _ = w.finish_tx()
+    let none = beth.trie.EMPTY_ROOT
+    store_genesis(beth.primitives.Header {
+        parent_hash: beth.primitives.B256.ZERO, ommers_hash: EMPTY_OMMERS, beneficiary: who(0), state_root: w.commit()?
+        transactions_root: none, receipts_root: none, bloom: Vec.filled(256, 0), difficulty: uint.U256.ZERO, number: 0
+        gas_limit: 30_000_000, gas_used: 0, timestamp: 0, extra_data: [], prev_randao: beth.primitives.B256.ZERO, nonce: [0; 8]
+        base_fee: n(1000), withdrawals_root: .Some(none), blob_gas_used: .Some(0), excess_blob_gas: .Some(0)
+        parent_beacon_root: .Some(beth.primitives.B256.ZERO), requests_hash: .Some(requests_hash([]))
+        access_list_hash: .Some(beth.primitives.keccak(b"\xc0")), slot: .Some(0)
+    })?
+}
+
+test "an Amsterdam block builds and imports, and another access list is refused" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let g = begin_amsterdam()?
+        let a = Attributes {
+            timestamp: 12, prev_randao: beth.primitives.B256.ZERO, beneficiary: who(1077), withdrawals: .Some([])
+            parent_beacon_root: .Some(beth.primitives.B256.ZERO), slot: .Some(1)
+        }
+        // The first makes an account and can pay for it; the second cannot and fails, but is included.
+        let txs: Vec<(beth.primitives.Transaction, beth.primitives.Address)> = [pay(0, 1001, 21000 + NEW_ACCOUNT)?, pay(1, 1002, 21000)?, pay(2, 1001, 21000)?]
+        let .Ok(b) = build_block(g, a, txs, amsterdam_rules(), 30_000_000, CHAIN_KEY, mut Recent.new())? else { fail beth.db.Error.Missing(.Block) }
+        let h = b.block.header
+        assert b.block.transactions.len() == 3
+        // Three times 21000 of execution against one new account's worth of state.
+        assert h.gas_used == NEW_ACCOUNT && h.slot == .Some(1)
+        assert beth.rlp.is_access_list(b.access_list) && h.access_list_hash == .Some(beth.primitives.keccak(b.access_list))
+
+        let bad = b.block.clone()
+        bad.header.access_list_hash = .Some(beth.primitives.B256.ZERO)
+        assert import_block(bad, Known {}, amsterdam_rules(), CHAIN_KEY, mut Recent.new())? is .Err(.AccessList)
+        let .Ok(hash) = import_block(b.block, Known {}, amsterdam_rules(), CHAIN_KEY, mut Recent.new())? else { fail beth.db.Error.Missing(.Block) }
+        assert access_list(hash)? == .Some(b.access_list)
+
+        let rs = receipts(hash)? ?? []
+        assert rs[0].success && !rs[1].success && rs[2].success
+        assert rs[2].cumulative_gas == 3 * 21000 + NEW_ACCOUNT
+        assert rs[0].logs.len() == 1 && rs[0].logs[0].address == SYSTEM && rs[0].logs[0].topics[2] == beth.primitives.B256.from_word(who(1001).to_word())
+        assert rs[1].logs.is_empty()
+        let w = World.new(h.state_root, CHAIN_KEY)
+        assert w.balance(who(1001))? == n(2) && w.balance(who(1002))?.is_zero()
+    }
+}

@@ -1,0 +1,278 @@
+namespace beth.net
+
+// RLPx: the encrypted, authenticated transport under devp2p. Nothing here does I/O or draws
+// randomness; callers pass both in.
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The peer closed the connection or stopped answering.
+    Closed
+    /// A handshake or frame failed authentication.
+    BadMac
+    BadKey
+    Malformed
+    TooLarge
+    /// The peer disconnected with this devp2p reason code.
+    Disconnected(u64)
+    /// The peer's capabilities, network, genesis or forks do not match ours.
+    Incompatible
+    /// This node's own chain could not be read.
+    Store(beth.db.Error)
+}
+
+priv fn from_rlp(_e: beth.rlp.Error) -> Error { .Malformed }
+
+/// Fresh secret bytes for one handshake. Never reuse one.
+@derive(Copy)
+pub struct Entropy { pub ephemeral: [u8; 32], pub ecies: [u8; 32], pub nonce: [u8; 32], pub iv: [u8; 16] }
+
+@derive(Copy)
+priv struct EciesKeys { enc: [u8; 16], mac: [u8; 32] }
+
+/// NIST SP 800-56 concatenation KDF, one SHA-256 block.
+priv fn ecies_keys(shared: beth.primitives.B256) -> EciesKeys {
+    let b: Vec<u8> = [0, 0, 0, 1]
+    b.push_bytes(shared.bytes)
+    let k = std.crypto.sha256(b)
+    let enc: [u8; 16] = [0; 16]
+    for i in 0..16 { enc[i] = k[i] }
+    EciesKeys { enc, mac: std.crypto.sha256(k[16..32]) }
+}
+
+priv fn scalar_of(b: [u8; 32]) -> uint.U256 { uint.U256.from_be_bytes(b) }
+
+priv const ECIES_OVERHEAD: u64 = 65 + 16 + 32
+
+priv fn ecies_seal(to: beth.crypto.PublicKey, plain: [u8], aad: [u8], secret: [u8; 32], iv: [u8; 16]) -> Vec<u8> fails { beth.crypto.KeyError } {
+    let keys = ecies_keys(beth.crypto.ecdh(scalar_of(secret), to)?)
+    let body: Vec<u8> = plain.to_vec()
+    let ctr = Ctr.new(keys.enc, iv)
+    ctr.apply(mut body)
+    let out: Vec<u8> = [4]
+    out.push_bytes(beth.crypto.public_key(scalar_of(secret))?.bytes)
+    out.push_bytes(iv)
+    out.push_bytes(body)
+    let tagged: Vec<u8> = out.view_of()[65..].to_vec()
+    tagged.push_bytes(aad)
+    out.push_bytes(std.crypto.hmac_sha256(keys.mac, tagged))
+    out
+}
+
+priv fn key_from(b: [u8]) -> beth.crypto.PublicKey requires b.len() == 64 {
+    let k: [u8; 64] = [0; 64]
+    for i in 0..64 { k[i] = b[i] }
+    beth.crypto.PublicKey { bytes: k }
+}
+
+priv fn ecies_open(secret: uint.U256, sealed: [u8], aad: [u8]) -> Vec<u8> fails { Error } {
+    if sealed.len() < ECIES_OVERHEAD || sealed[0] != 4 { fail .Malformed }
+    let shared = beth.crypto.ecdh(secret, key_from(sealed[1..65])) catch { _ => fail .BadKey }
+    let keys = ecies_keys(shared)
+    let end = sealed.len() - 32
+    let tagged: Vec<u8> = sealed[65..end].to_vec()
+    tagged.push_bytes(aad)
+    if !std.crypto.ct_eq(std.crypto.hmac_sha256(keys.mac, tagged), sealed[end..]) { fail .BadMac }
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16 { iv[i] = sealed[65 + i] }
+    let body: Vec<u8> = sealed[81..end].to_vec()
+    let ctr = Ctr.new(keys.enc, iv)
+    ctr.apply(mut body)
+    body
+}
+
+/// Seals an EIP-8 handshake message behind its two-byte size, which is also authenticated.
+priv fn seal_handshake(to: beth.crypto.PublicKey, move body: Vec<u8>, e: Entropy) -> Vec<u8> fails { beth.crypto.KeyError } {
+    // EIP-8 asks for at least 100 random bytes of padding; a hash of secret input serves.
+    let pad: Vec<u8> = e.ecies.to_vec()
+    for _ in 0..4 {
+        pad = std.crypto.sha256(pad).to_vec()
+        body.push_bytes(pad)
+    }
+    let size: Vec<u8> = []
+    size.push_u16_be((body.len() + ECIES_OVERHEAD).to_u16())
+    let out = size.clone()
+    out.push_bytes(ecies_seal(to, body, size, e.ecies, e.iv)?)
+    out
+}
+
+/// Both directions' keys once a handshake is done.
+pub struct Session {
+    priv out: Ctr
+    priv input: Ctr
+    priv mac_key: Aes
+    priv egress: std.crypto.Keccak256
+    priv ingress: std.crypto.Keccak256
+}
+
+priv fn xor32(a: [u8; 32], b: [u8]) -> [u8; 32] requires b.len() == 32 {
+    let r = a
+    for i in 0..32 { r[i] ^= b[i] }
+    r
+}
+
+priv fn hash2(a: [u8], b: [u8]) -> [u8; 32] {
+    let v: Vec<u8> = a.to_vec()
+    v.push_bytes(b)
+    std.crypto.keccak256(v)
+}
+
+/// `mine` and `theirs` are the handshake packets as sent, size prefix included.
+priv fn new_session(shared: beth.primitives.B256, initiator: bool, my_nonce: [u8], their_nonce: [u8], mine: [u8], theirs: [u8]) -> Session
+    requires my_nonce.len() == 32 && their_nonce.len() == 32
+{
+    let both = if initiator { hash2(their_nonce, my_nonce) } else { hash2(my_nonce, their_nonce) }
+    let aes = hash2(shared.bytes, hash2(shared.bytes, both))
+    let mac = hash2(shared.bytes, aes)
+    let egress = std.crypto.Keccak256.new()
+    egress.update(xor32(mac, their_nonce))
+    egress.update(mine)
+    let ingress = std.crypto.Keccak256.new()
+    ingress.update(xor32(mac, my_nonce))
+    ingress.update(theirs)
+    Session { out: Ctr.new(aes, [0; 16]), input: Ctr.new(aes, [0; 16]), mac_key: Aes.new(mac), egress, ingress }
+}
+
+/// The initiator's first packet.
+pub fn make_auth(secret: uint.U256, remote: beth.crypto.PublicKey, e: Entropy) -> Vec<u8> fails { beth.crypto.KeyError } {
+    let token = beth.crypto.ecdh(secret, remote)?
+    let sig = beth.crypto.sign(beth.primitives.B256 { bytes: xor32(token.bytes, e.nonce) }, scalar_of(e.ephemeral))?
+    let packed: Vec<u8> = sig.r.to_be_bytes().to_vec()
+    packed.push_bytes(sig.s.to_be_bytes())
+    packed.push(sig.y_parity)
+    let body: Vec<u8> = []
+    beth.rlp.put_bytes(mut body, packed)
+    beth.rlp.put_bytes(mut body, beth.crypto.public_key(secret)?.bytes)
+    beth.rlp.put_bytes(mut body, e.nonce)
+    beth.rlp.put_u64(mut body, 4)
+    beth.rlp.wrap_list(mut body, 0)
+    seal_handshake(remote, body, e)?
+}
+
+/// What the responder learns from an auth packet.
+pub struct Auth { pub remote: beth.crypto.PublicKey, priv ephemeral: beth.crypto.PublicKey, priv nonce: [u8; 32] }
+
+priv fn fixed32(b: [u8]) -> [u8; 32] fails { Error } {
+    if b.len() != 32 { fail .Malformed }
+    beth.primitives.B256.from_slice(b).bytes
+}
+
+pub fn read_auth(secret: uint.U256, packet: [u8]) -> Auth fails { Error } {
+    if packet.len() < 2 { fail .Malformed }
+    let plain = ecies_open(secret, packet[2..], packet[0..2])?
+    let (sig, remote, nonce) = try {
+        let top = beth.rlp.Reader.new(plain)
+        let r = top.list()?
+        // Later versions may append fields, and padding follows the list.
+        (r.bytes()?.to_vec(), r.bytes()?.to_vec(), r.bytes()?.to_vec())
+    } catch { e => fail from_rlp(e) }
+    if sig.len() != 65 || remote.len() != 64 { fail .Malformed }
+    let key = key_from(remote)
+    let n = fixed32(nonce)?
+    let token = beth.crypto.ecdh(secret, key) catch { _ => fail .BadKey }
+    let s = beth.crypto.Signature {
+        r: uint.U256.from_be_slice(sig.view_of()[0..32]) ?? uint.U256.ZERO, s: uint.U256.from_be_slice(sig.view_of()[32..64]) ?? uint.U256.ZERO, y_parity: sig[64]
+    }
+    let .Some(ephemeral) = beth.crypto.recover(beth.primitives.B256 { bytes: xor32(token.bytes, n) }, s) else { fail .BadKey }
+    Auth { remote: key, ephemeral, nonce: n }
+}
+
+/// The responder's answer and its finished session.
+pub fn make_ack(auth: Auth, auth_packet: [u8], e: Entropy) -> (Vec<u8>, Session) fails { beth.crypto.KeyError } {
+    let body: Vec<u8> = []
+    beth.rlp.put_bytes(mut body, beth.crypto.public_key(scalar_of(e.ephemeral))?.bytes)
+    beth.rlp.put_bytes(mut body, e.nonce)
+    beth.rlp.put_u64(mut body, 4)
+    beth.rlp.wrap_list(mut body, 0)
+    let packet = seal_handshake(auth.remote, body, e)?
+    let shared = beth.crypto.ecdh(scalar_of(e.ephemeral), auth.ephemeral)?
+    let s = new_session(shared, false, e.nonce, auth.nonce, packet, auth_packet)
+    (packet, s)
+}
+
+/// The initiator's session, from the responder's answer.
+pub fn read_ack(secret: uint.U256, packet: [u8], auth_packet: [u8], e: Entropy) -> Session fails { Error } {
+    if packet.len() < 2 { fail .Malformed }
+    let plain = ecies_open(secret, packet[2..], packet[0..2])?
+    let (ephemeral, nonce) = try {
+        let top = beth.rlp.Reader.new(plain)
+        let r = top.list()?
+        (r.bytes()?.to_vec(), r.bytes()?.to_vec())
+    } catch { err => fail from_rlp(err) }
+    if ephemeral.len() != 64 { fail .Malformed }
+    let shared = beth.crypto.ecdh(scalar_of(e.ephemeral), key_from(ephemeral)) catch { _ => fail .BadKey }
+    new_session(shared, true, e.nonce, fixed32(nonce)?, auth_packet, packet)
+}
+
+// ---- frames ----
+
+priv fn digest16(h: std.crypto.Keccak256) -> [u8; 16] {
+    let d: [u8; 32] = [0; 32]
+    h.finish_into(mut d)
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = d[i] }
+    out
+}
+
+/// Mixes 16 bytes into a running MAC and returns the new tag.
+priv fn mac_step(mut h: std.crypto.Keccak256, key: Aes, with: [u8; 16]) -> [u8; 16] {
+    let seed = key.encrypt(digest16(h))
+    for i in 0..16 { seed[i] ^= with[i] }
+    h.update(seed)
+    digest16(h)
+}
+
+priv fn first16(b: [u8]) -> [u8; 16] requires b.len() >= 16 {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = b[i] }
+    out
+}
+
+/// Largest message devp2p allows.
+pub const MAX_MESSAGE: u64 = 16 * 1024 * 1024
+pub const HEADER_LEN: u64 = 32
+
+/// Encrypts one frame holding a message id and its data.
+pub fn Session.seal(mut s: Session, id: u64, data: [u8]) -> Vec<u8> fails { Error } {
+    let body: Vec<u8> = []
+    beth.rlp.put_u64(mut body, id)
+    body.push_bytes(data)
+    let size = body.len()
+    if size > 0xff_ffff { fail .TooLarge }
+    let head: Vec<u8> = [(size >> 16).to_u8(), (size >> 8).to_u8(), size.to_u8(), 0xc2, 0x80, 0x80]
+    head.resize_u8(16, 0)
+    s.out.apply(mut head)
+    let out = head.clone()
+    out.push_bytes(mac_step(mut s.egress, s.mac_key, first16(head)))
+    body.resize_u8((size + 15) / 16 * 16, 0)
+    s.out.apply(mut body)
+    s.egress.update(body)
+    let tag = mac_step(mut s.egress, s.mac_key, digest16(s.egress))
+    out.push_bytes(body)
+    out.push_bytes(tag)
+    out
+}
+
+/// Checks a frame's 32-byte header and returns the message size it announces.
+pub fn Session.open_header(mut s: Session, b: [u8]) -> u64 fails { Error } {
+    if b.len() != HEADER_LEN { fail .Malformed }
+    if !std.crypto.ct_eq(mac_step(mut s.ingress, s.mac_key, first16(b)), b[16..32]) { fail .BadMac }
+    let head: Vec<u8> = b[0..16].to_vec()
+    s.input.apply(mut head)
+    head[0].to_u64() << 16 | head[1].to_u64() << 8 | head[2].to_u64()
+}
+
+/// Bytes that follow a header announcing `size`.
+pub fn body_len(size: u64) -> u64 { (size + 15) / 16 * 16 + 16 }
+
+/// Decrypts what follows the header into a message id and its data.
+pub fn Session.open_body(mut s: Session, b: [u8], size: u64) -> (u64, Vec<u8>) fails { Error } {
+    if b.len() != body_len(size) || size == 0 { fail .Malformed }
+    let end = b.len() - 16
+    s.ingress.update(b[0..end])
+    if !std.crypto.ct_eq(mac_step(mut s.ingress, s.mac_key, digest16(s.ingress)), b[end..]) { fail .BadMac }
+    let body: Vec<u8> = b[0..end].to_vec()
+    s.input.apply(mut body)
+    if body[0] == 0x80 { return (0, body.view_of()[1..size].to_vec()) }
+    if body[0] >= 0x80 { fail .Malformed }
+    (body[0].to_u64(), body.view_of()[1..size].to_vec())
+}

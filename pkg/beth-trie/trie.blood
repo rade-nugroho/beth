@@ -1,0 +1,556 @@
+namespace beth.trie
+
+/// Nodes refer to each other by index into `Trie.nodes`; index 0 is always the empty node.
+priv enum Node {
+    Empty
+    /// Stored under this hash but not read yet.
+    Hashed { hash: beth.primitives.B256 }
+    Leaf { path: Vec<u8>, value: Vec<u8> }
+    Extension { path: Vec<u8>, child: u32 }
+    Branch { kids: [u32; 16], value: Vec<u8> }
+}
+
+/// A trie over a `beth.db.Store`, reading nodes only when a path needs them.
+/// Paths are nibbles, one per byte.
+///
+/// A node is stored under its place in its trie and its hash, not its hash alone. Two places never
+/// share a stored node, so a node can be deleted once no state worth keeping has it at its place.
+pub struct Trie {
+    /// Hashed address of the account whose storage this is, or `None` for the state trie.
+    priv owner: Option<beth.primitives.B256>
+    priv nodes: Vec<Node>
+    /// Hash of each node as stored, or `None` once it or anything below it changed.
+    priv clean: Vec<Option<beth.primitives.B256>>
+    priv root: u32
+    /// Keys of stored nodes that changes since the last `seal` took out of the trie.
+    priv stale: Vec<Vec<u8>>
+    /// The value of `epoch` when each node was made, or when the node it was read through was.
+    priv born: Vec<u32>
+    /// Goes up at each `reopen`. Older nodes also belong to earlier roots, so changing one makes a copy.
+    priv epoch: u32
+}
+
+/// A node ready to store under `key`.
+pub struct Encoded { pub key: Vec<u8>, pub hash: beth.primitives.B256, pub rlp: Vec<u8> }
+
+/// Hash of the RLP empty string.
+pub const EMPTY_ROOT: beth.primitives.B256 = beth.primitives.B256 { bytes: [
+    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e,
+    0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
+] }
+
+pub fn Trie.empty() -> Trie { Trie { owner: .None, nodes: [Node.Empty], clean: [.None], root: 0, stale: [], born: [0], epoch: 0 } }
+
+pub fn Trie.at_root(root: beth.primitives.B256) -> Trie {
+    let t = Trie.empty()
+    if root != EMPTY_ROOT { t.root = push_hashed(mut t, root, 0) }
+    t
+}
+
+/// The storage of the account whose address hashes to `owner`.
+pub fn Trie.storage_at(owner: beth.primitives.B256, root: beth.primitives.B256) -> Trie {
+    let t = Trie.at_root(root)
+    t.owner = .Some(owner)
+    t
+}
+
+/// Where the node with this hash is stored when it sits at `path`.
+priv fn node_key(owner: Option<beth.primitives.B256>, path: [u8], hash: beth.primitives.B256) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity(97)
+    if owner is .Some(o) {
+        k.push(1)
+        k.push_bytes(o.bytes)
+    } else {
+        k.push(0)
+    }
+    k.push_bytes(path)
+    k.push_bytes(hash.bytes)
+    k
+}
+
+/// Where the root node of a state is stored.
+pub fn state_root_key(root: beth.primitives.B256) -> Vec<u8> { node_key(.None, [], root) }
+
+/// Hands over the keys of stored nodes that are no longer in the trie, among them some that `seal`
+/// may have written back unchanged.
+pub fn Trie.take_stale(mut t: Trie) -> Vec<Vec<u8>> { std.mem.take(mut t.stale) }
+
+/// The root's place among the nodes, for `reopen`. Only for a trie `seal` has just hashed.
+pub fn Trie.mark(t: Trie) -> u32 { t.root }
+
+/// Goes back to a root this trie had when `mark` returned `root`. Later roots stay reachable too.
+pub fn Trie.reopen(mut t: Trie, root: u32) requires root.to_u64() < t.nodes.len() {
+    t.root = root
+    t.epoch += 1
+    t.stale.clear()
+}
+
+/// Nodes held in memory, whichever root they belong to.
+pub fn Trie.size(t: Trie) -> u64 { t.nodes.len() }
+
+priv fn push(mut t: Trie, move n: Node) -> u32 {
+    let epoch = t.epoch
+    push_born(mut t, n, epoch)
+}
+
+priv fn push_born(mut t: Trie, move n: Node, epoch: u32) -> u32 {
+    t.nodes.push(n)
+    t.clean.push(.None)
+    t.born.push(epoch)
+    (t.nodes.len() - 1).to_u32()
+}
+
+priv fn push_hashed(mut t: Trie, hash: beth.primitives.B256, epoch: u32) -> u32 {
+    let id = push_born(mut t, .Hashed(hash), epoch)
+    t.clean[id.to_u64()] = .Some(hash)
+    id
+}
+
+pub fn to_nibbles(key: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(key.len() * 2)
+    for b in key {
+        out.push(b >> 4)
+        out.push(b & 15)
+    }
+    out
+}
+
+priv fn common_prefix(a: [u8], b: [u8]) -> u64 { std.bytes.common_prefix_len(a, b) }
+
+// ---- reading stored nodes ----
+
+/// Replaces a `Hashed` node by the one it names, which is stored as the one at `path`.
+priv fn load(mut t: Trie, id: u32, path: [u8]) needs { beth.db.Store } fails { beth.db.Error } {
+    let i = id.to_u64()
+    let hash = if t.nodes[i] is .Hashed(h) { h } else { return }
+    let found = beth.db.Store.get(.Node, node_key(t.owner, path, hash))?
+    let .Some(b) = found else { fail .Missing(.Node) }
+    if b.len() < 8 { fail .Corrupt(.Node) }
+    let rlp = b.view_of()[0..b.len() - 8]
+    let node = decode(mut t, rlp, t.born[i]) catch { _ => fail .Corrupt(.Node) }
+    t.nodes[i] = node
+}
+
+priv fn decode(mut t: Trie, rlp: [u8], epoch: u32) -> Node fails { beth.rlp.Error } {
+    let outer = beth.rlp.Reader.new(rlp)
+    let items = outer.list()?
+    let count: u64 = 0
+    let probe = items
+    while !probe.is_done() {
+        let _ = probe.raw()?
+        count += 1
+    }
+    if count == 17 {
+        let kids: [u32; 16] = [0; 16]
+        for i in 0..16 { kids[i] = decode_child(mut t, items.raw()?, epoch)? }
+        return .Branch { kids, value: items.bytes()?.to_vec() }
+    }
+    if count != 2 { fail .WrongLength }
+    let packed = items.bytes()?
+    if packed.is_empty() { fail .WrongLength }
+    let flag = packed[0] >> 4
+    let all = to_nibbles(packed)
+    let path: Vec<u8> = all[if flag & 1 == 1 { 1 } else { 2 }..].to_vec()
+    if flag & 2 == 2 { return .Leaf { path, value: items.bytes()?.to_vec() } }
+    .Extension { path, child: decode_child(mut t, items.raw()?, epoch)? }
+}
+
+/// A child is a hash, an empty string, or a short node embedded whole.
+priv fn decode_child(mut t: Trie, raw: [u8], epoch: u32) -> u32 fails { beth.rlp.Error } {
+    let r = beth.rlp.Reader.new(raw)
+    if r.is_list()? {
+        let node = decode(mut t, raw, epoch)?
+        return push_born(mut t, node, epoch)
+    }
+    let b = r.bytes()?
+    if b.is_empty() { return 0 }
+    if b.len() != 32 { fail .WrongLength }
+    push_hashed(mut t, beth.primitives.B256.from_slice(b), epoch)
+}
+
+pub fn Trie.get(mut t: Trie, key: [u8]) -> Option<Vec<u8>> needs { beth.db.Store } fails { beth.db.Error } {
+    let path = to_nibbles(key)
+    let id = t.root
+    let at: u64 = 0
+    while true {
+        load(mut t, id, path.view_of()[0..at])?
+        match t.nodes[id.to_u64()] {
+            .Empty | .Hashed(_) => return .None
+            .Leaf { path: p, value } => {
+                let rest: [u8] = path.view_of()[at..]
+                return if std.slice.eq(p.view_of(), rest) { .Some(value.clone()) } else { .None }
+            }
+            .Extension { path: p, child } => {
+                if common_prefix(p, path.view_of()[at..]) != p.len() { return .None }
+                at += p.len()
+                id = child
+            }
+            .Branch { kids, value } => {
+                if at == path.len() { return if value.is_empty() { .None } else { .Some(value.clone()) } }
+                id = kids[path[at].to_u64()]
+                at += 1
+            }
+        }
+    }
+    .None
+}
+
+// ---- changing ----
+
+/// Takes a node out of its place at `path` to change it.
+priv fn take(mut t: Trie, id: u32, path: [u8]) -> Node {
+    if t.clean[id.to_u64()] is .Some(h) { t.stale.push(node_key(t.owner, path, h)) }
+    if t.born[id.to_u64()] != t.epoch { t.nodes[id.to_u64()].clone() } else { std.mem.replace(mut t.nodes[id.to_u64()], .Empty) }
+}
+
+priv fn put_back(mut t: Trie, id: u32, move n: Node) -> u32 {
+    if t.born[id.to_u64()] != t.epoch { return push(mut t, n) }
+    t.nodes[id.to_u64()] = n
+    t.clean[id.to_u64()] = .None
+    id
+}
+
+/// Sets `key` to a non-empty `value`; an empty one removes the key.
+pub fn Trie.insert(mut t: Trie, key: [u8], value: [u8]) needs { beth.db.Store } fails { beth.db.Error } {
+    if value.is_empty() {
+        t.remove(key)?
+        return
+    }
+    let path = to_nibbles(key)
+    let root = insert_at(mut t, t.root, path, 0, value)?
+    t.root = root
+}
+
+/// Sets `full` below node `id`, which sits `at` nibbles into it.
+priv fn insert_at(mut t: Trie, id: u32, full: [u8], at: u64, value: [u8]) -> u32 needs { beth.db.Store } fails { beth.db.Error } {
+    let key = full[at..]
+    if id == 0 { return push(mut t, .Leaf { path: key.to_vec(), value: value.to_vec() }) }
+    load(mut t, id, full[0..at])?
+    match move take(mut t, id, full[0..at]) {
+        .Empty | .Hashed(_) => push(mut t, .Leaf { path: key.to_vec(), value: value.to_vec() })
+        .Leaf { path, value: old } => {
+            let n = common_prefix(path, key)
+            if n == path.len() && n == key.len() { return put_back(mut t, id, .Leaf { path, value: value.to_vec() }) }
+            let kids: [u32; 16] = [0; 16]
+            let here: Vec<u8> = []
+            if n == path.len() {
+                here = old
+            } else {
+                kids[path[n].to_u64()] = push(mut t, .Leaf { path: path[n + 1..].to_vec(), value: old })
+            }
+            split(mut t, id, kids, here, key, n, value)
+        }
+        .Extension { path, child } => {
+            let n = common_prefix(path, key)
+            if n == path.len() {
+                let next = insert_at(mut t, child, full, at + n, value)?
+                return put_back(mut t, id, .Extension { path, child: next })
+            }
+            let kids: [u32; 16] = [0; 16]
+            kids[path[n].to_u64()] = if n + 1 == path.len() { child } else {
+                push(mut t, .Extension { path: path[n + 1..].to_vec(), child })
+            }
+            split(mut t, id, kids, [], key, n, value)
+        }
+        .Branch { kids, value: here } => {
+            if key.is_empty() { return put_back(mut t, id, .Branch { kids, value: value.to_vec() }) }
+            let slot = key[0].to_u64()
+            kids[slot] = insert_at(mut t, kids[slot], full, at + 1, value)?
+            put_back(mut t, id, .Branch { kids, value: here })
+        }
+    }
+}
+
+/// Finishes a split `n` nibbles into `key`: adds the new value to the branch and prefixes it if needed.
+priv fn split(mut t: Trie, id: u32, kids: [u32; 16], move here: Vec<u8>, key: [u8], n: u64, value: [u8]) -> u32 {
+    let all = kids
+    let own = here
+    if n == key.len() {
+        own = value.to_vec()
+    } else {
+        all[key[n].to_u64()] = push(mut t, .Leaf { path: key[n + 1..].to_vec(), value: value.to_vec() })
+    }
+    let branch = put_back(mut t, id, .Branch { kids: all, value: own })
+    if n == 0 { branch } else { push(mut t, .Extension { path: key[0..n].to_vec(), child: branch }) }
+}
+
+pub fn Trie.remove(mut t: Trie, key: [u8]) needs { beth.db.Store } fails { beth.db.Error } {
+    // A miss must leave every node clean.
+    if t.get(key)? is .None { return }
+    let path = to_nibbles(key)
+    let root = remove_at(mut t, t.root, path, 0)?
+    t.root = root
+}
+
+/// Removes `full`, known to be present below node `id`, which sits `at` nibbles into it.
+priv fn remove_at(mut t: Trie, id: u32, full: [u8], at: u64) -> u32 needs { beth.db.Store } fails { beth.db.Error } {
+    let key = full[at..]
+    load(mut t, id, full[0..at])?
+    match move take(mut t, id, full[0..at]) {
+        .Empty | .Hashed(_) | .Leaf { .. } => 0
+        .Extension { path, child } => {
+            let below = at + path.len()
+            let next = remove_at(mut t, child, full, below)?
+            prefix(mut t, path, next, full[0..below])?
+        }
+        .Branch { kids, value } => {
+            let own = value
+            if key.is_empty() {
+                own = []
+            } else {
+                let slot = key[0].to_u64()
+                kids[slot] = remove_at(mut t, kids[slot], full, at + 1)?
+            }
+            let left: u64 = 0
+            let only: u64 = 0
+            for i in 0..16 {
+                if kids[i] != 0 {
+                    left += 1
+                    only = i
+                }
+            }
+            if left == 0 { return if own.is_empty() { 0 } else { put_back(mut t, id, .Leaf { path: [], value: own }) } }
+            if left == 1 && own.is_empty() {
+                let place = full[0..at].to_vec()
+                place.push(only.to_u8())
+                return prefix(mut t, [only.to_u8()], kids[only], place)?
+            }
+            put_back(mut t, id, .Branch { kids, value: own })
+        }
+    }
+}
+
+/// Puts `path` in front of node `id`, which sits at `place`, merging with any path it already has.
+priv fn prefix(mut t: Trie, path: [u8], id: u32, place: [u8]) -> u32 needs { beth.db.Store } fails { beth.db.Error } {
+    if id == 0 { return 0 }
+    load(mut t, id, place)?
+    if t.nodes[id.to_u64()] is .Branch { .. } { return push(mut t, .Extension { path: path.to_vec(), child: id }) }
+    match move take(mut t, id, place) {
+        .Leaf { path: tail, value } => {
+            let whole = path.to_vec()
+            whole.push_bytes(tail)
+            put_back(mut t, id, .Leaf { path: whole, value })
+        }
+        .Extension { path: tail, child } => {
+            let whole = path.to_vec()
+            whole.push_bytes(tail)
+            put_back(mut t, id, .Extension { path: whole, child })
+        }
+        other => put_back(mut t, id, other)
+    }
+}
+
+// ---- hashing ----
+
+/// Appends the hex-prefix encoding of `path` as an RLP string.
+priv fn put_compact(mut out: Vec<u8>, path: [u8], leaf: bool) {
+    let odd = path.len() % 2 == 1
+    let packed: Vec<u8> = Vec.with_capacity(path.len() / 2 + 1)
+    packed.push((if leaf { 0x20 } else { 0 }) + if odd { 0x10 + path[0] } else { 0 })
+    let i: u64 = if odd { 1 } else { 0 }
+    while i < path.len() {
+        packed.push(path[i] << 4 | path[i + 1])
+        i += 2
+    }
+    beth.rlp.put_bytes(mut out, packed)
+}
+
+/// A node hashed for the first time.
+priv struct Hashing { id: u32, node: Encoded }
+
+/// Appends how a parent refers to `id`: its hash, or the node itself when shorter than 32 bytes.
+priv fn put_ref(t: Trie, id: u32, mut path: Vec<u8>, mut out: Vec<u8>, mut done: Vec<Hashing>) {
+    if id == 0 {
+        out.push(0x80)
+        return
+    }
+    if t.clean[id.to_u64()] is .Some(h) {
+        beth.rlp.put_bytes(mut out, h.bytes)
+        return
+    }
+    let rlp = encode(t, id, mut path, mut done)
+    if rlp.len() < 32 {
+        out.push_bytes(rlp)
+        return
+    }
+    let hash = beth.primitives.keccak(rlp)
+    beth.rlp.put_bytes(mut out, hash.bytes)
+    done.push(Hashing { id, node: Encoded { key: node_key(t.owner, path, hash), hash, rlp } })
+}
+
+/// The RLP of the node at `path`, which comes back as it was. Every changed node below it is hashed into `done`; the trie itself stays as it is,
+/// so that separate branches can be encoded at the same time.
+priv fn encode(t: Trie, id: u32, mut path: Vec<u8>, mut done: Vec<Hashing>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match t.nodes[id.to_u64()] {
+        .Empty | .Hashed(_) => {}
+        .Leaf { path: tail, value } => {
+            put_compact(mut out, tail, true)
+            beth.rlp.put_bytes(mut out, value)
+        }
+        .Extension { path: tail, child } => {
+            put_compact(mut out, tail, false)
+            let here = path.len()
+            path.push_bytes(tail)
+            put_ref(t, child, mut path, mut out, mut done)
+            path.truncate(here)
+        }
+        .Branch { kids, value } => {
+            out.reserve(560)
+            for i in 0..16 {
+                path.push(i.to_u8())
+                put_ref(t, kids[i], mut path, mut out, mut done)
+                path.truncate(path.len() - 1)
+            }
+            beth.rlp.put_bytes(mut out, value)
+        }
+    }
+    beth.rlp.wrap_list(mut out, 0)
+    out
+}
+
+priv fn note(mut t: Trie, move done: Vec<Hashing>, mut fresh: Vec<Encoded>) {
+    for d in move done {
+        t.clean[d.id.to_u64()] = .Some(d.node.hash)
+        fresh.push(d.node)
+    }
+}
+
+/// The root hash, with every node that has to be stored for it appended to `fresh`.
+pub fn Trie.seal(mut t: Trie, mut fresh: Vec<Encoded>) -> beth.primitives.B256 {
+    if t.root == 0 { return EMPTY_ROOT }
+    if t.clean[t.root.to_u64()] is .Some(h) { return h }
+    let done: Vec<Hashing> = []
+    let path: Vec<u8> = []
+    let rlp = encode(t, t.root, mut path, mut done)
+    let hash = beth.primitives.keccak(rlp)
+    done.push(Hashing { id: t.root, node: Encoded { key: node_key(t.owner, [], hash), hash, rlp } })
+    note(mut t, done, mut fresh)
+    hash
+}
+
+/// The same with every core at work, for tries with thousands of changes.
+pub fn Trie.seal_wide(mut t: Trie, mut fresh: Vec<Encoded>) -> beth.primitives.B256 needs { std.tasks.Tasks } {
+    let parts = changed_branches(t)
+    let hashed = std.tasks.par_map_dynamic(parts, 1) { part =>
+        let path = part.1.clone()
+        let done: Vec<Hashing> = []
+        let unused: Vec<u8> = []
+        put_ref(t, part.0, mut path, mut unused, mut done)
+        done
+    }
+    for done in move hashed { note(mut t, done, mut fresh) }
+    t.seal(mut fresh)
+}
+
+/// Changed nodes and their paths, none below another, that split the work of hashing into at least 64 parts when
+/// there is that much of it.
+priv fn changed_branches(t: Trie) -> Vec<(u32, Vec<u8>)> {
+    let level: Vec<(u32, Vec<u8>)> = [(t.root, [])]
+    while level.len() < 64 {
+        let next: Vec<(u32, Vec<u8>)> = []
+        for x in level {
+            let id = x.0
+            if t.clean[id.to_u64()] is .Some(_) { continue }
+            match t.nodes[id.to_u64()] {
+                .Branch { kids, .. } => for i in 0..16 {
+                    if kids[i] == 0 || t.clean[kids[i].to_u64()] is .Some(_) { continue }
+                    let path = x.1.clone()
+                    path.push(i.to_u8())
+                    next.push((kids[i], path))
+                }
+                .Extension { path: tail, child } => if t.clean[child.to_u64()] is .None {
+                    let path = x.1.clone()
+                    path.push_bytes(tail)
+                    next.push((child, path))
+                }
+                _ => {}
+            }
+        }
+        if next.is_empty() { break }
+        level = next
+    }
+    level
+}
+
+/// Stores a node written by block `height`.
+pub fn Encoded.store(n: Encoded, height: u64) needs { beth.db.Store } fails { beth.db.Error } {
+    let b = n.rlp.clone()
+    b.push_u64_be(height)
+    beth.db.Store.put(.Node, n.key, b)?
+}
+
+/// The highest block that wrote the node stored under `key`.
+pub fn node_height(key: [u8]) -> Option<u64> needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(b) = beth.db.Store.get(.Node, key)? else { return .None }
+    if b.len() < 8 { fail .Corrupt(.Node) }
+    .Some(std.bytes.load_u64_be(b, b.len() - 8))
+}
+
+/// Stores every changed node and returns the root hash.
+pub fn Trie.commit(mut t: Trie) -> beth.primitives.B256 needs { beth.db.Store } fails { beth.db.Error } {
+    let fresh: Vec<Encoded> = []
+    let root = t.seal(mut fresh)
+    for n in fresh { n.store(0)? }
+    root
+}
+
+/// RLP of each node from the root towards `key`, as `eth_getProof` returns them.
+/// Embedded short nodes are part of their parent and not listed. Call after `commit`.
+pub fn Trie.prove(mut t: Trie, key: [u8]) -> Vec<Vec<u8>> needs { beth.db.Store } fails { beth.db.Error } {
+    let out: Vec<Vec<u8>> = []
+    let path = to_nibbles(key)
+    let id = t.root
+    let at: u64 = 0
+    let unused: Vec<Hashing> = []
+    while id != 0 {
+        let place: Vec<u8> = path.view_of()[0..at].to_vec()
+        load(mut t, id, place)?
+        if t.clean[id.to_u64()] is .Some(_) { out.push(encode(t, id, mut place, mut unused)) }
+        let next: u32 = 0
+        match t.nodes[id.to_u64()] {
+            .Extension { path: p, child } => {
+                if common_prefix(p, path.view_of()[at..]) == p.len() {
+                    at += p.len()
+                    next = child
+                }
+            }
+            .Branch { kids, .. } => {
+                if at < path.len() {
+                    next = kids[path[at].to_u64()]
+                    at += 1
+                }
+            }
+            _ => {}
+        }
+        id = next
+    }
+    out
+}
+
+/// Root of the trie mapping each item's RLP-encoded index to the item: transactions, receipts, withdrawals.
+pub fn ordered_root(items: Vec<Vec<u8>>) -> beth.primitives.B256 {
+    let unused: Vec<Encoded> = []
+    let t = ordered(items)
+    t.seal(mut unused)
+}
+
+/// The same with every core at work.
+pub fn ordered_root_wide(items: Vec<Vec<u8>>) -> beth.primitives.B256 needs { std.tasks.Tasks } {
+    let unused: Vec<Encoded> = []
+    let t = ordered(items)
+    t.seal_wide(mut unused)
+}
+
+priv fn ordered(items: Vec<Vec<u8>>) -> Trie {
+    let t = Trie.empty()
+    // Nothing here is ever `Hashed`, so the empty store is never consulted and no insert can fail.
+    provide { beth.db.Store.Memory } {
+        for i in 0..items.len() {
+            let key: Vec<u8> = []
+            beth.rlp.put_u64(mut key, i)
+            t.insert(key, items[i]) catch { _ => assert false }
+        }
+    }
+    t
+}

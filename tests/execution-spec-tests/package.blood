@@ -1,0 +1,18 @@
+/// `beth.eest`: runs the official Ethereum execution-spec-tests fixtures against Beth.
+/// Fetch them with `fetch.sh`, then `blood run --release beth.eest.main -- PATH...`.
+Package {
+    name: "execution-spec-tests"
+    src: "."
+    entry: "beth.eest.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "beth-primitives" }
+        Dep { name: "beth-rlp" }
+        Dep { name: "beth-crypto" }
+        Dep { name: "beth-db" }
+        Dep { name: "beth-trie" }
+        Dep { name: "beth-evm" }
+        Dep { name: "beth-rpc" }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

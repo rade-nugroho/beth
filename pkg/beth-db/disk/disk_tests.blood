@@ -1,0 +1,58 @@
+namespace beth.db.disk
+
+test "disk meets the same contract and survives reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("beth-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("chain")?
+        std.sys.Fs.make_dir_all(path)?
+        provide { Disk(path) } {
+            assert beth.db.check_store()?
+            beth.db.Store.put(.Meta, b"head", b"42")?
+            beth.db.Store.commit()?
+            beth.db.Store.put(.Meta, b"head", b"43")?
+        }
+        provide { Disk(path) } { assert beth.db.Store.get(.Meta, b"head")? == .Some(b"42") }
+    }
+}
+
+priv fn meta(key: [u8]) -> Option<Vec<u8>> needs { beth.db.Store } fails { beth.db.Error } { beth.db.Store.get(.Meta, key)? }
+
+test "a commit is all or nothing, removals included" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("beth-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("chain")?
+        std.sys.Fs.make_dir_all(path)?
+        provide { Disk(path) } {
+            beth.db.Store.put(.Meta, b"old", b"1")?
+            beth.db.Store.put(.Meta, b"kept", b"")?
+            beth.db.Store.commit()?
+            beth.db.Store.remove(.Meta, b"old")?
+            beth.db.Store.put(.Meta, b"new", b"2")?
+            assert meta(b"old")? is .None && meta(b"new")? == .Some(b"2")
+        }
+        provide { Disk(path) } {
+            assert meta(b"old")? == .Some(b"1") && meta(b"new")? is .None && meta(b"kept")? == .Some([])
+            beth.db.Store.remove(.Meta, b"old")?
+            beth.db.Store.put(.Meta, b"new", b"2")?
+            beth.db.Store.commit()?
+            // Nothing pending is not an error.
+            beth.db.Store.commit()?
+        }
+        provide { Disk(path) } { assert meta(b"old")? is .None && meta(b"new")? == .Some(b"2") }
+    }
+}
+
+test "a directory has one owner at a time" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("beth-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("chain")?
+        std.sys.Fs.make_dir_all(path)?
+        provide { Disk(path) } {
+            let second = try { provide { Disk(path) } { beth.db.Store.commit()? } }
+            assert second is .Err(.Backend(.Locked))
+        }
+    }
+}

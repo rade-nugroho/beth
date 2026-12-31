@@ -1,0 +1,99 @@
+namespace beth.evm
+
+/// Stores its second argument in the slot its first names.
+priv const KEEPER: [u8; 7] = [0x60, 0x20, 0x35, 0x5f, 0x35, 0x55, 0x00]
+
+priv fn pick(mut seed: u64, below: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed % below
+}
+
+/// A chain whose blocks write and clear slots from a small range and pay random accounts, so that
+/// nodes keep disappearing and coming back. Every state is compared with a plain record of it.
+priv fn grow_and_prune(seed: u64, keep: u64) needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error, beth.crypto.KeyError } {
+    let rng = seed
+    let _ = begin_chain()?
+    let recent = Recent.with_journal()
+    let slots: [u64; 24] = [0; 24]
+    let paid: [u64; 40] = [0; 40]
+    let history: Vec<(beth.primitives.B256, [u64; 24], [u64; 40])> = []
+    let head = keeper_chain()?
+    let nonce: u64 = 0
+    for height in 1..40 {
+        let txs: Vec<(beth.primitives.Transaction, beth.primitives.Address)> = []
+        // A sibling that is imported and left behind, with changes of its own.
+        let side: Vec<(beth.primitives.Transaction, beth.primitives.Address)> = [send(nonce, 7000, 100000, words_of(pick(mut rng, 24), 1 + pick(mut rng, 3)))?]
+        for _ in 0..1 + pick(mut rng, 4) {
+            if pick(mut rng, 3) == 0 {
+                let to = pick(mut rng, 40)
+                txs.push(pay(nonce, 1000 + to, 21000)?)
+                paid[to] += 1
+            } else {
+                let at = pick(mut rng, 24)
+                // Few distinct values, zero among them, so that old nodes return.
+                let v = pick(mut rng, 3)
+                txs.push(send(nonce, 7000, 100000, words_of(at, v))?)
+                slots[at] = v
+            }
+            nonce += 1
+        }
+        let parent = head
+        head = add(parent, 12 * height, txs, mut recent)?
+        if height % 3 == 0 { let _ = add(parent, 12 * height + 1, side, mut recent)? }
+        set_head(head)?
+        history.push((head, slots, paid))
+        while prune_states(keep)? {}
+    }
+    let last = history.len() - 1
+    for i in 0..history.len() {
+        let .Some(h) = header(history[i].0)? else { fail .Missing(.Header) }
+        if i + keep < last {
+            assert !has_state(h.state_root)?
+            continue
+        }
+        let s = World.new(h.state_root, CHAIN_KEY)
+        for k in 0..24 { assert s.storage(who(7000), n(k))? == n(history[i].1[k]) }
+        for k in 0..40 { assert s.balance(who(1000 + k))? == n(history[i].2[k]) }
+    }
+}
+
+priv fn words_of(a: u64, b: u64) -> Vec<u8> {
+    let d: Vec<u8> = n(a).to_be_bytes().to_vec()
+    d.push_bytes(n(b).to_be_bytes())
+    d
+}
+
+/// Replaces the genesis head by one whose state also holds the contract at 7000.
+priv fn keeper_chain() -> beth.primitives.B256 needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error, beth.crypto.KeyError } {
+    let w = World.new(beth.trie.EMPTY_ROOT, CHAIN_KEY)
+    w.set_balance(beth.crypto.public_key(n(9))?.address(), uint.U256.ONE.shl(80))?
+    w.set_code(who(7000), KEEPER)?
+    w.set_nonce(who(7000), 1)?
+    let _ = w.finish_tx()
+    let .Some(h) = header(pointer(.Genesis)? ?? beth.primitives.B256.ZERO)? else { fail .Missing(.Header) }
+    h.state_root = w.commit()?
+    store_genesis(h)?
+}
+
+priv fn add(parent: beth.primitives.B256, time: u64, txs: Vec<(beth.primitives.Transaction, beth.primitives.Address)>, mut recent: Recent) -> beth.primitives.B256
+    needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
+{
+    let a = Attributes {
+        timestamp: time, prev_randao: beth.primitives.B256.ZERO, beneficiary: who(1077), withdrawals: .Some([])
+        parent_beacon_root: .Some(beth.primitives.B256.ZERO)
+    }
+    // Building in the same memory first changes other nodes than the block that is then imported.
+    let .Ok(_) = build_block(parent, a, [], chain_rules(), 30_000_000, CHAIN_KEY, mut recent)? else { fail .Missing(.Block) }
+    let .Ok(b) = build_block(parent, a, txs, chain_rules(), 30_000_000, CHAIN_KEY, mut recent)? else { fail .Missing(.Block) }
+    assert b.block.transactions.len() == txs.len()
+    let .Ok(hash) = import_block(b.block, Known {}, chain_rules(), CHAIN_KEY, mut recent)? else { fail .Missing(.Block) }
+    hash
+}
+
+test "pruning keeps every recent state whole and drops the older ones" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 1..5 { provide { beth.db.Store.Memory } { grow_and_prune(seed * 7919, seed % 3 * 5)? } }
+    }
+}

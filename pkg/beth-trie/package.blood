@@ -1,0 +1,13 @@
+/// `beth.trie`: the hexary Merkle Patricia trie and the account encoding kept in it.
+Package {
+    name: "beth-trie"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "beth-primitives" }
+        Dep { name: "beth-rlp" }
+        Dep { name: "beth-db" }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

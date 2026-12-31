@@ -1,0 +1,10 @@
+/tests/execution-spec-tests/fixtures/
+/tests/execution-spec-tests/*.tar.gz
+/beth-data/
+/beth
+/beth-eest
+/beth-bench
+/CLAUDE.md
+__pycache__/
+/.claude/
+/.blood/

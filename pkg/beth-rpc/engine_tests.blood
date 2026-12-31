@@ -1,0 +1,168 @@
+namespace beth.rpc
+
+priv const ZERO_HEX: str = "0x0000000000000000000000000000000000000000000000000000000000000000"
+
+/// Asks as the consensus client and returns the result, or the error when there is one, as JSON.
+priv fn engine(mut n: Node, method: str, params: str) -> str needs { beth.db.Store, std.tasks.Tasks } fails { BadJson } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_$method\",\"params\":$params}"
+    let reply = n.handle(std.bytes.of_str(body), true) ?? std.bytes.Bytes.new()
+    let c = std.json.Cursor.new(reply)
+    json_of(maybe(c, "result")? ?? need(c, "error")?)?
+}
+
+priv fn json_of(c: std.json.Cursor) -> str fails { BadJson } { std.text.from_utf8_lossy(c.raw() catch { _ => fail BadJson { what: "raw" } }) }
+
+priv fn part(json: str, key: str) -> str fails { BadJson } { json_of(need(std.json.Cursor.new(std.bytes.of_str(json)), key)?)? }
+
+priv fn choice(head: str, safe: str) -> str { "{\"headBlockHash\":$head,\"safeBlockHash\":\"$safe\",\"finalizedBlockHash\":\"$ZERO_HEX\"}" }
+
+priv fn attributes(time: u64) -> str {
+    "{\"timestamp\":\"${beth.primitives.quantity_u64(time)}\",\"prevRandao\":\"$ZERO_HEX\",\"suggestedFeeRecipient\":\"${beth.primitives.Address.from_low_u64(4096).hex()}\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"$ZERO_HEX\"}"
+}
+
+/// Asks for a payload on `head` and collects it.
+priv fn propose(mut n: Node, head: str, time: u64) -> str needs { beth.db.Store, std.tasks.Tasks } fails { BadJson } {
+    let id = part(engine(mut n, "forkchoiceUpdatedV3", "[${choice(head, ZERO_HEX)},${attributes(time)}]")?, "payloadId")?
+    part(engine(mut n, "getPayloadV3", "[$id]")?, "executionPayload")?
+}
+
+priv fn deliver(mut n: Node, payload: str) -> str needs { beth.db.Store, std.tasks.Tasks } fails { BadJson } {
+    engine(mut n, "newPayloadV3", "[$payload,[],\"$ZERO_HEX\"]")?
+}
+
+/// The payload with other transactions or state, under the block hash that then belongs to it.
+priv fn forged(payload: str, field: str, value: str) -> str needs { std.tasks.Tasks } fails { BadJson } {
+    let changed = payload.replace("\"$field\":${part(payload, field)?}", "\"$field\":$value")
+    let block = match move read_payload(std.json.Cursor.new(std.bytes.of_str(changed)))? {
+        .Ok(b) => b
+        .Err(_) => return changed
+    }
+    block.header.parent_beacon_root = .Some(beth.primitives.B256.ZERO)
+    changed.replace(part(payload, "blockHash")?, "\"${beth.rlp.header_hash(block.header).hex()}\"")
+}
+
+priv fn genesis_hash(mut n: Node) -> str needs { beth.db.Store, std.tasks.Tasks } fails { BadJson } {
+    part(part(ask(mut n, "eth_getBlockByNumber", "[\"0x0\",false]"), "result")?, "hash")?
+}
+
+test "a payload is built, delivered and made the head" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let n = small_chain()?
+        assert ask(mut n, "eth_sendRawTransaction", "[\"${transfer(0, 2_000_000_000)?}\"]").contains("result")
+        let payload = propose(mut n, genesis_hash(mut n)?, 12)?
+        let hash = part(payload, "blockHash")?
+        assert deliver(mut n, payload)? == "{\"status\":\"VALID\",\"latestValidHash\":$hash,\"validationError\":null}"
+        assert ask(mut n, "eth_blockNumber", "[]").contains("\"0x0\"") && n.pool.len() == 1
+        assert engine(mut n, "forkchoiceUpdatedV3", "[${choice(hash, ZERO_HEX)},null]")?.contains("VALID")
+        assert ask(mut n, "eth_blockNumber", "[]").contains("\"0x1\"") && n.pool.len() == 0
+        let paid = beth.primitives.Address.from_low_u64(99).hex()
+        assert ask(mut n, "eth_getBalance", "[\"$paid\",\"latest\"]").contains("\"0x1\"")
+    }
+}
+
+test "payloads that cannot be valid say how far the chain was" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let n = small_chain()?
+        let genesis = genesis_hash(mut n)?
+        let good = propose(mut n, genesis, 12)?
+
+        // Before the chain is consulted there is no latest valid block to name.
+        for reply in [
+            deliver(mut n, forged(good, "transactions", "[\"0x\"]")?)?,
+            deliver(mut n, good.replace(part(good, "stateRoot")?, "\"$ZERO_HEX\""))?,
+            engine(mut n, "newPayloadV3", "[$good,[\"$ZERO_HEX\"],\"$ZERO_HEX\"]")?,
+        ] {
+            assert reply.contains("\"INVALID\"") && part(reply, "latestValidHash")? == "null"
+        }
+        assert part(deliver(mut n, forged(good, "parentHash", "\"0x${"11".repeat(32)}\"")?)?, "status")? == "\"SYNCING\""
+
+        let bad = forged(good, "stateRoot", "\"$ZERO_HEX\"")?
+        let refused = deliver(mut n, bad)?
+        assert refused.contains("StateRoot") && part(refused, "latestValidHash")? == genesis
+        let child = deliver(mut n, forged(good, "parentHash", part(bad, "blockHash")?)?)?
+        assert child.contains("\"INVALID\"") && part(child, "latestValidHash")? == genesis
+        let head = engine(mut n, "forkchoiceUpdatedV3", "[${choice(part(bad, "blockHash")?, ZERO_HEX)}]")?
+        assert head.contains("\"INVALID\"") && ask(mut n, "eth_blockNumber", "[]").contains("\"0x0\"")
+    }
+}
+
+test "forkchoice errors use the Engine API's codes" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let n = small_chain()?
+        let payload = propose(mut n, genesis_hash(mut n)?, 12)?
+        let hash = part(payload, "blockHash")?
+        assert deliver(mut n, payload)?.contains("VALID")
+        let unknown = "0x${"22".repeat(32)}"
+        assert engine(mut n, "forkchoiceUpdatedV3", "[${choice("\"$unknown\"", ZERO_HEX)}]")?.contains("SYNCING")
+        assert engine(mut n, "forkchoiceUpdatedV3", "[${choice(hash, unknown)}]")?.contains("-38002")
+        assert ask(mut n, "eth_blockNumber", "[]").contains("\"0x0\"")
+        // Bad attributes do not undo the new head.
+        assert engine(mut n, "forkchoiceUpdatedV3", "[${choice(hash, ZERO_HEX)},${attributes(12)}]")?.contains("-38003")
+        assert ask(mut n, "eth_blockNumber", "[]").contains("\"0x1\"")
+        assert engine(mut n, "forkchoiceUpdatedV2", "[${choice(hash, ZERO_HEX)},${attributes(24)}]")?.contains("-38003")
+        assert engine(mut n, "newPayloadV2", "[$payload]")?.contains("-38005")
+        assert engine(mut n, "getPayloadV3", "[\"0x0000000000000001\"]")?.contains("-38001")
+    }
+}
+
+/// Two payloads, the second built on the first.
+priv fn two_payloads() -> (str, str) needs { std.tasks.Tasks } fails { BadJson, beth.db.Error, beth.crypto.KeyError } {
+    provide { beth.db.Store.Memory } {
+        let n = small_chain()?
+        let first = propose(mut n, genesis_hash(mut n)?, 12)?
+        let _ = deliver(mut n, first)?
+        (first, propose(mut n, part(first, "blockHash")?, 24)?)
+    }
+}
+
+priv fn block_of(payload: str) -> beth.primitives.Block needs { std.tasks.Tasks } fails { BadJson } {
+    let .Ok(b) = read_payload(std.json.Cursor.new(std.bytes.of_str(payload)))? else { fail BadJson { what: "payload" } }
+    b.header.parent_beacon_root = .Some(beth.primitives.B256.ZERO)
+    b
+}
+
+test "a missing ancestor is wanted until it is stored or found invalid" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (first, second) = two_payloads()?
+        let good = block_of(first)?
+        let hash = beth.rlp.header_hash(good.header)
+        provide { beth.db.Store.Memory } {
+            let n = small_chain()?
+            assert n.wanted is .None && ask(mut n, "eth_syncing", "[]").contains("false")
+            assert part(deliver(mut n, second)?, "status")? == "\"SYNCING\"" && n.wanted == .Some(hash)
+            n.top = 1
+            assert ask(mut n, "eth_syncing", "[]").contains("\"highestBlock\":\"0x1\"")
+            // The consensus client has moved on.
+            assert n.fill(beth.primitives.B256.ZERO, good)? is .Moved
+            assert n.fill(hash, good)? is .Stored && n.wanted is .None
+            assert part(deliver(mut n, second)?, "status")? == "\"VALID\""
+
+            // A block that breaks the rules takes the target down with it, and nothing else.
+            let bad = forged(first, "stateRoot", "\"$ZERO_HEX\"")?
+            let child = forged(second, "parentHash", part(bad, "blockHash")?)?
+            let target = part(child, "blockHash")?
+            assert engine(mut n, "forkchoiceUpdatedV3", "[${choice(target, ZERO_HEX)}]")?.contains("SYNCING")
+            let .Some(wanted) = n.wanted else { fail std.NotFound {} }
+            assert "\"${wanted.hex()}\"" == target && n.fill(wanted, block_of(bad)?)? is .Bad(.StateRoot)
+            assert engine(mut n, "forkchoiceUpdatedV3", "[${choice(target, ZERO_HEX)}]")?.contains("INVALID") && n.wanted is .None
+            assert engine(mut n, "forkchoiceUpdatedV3", "[${choice(part(second, "blockHash")?, ZERO_HEX)}]")?.contains("\"VALID\"")
+
+            // Ranges follow the branch that ends at the block named.
+            let history = ask(mut n, "eth_feeHistory", "[\"0x5\",\"latest\"]")
+            assert history.contains("\"oldestBlock\":\"0x0\"") && history.contains("\"gasUsedRatio\":[0.0,0.0,0.0]")
+            assert ask(mut n, "eth_getLogs", "[{\"fromBlock\":\"0x0\",\"toBlock\":\"latest\"}]").contains("\"result\":[]")
+        }
+    }
+}
+
+test "a shared node answers a batch as an owned one does" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let n = small_chain()?
+        let body = b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"engine_getPayloadV3\",\"params\":[]}]"
+        let alone = n.handle(body, false)
+        let node = Shared.new_mutex(n)
+        defer Shared.release_mutex(move node)
+        let shared = handle_shared(node, body, false)
+        assert (shared ?? std.bytes.Bytes.new()).to_str()? == (alone ?? fail std.NotFound {}).to_str()?
+    }
+}

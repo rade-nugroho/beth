@@ -1,0 +1,100 @@
+namespace beth.eest
+
+/// Counts from one or more files, with a line for each failure.
+pub struct Report { passed: u64, skipped: u64, failures: Vec<str> }
+
+pub fn Report.new() -> Report { Report { passed: 0, skipped: 0, failures: [] } }
+
+/// Fixtures are trusted input, so a fixed hash key is fine here.
+priv const KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([1; 16])
+
+/// Runs every Paris-or-later case of one `state_test` entry.
+priv fn run_state_test(name: str, t: std.json.Cursor, mut r: Report) needs { beth.db.Store } fails { beth.rpc.BadJson, beth.db.Error } {
+    let env = beth.rpc.need(t, "env")?
+    let posts = beth.rpc.need(t, "post")?
+    while beth.rpc.next_entry(mut posts, "post")? is .Some(post) {
+        let fork_name = beth.rpc.field_name(post)
+        let cases = post.value
+        let fork = beth.primitives.Fork.parse(fork_name)
+        while beth.rpc.next_item(mut cases, "post")? is .Some(case) {
+            let .Some(f) = fork else {
+                r.skipped += 1
+                continue
+            }
+            let why = run_state_case(t, env, case, f)?
+            if why.is_empty() { r.passed += 1 } else { r.failures.push("$name [$fork_name]: $why") }
+        }
+    }
+}
+
+priv fn blob_params(t: std.json.Cursor, fork: beth.primitives.Fork) -> beth.primitives.BlobParams fails { beth.rpc.BadJson } {
+    let found = beth.primitives.BlobParams.CANCUN
+    let .Some(config) = beth.rpc.maybe(t, "config")? else { return found }
+    let .Some(s) = beth.rpc.maybe(config, "blobSchedule")? else { return found }
+    for f in [beth.primitives.Fork.Cancun, beth.primitives.Fork.Prague, beth.primitives.Fork.Osaka, beth.primitives.Fork.Amsterdam] {
+        if !fork.at_least(f) { continue }
+        if beth.rpc.maybe(s, f.name())? is .Some(b) { found = read_blob_params(b)? }
+    }
+    found
+}
+
+priv fn read_blob_params(b: std.json.Cursor) -> beth.primitives.BlobParams fails { beth.rpc.BadJson } {
+    beth.primitives.BlobParams {
+        target: beth.rpc.read_u64(beth.rpc.need(b, "target")?, "target")?
+        max: beth.rpc.read_u64(beth.rpc.need(b, "max")?, "max")?
+        update_fraction: beth.rpc.read_u64(beth.rpc.need(b, "baseFeeUpdateFraction")?, "baseFeeUpdateFraction")?
+    }
+}
+
+/// Empty when the case passes.
+priv fn run_state_case(t: std.json.Cursor, env: std.json.Cursor, case: std.json.Cursor, fork: beth.primitives.Fork) -> str
+    needs { beth.db.Store } fails { beth.rpc.BadJson, beth.db.Error }
+{
+    let blobs = blob_params(t, fork)?
+    let excess: u64 = if beth.rpc.maybe(env, "currentExcessBlobGas")? is .Some(v) { beth.rpc.read_u64(v, "excess")? } else { 0 }
+    let number = beth.rpc.read_u64(beth.rpc.need(env, "currentNumber")?, "number")?
+    // State tests have no chain; by convention block `n` hashes to the Keccak of `n` in decimal.
+    let ancestors: Vec<beth.primitives.B256> = []
+    for back in 1..std.num.min(number, 256) + 1 { ancestors.push(beth.primitives.keccak(std.bytes.of_str("${number - back}"))) }
+    let block = beth.evm.BlockEnv {
+        fork, chain_id: 1, number, blobs, ancestors
+        timestamp: beth.rpc.read_u64(beth.rpc.need(env, "currentTimestamp")?, "timestamp")?
+        beneficiary: beth.rpc.read_address(beth.rpc.need(env, "currentCoinbase")?, "coinbase")?
+        gas_limit: beth.rpc.read_u64(beth.rpc.need(env, "currentGasLimit")?, "gas limit")?
+        base_fee: beth.rpc.read_u256(beth.rpc.need(env, "currentBaseFee")?, "base fee")?
+        prev_randao: if beth.rpc.maybe(env, "currentRandom")? is .Some(v) {
+            beth.primitives.B256.from_word(beth.rpc.read_u256(v, "random")?)
+        } else { beth.primitives.B256.ZERO }
+        blob_base_fee: beth.evm.blob_base_fee(excess, blobs)
+        slot: if beth.rpc.maybe(env, "slotNumber")? is .Some(v) { beth.rpc.read_u64(v, "slotNumber")? } else { 0 }
+    }
+
+    let genesis = beth.evm.World.new(beth.trie.EMPTY_ROOT, KEY)
+    beth.rpc.load_accounts(mut genesis, beth.rpc.need(t, "pre")?)?
+    let m = beth.evm.Machine.new(genesis.commit()?, KEY)
+
+    let invalid = ""
+    let logs: Vec<beth.primitives.Log> = []
+    let raw = beth.rpc.read_data(beth.rpc.need(case, "txbytes")?, "txbytes")?
+    match try { beth.rlp.decode_tx(raw)? } {
+        .Err(e) => invalid = "undecodable: $e"
+        .Ok(tx) => match try { beth.evm.sender(tx)? } {
+            .Err(e) => invalid = "$e"
+            .Ok(from) => match m.apply(block, tx, from, block.gas_limit)? {
+                .Err(e) => invalid = "$e"
+                .Ok(done) => logs = done.logs.clone()
+            }
+        }
+    }
+
+    let expected = if beth.rpc.maybe(case, "expectException")? is .Some(v) { beth.rpc.text(v, "expectException")? } else { "" }
+    if invalid.is_empty() && !expected.is_empty() { return "accepted, expected $expected" }
+    if !invalid.is_empty() && expected.is_empty() { return "rejected: $invalid" }
+    let root = m.world.commit()?
+    let want = beth.rpc.read_b256(beth.rpc.need(case, "hash")?, "hash")?
+    if root != want { return "state root ${root.hex()}, expected ${want.hex()}" }
+    let out: Vec<u8> = []
+    beth.rlp.put_logs(mut out, logs)
+    if beth.primitives.keccak(out) != beth.rpc.read_b256(beth.rpc.need(case, "logs")?, "logs")? { return "logs differ" }
+    ""
+}

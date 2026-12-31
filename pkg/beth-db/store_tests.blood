@@ -1,0 +1,5 @@
+namespace beth.db
+
+test "memory keeps tables apart" {
+    provide { Store.Memory } { assert check_store()? }
+}

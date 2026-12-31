@@ -1,0 +1,67 @@
+namespace beth.eest
+
+/// Sends one Engine API request through the node and returns the raw response.
+priv fn send(mut n: beth.rpc.Node, method: str, params: [u8]) -> std.bytes.Bytes needs { beth.db.Store, std.tasks.Tasks } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":")
+    body.push_bytes(params)
+    body.push_byte('}')
+    n.handle(body, true) ?? std.bytes.Bytes.new()
+}
+
+/// Delivers every payload of a `blockchain_test_engine` over JSON-RPC, as a consensus client would.
+priv fn run_engine_test(name: str, t: std.json.Cursor, mut r: Report) needs { beth.db.Store, std.tasks.Tasks } fails { beth.rpc.BadJson, beth.db.Error } {
+    let network = beth.rpc.text(beth.rpc.need(t, "network")?, "network")?
+    let .Some(config) = chain_config(t, network)? else {
+        r.skipped += 1
+        return
+    }
+    let genesis = beth.evm.World.new(beth.trie.EMPTY_ROOT, KEY)
+    beth.rpc.load_accounts(mut genesis, beth.rpc.need(t, "pre")?)?
+    let _ = genesis.commit()?
+    let h = beth.rpc.read_header(beth.rpc.need(t, "genesisBlockHeader")?)?
+    let head = beth.evm.store_genesis(h)?
+    let n = beth.rpc.Node.new(config, KEY)
+    let payloads = beth.rpc.need(t, "engineNewPayloads")?
+    let i: u64 = 0
+    while beth.rpc.next_item(mut payloads, "engineNewPayloads")? is .Some(p) {
+        i += 1
+        let version = beth.rpc.text(beth.rpc.need(p, "newPayloadVersion")?, "newPayloadVersion")?
+        let params = beth.rpc.need(p, "params")?
+        let raw = params.raw() catch { _ => fail beth.rpc.BadJson { what: "params" } }
+        let reply = send(mut n, "engine_newPayloadV$version", raw)
+        let answer = std.json.Cursor.new(reply)
+        let code = if beth.rpc.maybe(p, "errorCode")? is .Some(c) { beth.rpc.text(c, "errorCode")? } else { "" }
+        if !code.is_empty() {
+            let got = if beth.rpc.maybe(answer, "error")? is .Some(e) { beth.rpc.need(e, "code")?.as_i64() ?? 0 } else { 0 }
+            if "$got" != code {
+                r.failures.push("$name: payload $i: error $got, expected $code")
+                return
+            }
+            continue
+        }
+        let expected = if beth.rpc.maybe(p, "validationError")? is .Some(_) { "INVALID" } else { "VALID" }
+        let status = if beth.rpc.maybe(answer, "result")? is .Some(x) { beth.rpc.text(beth.rpc.need(x, "status")?, "status")? } else { "error" }
+        if status != expected {
+            let shown = std.text.from_utf8_lossy(reply)
+            r.failures.push("$name: payload $i: $status, expected $expected: $shown")
+            return
+        }
+        if expected == "VALID" {
+            head = beth.rpc.read_b256(beth.rpc.need(beth.rpc.need(answer, "result")?, "latestValidHash")?, "latestValidHash")?
+            let fcu = beth.rpc.text(beth.rpc.need(p, "forkchoiceUpdatedVersion")?, "forkchoiceUpdatedVersion")?
+            let zero = beth.primitives.B256.ZERO.hex()
+            let state = "[{\"headBlockHash\":\"${head.hex()}\",\"safeBlockHash\":\"$zero\",\"finalizedBlockHash\":\"$zero\"}]"
+            let moved = std.text.from_utf8_lossy(send(mut n, "engine_forkchoiceUpdatedV$fcu", std.bytes.of_str(state)))
+            if !moved.contains("\"VALID\"") {
+                r.failures.push("$name: forkchoice $i: $moved")
+                return
+            }
+        }
+    }
+    if head != beth.rpc.read_b256(beth.rpc.need(t, "lastblockhash")?, "lastblockhash")? {
+        r.failures.push("$name: head is ${head.hex()}")
+        return
+    }
+    r.passed += 1
+}

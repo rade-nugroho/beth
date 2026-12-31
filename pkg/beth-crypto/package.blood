@@ -1,0 +1,7 @@
+/// `beth.crypto`: the curves, pairings and hashes Ethereum needs beyond `std.crypto`. Pure Blood, unaudited.
+Package {
+    name: "beth-crypto"
+    src: "."
+    caps: []
+    deps: [Dep { name: "beth-primitives" }, Dep { name: "uint", source: .Blood }]
+}

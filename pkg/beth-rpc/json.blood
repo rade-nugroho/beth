@@ -1,0 +1,106 @@
+namespace beth.rpc
+
+// Reading Ethereum's JSON conventions: hex quantities, hex data and account maps.
+
+/// A JSON value is missing or not the hex it should be; `what` names it.
+@derive(Show)
+pub struct BadJson { pub what: str }
+
+/// A JSON string.
+pub fn text(c: std.json.Cursor, what: str) -> str fails { BadJson } { c.as_str() catch { _ => fail BadJson { what: what.clone() } } }
+
+pub fn read_u256(c: std.json.Cursor, what: str) -> uint.U256 fails { BadJson } {
+    let s = text(c, what)?
+    if !s.starts_with("0x") || s.len() < 3 { fail BadJson { what: what.clone() } }
+    uint.U256.parse_hex(s[2..]) catch { _ => fail BadJson { what: what.clone() } }
+}
+
+pub fn read_u64(c: std.json.Cursor, what: str) -> u64 fails { BadJson } {
+    let v = read_u256(c, what)?
+    v.to_u64_checked() catch { _ => fail BadJson { what: what.clone() } }
+}
+
+pub fn read_data(c: std.json.Cursor, what: str) -> Vec<u8> fails { BadJson } {
+    beth.primitives.from_hex(text(c, what)?) catch { _ => fail BadJson { what: what.clone() } }
+}
+
+pub fn read_address(c: std.json.Cursor, what: str) -> beth.primitives.Address fails { BadJson } {
+    let b = read_data(c, what)?
+    if b.len() != 20 { fail BadJson { what: what.clone() } }
+    beth.primitives.Address.from_slice(b)
+}
+
+pub fn read_b256(c: std.json.Cursor, what: str) -> beth.primitives.B256 fails { BadJson } {
+    let b = read_data(c, what)?
+    if b.len() != 32 { fail BadJson { what: what.clone() } }
+    beth.primitives.B256.from_slice(b)
+}
+
+/// A field that must be there.
+pub fn need(c: std.json.Cursor, key: str) -> std.json.Cursor fails { BadJson } {
+    c.field(key) catch { _ => fail BadJson { what: key.clone() } }
+}
+
+/// A field that may be missing or null.
+pub fn maybe(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { BadJson } {
+    c.opt_field(key) catch { _ => fail BadJson { what: key.clone() } }
+}
+
+/// An object key. Ethereum's keys are plain hex or identifiers, so escapes are not decoded.
+pub fn field_name(f: std.json.Field) -> str { std.text.from_utf8_lossy(f.key_raw) }
+
+/// The next array element.
+pub fn next_item(mut c: std.json.Cursor, what: str) -> Option<std.json.Cursor> fails { BadJson } {
+    c.next_elem() catch { _ => fail BadJson { what: what.clone() } }
+}
+
+/// The next object field.
+pub fn next_entry(mut c: std.json.Cursor, what: str) -> Option<std.json.Field> fails { BadJson } {
+    c.next_field() catch { _ => fail BadJson { what: what.clone() } }
+}
+
+/// Loads an account map, as genesis files and test fixtures write it, into a fresh world.
+pub fn load_accounts(mut w: beth.evm.World, c: std.json.Cursor) needs { beth.db.Store } fails { BadJson, beth.db.Error } {
+    let accounts = c
+    while next_entry(mut accounts, "accounts")? is .Some(entry) {
+        let key = field_name(entry)
+        let address = beth.primitives.address_from_hex(key) catch { _ => fail BadJson { what: key } }
+        let a = entry.value
+        if maybe(a, "balance")? is .Some(v) { w.set_balance(address, loose_u256(v, "balance")?)? }
+        if maybe(a, "nonce")? is .Some(v) { w.set_nonce(address, loose_u64(v, "nonce")?)? }
+        if maybe(a, "code")? is .Some(v) { w.set_code(address, read_data(v, "code")?)? }
+        if maybe(a, "storage")? is .Some(v) {
+            let slots = v
+            while next_entry(mut slots, "storage")? is .Some(s) {
+                let name = field_name(s)
+                let digits: view str = if name.starts_with("0x") { name[2..] } else { name[0..] }
+                let slot = uint.U256.parse_hex(digits) catch { _ => fail BadJson { what: name } }
+                w.set_storage(address, slot, read_u256(s.value, "storage value")?)?
+            }
+        }
+    }
+    let _ = w.finish_tx()
+}
+
+/// A header in the field names test fixtures use.
+pub fn read_header(c: std.json.Cursor) -> beth.primitives.Header fails { BadJson } {
+    let h = beth.primitives.Header {
+        parent_hash: read_b256(need(c, "parentHash")?, "parentHash")?, ommers_hash: read_b256(need(c, "uncleHash")?, "uncleHash")?
+        beneficiary: read_address(need(c, "coinbase")?, "coinbase")?, state_root: read_b256(need(c, "stateRoot")?, "stateRoot")?
+        transactions_root: read_b256(need(c, "transactionsTrie")?, "transactionsTrie")?
+        receipts_root: read_b256(need(c, "receiptTrie")?, "receiptTrie")?, bloom: read_data(need(c, "bloom")?, "bloom")?
+        difficulty: read_u256(need(c, "difficulty")?, "difficulty")?, number: read_u64(need(c, "number")?, "number")?
+        gas_limit: read_u64(need(c, "gasLimit")?, "gasLimit")?, gas_used: read_u64(need(c, "gasUsed")?, "gasUsed")?
+        timestamp: read_u64(need(c, "timestamp")?, "timestamp")?, extra_data: read_data(need(c, "extraData")?, "extraData")?
+        prev_randao: read_b256(need(c, "mixHash")?, "mixHash")?, nonce: [0; 8]
+        base_fee: read_u256(need(c, "baseFeePerGas")?, "baseFeePerGas")?
+    }
+    if maybe(c, "withdrawalsRoot")? is .Some(v) { h.withdrawals_root = .Some(read_b256(v, "withdrawalsRoot")?) }
+    if maybe(c, "blobGasUsed")? is .Some(v) { h.blob_gas_used = .Some(read_u64(v, "blobGasUsed")?) }
+    if maybe(c, "excessBlobGas")? is .Some(v) { h.excess_blob_gas = .Some(read_u64(v, "excessBlobGas")?) }
+    if maybe(c, "parentBeaconBlockRoot")? is .Some(v) { h.parent_beacon_root = .Some(read_b256(v, "parentBeaconBlockRoot")?) }
+    if maybe(c, "requestsHash")? is .Some(v) { h.requests_hash = .Some(read_b256(v, "requestsHash")?) }
+    if maybe(c, "blockAccessListHash")? is .Some(v) { h.access_list_hash = .Some(read_b256(v, "blockAccessListHash")?) }
+    if maybe(c, "slotNumber")? is .Some(v) { h.slot = .Some(read_u64(v, "slotNumber")?) }
+    h
+}

@@ -1,0 +1,108 @@
+namespace beth.net
+
+// AES block encryption, which RLPx needs bare and in CTR mode; `std.crypto` only offers GCM.
+// The table lookups are not constant time. RLPx keys live for one connection.
+
+priv const SBOX: [u8; 256] = build_sbox()
+
+@overflow(wrap)
+priv fn xtime(x: u8) -> u8 { x << 1 ^ (x >> 7) * 0x1b }
+
+/// The S-box from its definition: inverse in GF(2^8), then the affine map.
+priv fn build_sbox() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    let p: u8 = 1
+    let q: u8 = 1
+    // p runs through the powers of 3 and q through their inverses.
+    for _ in 0..255 {
+        p = p ^ xtime(p)
+        q = q ^ q << 1
+        q = q ^ q << 2
+        q = q ^ q << 4
+        if q & 0x80 != 0 { q = q ^ 0x09 }
+        out[p.to_u64()] = q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4) ^ 0x63
+    }
+    out[0] = 0x63
+    out
+}
+
+/// An expanded AES-128 or AES-256 key.
+pub struct Aes { priv keys: [u8; 240], priv rounds: u64 }
+
+pub fn Aes.new(key: [u8]) -> Aes requires key.len() == 16 || key.len() == 32 {
+    let n = key.len() / 4
+    let rounds = n + 6
+    let w: [u8; 240] = [0; 240]
+    for i in 0..key.len() { w[i] = key[i] }
+    let rcon: u8 = 1
+    for i in n..4 * (rounds + 1) {
+        let t: [u8; 4] = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]]
+        if i % n == 0 {
+            t = [SBOX[t[1].to_u64()] ^ rcon, SBOX[t[2].to_u64()], SBOX[t[3].to_u64()], SBOX[t[0].to_u64()]]
+            rcon = xtime(rcon)
+        } else if n > 6 && i % n == 4 {
+            for k in 0..4 { t[k] = SBOX[t[k].to_u64()] }
+        }
+        for k in 0..4 { w[4 * i + k] = w[4 * (i - n) + k] ^ t[k] }
+    }
+    Aes { keys: w, rounds }
+}
+
+pub fn Aes.encrypt(a: Aes, block: [u8; 16]) -> [u8; 16] {
+    let s = block
+    for i in 0..16 { s[i] ^= a.keys[i] }
+    for r in 1..a.rounds + 1 {
+        let t: [u8; 16] = [0; 16]
+        for i in 0..16 { t[i] = SBOX[s[(i + i % 4 * 4) % 16].to_u64()] }
+        if r != a.rounds {
+            for c in 0..4 {
+                let x: [u8; 4] = [t[4 * c], t[4 * c + 1], t[4 * c + 2], t[4 * c + 3]]
+                let all = x[0] ^ x[1] ^ x[2] ^ x[3]
+                for k in 0..4 { t[4 * c + k] = x[k] ^ all ^ xtime(x[k] ^ x[(k + 1) % 4]) }
+            }
+        }
+        for i in 0..16 { s[i] = t[i] ^ a.keys[16 * r + i] }
+    }
+    s
+}
+
+/// A running CTR keystream.
+pub struct Ctr { priv aes: Aes, priv counter: [u8; 16], priv block: [u8; 16], priv used: u64 }
+
+pub fn Ctr.new(key: [u8], iv: [u8; 16]) -> Ctr requires key.len() == 16 || key.len() == 32 {
+    Ctr { aes: Aes.new(key), counter: iv, block: [0; 16], used: 16 }
+}
+
+@overflow(wrap)
+pub fn Ctr.apply(mut c: Ctr, mut data: Vec<u8>) {
+    for i in 0..data.len() {
+        if c.used == 16 {
+            c.block = c.aes.encrypt(c.counter)
+            c.used = 0
+            let k: u64 = 16
+            while k > 0 {
+                k -= 1
+                c.counter[k] += 1
+                if c.counter[k] != 0 { break }
+            }
+        }
+        data[i] ^= c.block[c.used]
+        c.used += 1
+    }
+}
+
+// FIPS-197 appendix C and NIST SP 800-38A F.5.5.
+test "AES matches the published examples" {
+    let pt: [u8; 16] = [0; 16]
+    for i in 0..16 { pt[i] = (i * 17).to_u8() }
+    let key: Vec<u8> = []
+    for i in 0..32 { key.push(i.to_u8()) }
+    assert beth.primitives.to_hex(Aes.new(key.view_of()[0..16]).encrypt(pt)) == "0x69c4e0d86a7b0430d8cdb78070b4c55a"
+    assert beth.primitives.to_hex(Aes.new(key).encrypt(pt)) == "0x8ea2b7ca516745bfeafc49904b496089"
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16 { iv[i] = 0xf0 + i.to_u8() }
+    let c = Ctr.new(beth.primitives.from_hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")?, iv)
+    let data = beth.primitives.from_hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")?
+    c.apply(mut data)
+    assert beth.primitives.to_hex(data) == "0x601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c5"
+}

@@ -1,0 +1,31 @@
+namespace beth.bench
+
+priv const LOOPS: [(str, str); 8] = [
+    ("add", "600360050260070150"), ("div", "6005600760030960030450"), ("dup", "5f5f5f82919050505050"),
+    ("memory", "600160805260805150"), ("keccak", "60205f2050"), ("sload", "5f5450"),
+    ("call", "5f5f5f5f5f60995af150"), ("ecrecover", "5f5f60805f60015afa50"),
+]
+priv const GAS: u64 = 450_000_000
+
+/// Runs the named loop, or all of them, and prints its speed.
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, beth.db.Error, std.Malformed } {
+    let args = std.os.args()
+    provide { beth.db.Store.Memory } {
+        for l in LOOPS {
+            if args.len() > 0 && args[0] != l.0 { continue }
+            let code = "7fdaf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e535f52601b6020527f28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa6362766040527f67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d836060525b"
+            for _ in 0..40 { code.push(l.1) }
+            code.push("607056")
+            let env = beth.evm.BlockEnv {
+                fork: .Osaka, chain_id: 1, number: 1, timestamp: 1, beneficiary: beth.primitives.Address.ZERO, gas_limit: GAS
+                base_fee: uint.U256.ZERO, prev_randao: beth.primitives.B256.ZERO, blob_base_fee: uint.U256.ONE
+                blobs: beth.primitives.BlobParams.PRAGUE, ancestors: []
+            }
+            let m = beth.evm.Machine.new(beth.trie.EMPTY_ROOT, std.crypto.SipKey.from_bytes([1; 16]))
+            let start = std.perf.now_ns()
+            let _ = m.simulate(env, beth.primitives.Address.ZERO, .None, uint.U256.ZERO, beth.primitives.from_hex(code)?, GAS, uint.U256.ZERO)?
+            let mgas = GAS * 1000 / (std.perf.now_ns() - start)
+            std.sys.Stdio.write_out("${l.0} $mgas Mgas/s\n")?
+        }
+    }
+}

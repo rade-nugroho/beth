@@ -1,0 +1,7 @@
+/// `beth.primitives`: Ethereum value types shared by every Beth package.
+Package {
+    name: "beth-primitives"
+    src: "."
+    caps: []
+    deps: [Dep { name: "uint", source: .Blood }]
+}

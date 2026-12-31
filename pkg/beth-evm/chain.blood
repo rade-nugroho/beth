@@ -1,0 +1,378 @@
+namespace beth.evm
+
+// The chain in the store: importing blocks on any known parent, and choosing which one is the head.
+
+/// Named blocks, updated by fork choice.
+@derive(Copy, Eq)
+pub enum Pointer { Genesis, Head, Safe, Finalized }
+
+priv fn pointer_key(p: Pointer) -> str {
+    match p {
+        .Genesis => "genesis"
+        .Head => "head"
+        .Safe => "safe"
+        .Finalized => "finalized"
+    }
+}
+
+pub fn pointer(p: Pointer) -> Option<beth.primitives.B256> needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(b) = beth.db.Store.get(.Meta, std.bytes.of_str(pointer_key(p)))? else { return .None }
+    .Some(beth.primitives.B256.from_slice(b))
+}
+
+pub fn set_pointer(p: Pointer, hash: beth.primitives.B256) needs { beth.db.Store } fails { beth.db.Error } {
+    beth.db.Store.put(.Meta, std.bytes.of_str(pointer_key(p)), hash.bytes)?
+}
+
+pub fn header(hash: beth.primitives.B256) -> Option<beth.primitives.Header> needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(b) = beth.db.Store.get(.Header, hash.bytes)? else { return .None }
+    .Some(beth.rlp.decode_header(b) catch { _ => fail .Corrupt(.Header) })
+}
+
+pub fn block(hash: beth.primitives.B256) -> Option<beth.primitives.Block> needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(b) = beth.db.Store.get(.Block, hash.bytes)? else { return .None }
+    .Some(beth.rlp.decode_block(b) catch { _ => fail .Corrupt(.Block) })
+}
+
+pub fn receipts(hash: beth.primitives.B256) -> Option<Vec<beth.primitives.Receipt>> needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(b) = beth.db.Store.get(.Receipts, hash.bytes)? else { return .None }
+    let out: Vec<beth.primitives.Receipt> = []
+    try {
+        let top = beth.rlp.Reader.new(b)
+        let items = top.list()?
+        while !items.is_done() { out.push(beth.rlp.decode_receipt(items.bytes()?)?) }
+    } catch { _ => fail .Corrupt(.Receipts) }
+    .Some(out)
+}
+
+/// RLP of a stored block's access list; `None` before Amsterdam.
+pub fn access_list(hash: beth.primitives.B256) -> Option<Vec<u8>> needs { beth.db.Store } fails { beth.db.Error } { beth.db.Store.get(.AccessList, hash.bytes)? }
+
+priv fn number_key(n: u64) -> Vec<u8> {
+    let k: Vec<u8> = []
+    k.push_u64_be(n)
+    k
+}
+
+pub fn canonical_hash(n: u64) -> Option<beth.primitives.B256> needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(b) = beth.db.Store.get(.Canonical, number_key(n))? else { return .None }
+    .Some(beth.primitives.B256.from_slice(b))
+}
+
+/// Block hash and position of a transaction on the canonical chain.
+pub fn find_transaction(hash: beth.primitives.B256) -> Option<(beth.primitives.B256, u64)> needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(b) = beth.db.Store.get(.TxIndex, hash.bytes)? else { return .None }
+    if b.len() != 40 { fail .Corrupt(.TxIndex) }
+    let at: u64 = 0
+    for i in 32..40 { at = at << 8 | b[i].to_u64() }
+    .Some((beth.primitives.B256.from_slice(b.view_of()[0..32]), at))
+}
+
+/// Hashes of up to 256 blocks ending at `parent`, newest first.
+// shortcut: 256 header reads per block, cache the list once import speed is limited by it.
+pub fn ancestors(parent: beth.primitives.B256) -> Vec<beth.primitives.B256> needs { beth.db.Store } fails { beth.db.Error } {
+    let out: Vec<beth.primitives.B256> = [parent]
+    let at = parent
+    while out.len() < 256 {
+        let .Some(h) = header(at)? else { break }
+        if h.number == 0 { break }
+        at = h.parent_hash
+        out.push(at)
+    }
+    out
+}
+
+priv fn store_block(b: beth.primitives.Block, hash: beth.primitives.B256, rs: Vec<beth.primitives.Receipt>) needs { beth.db.Store } fails { beth.db.Error } {
+    beth.db.Store.put(.Header, hash.bytes, beth.rlp.encode_header(b.header))?
+    beth.db.Store.put(.Block, hash.bytes, beth.rlp.encode_block(b))?
+    let out: Vec<u8> = []
+    for r in rs { beth.rlp.put_bytes(mut out, beth.rlp.encode_receipt(r)) }
+    beth.rlp.wrap_list(mut out, 0)
+    beth.db.Store.put(.Receipts, hash.bytes, out)?
+}
+
+/// Stores a genesis block whose state is already committed, and makes it the head.
+pub fn store_genesis(h: beth.primitives.Header) -> beth.primitives.B256 needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error } {
+    let hash = beth.rlp.header_hash(h)
+    let ws: Option<Vec<beth.primitives.Withdrawal>> = if h.withdrawals_root is .Some(_) { .Some([]) } else { .None }
+    store_block(beth.primitives.Block { header: h.clone(), transactions: [], withdrawals: ws }, hash, [])?
+    set_pointer(.Genesis, hash)?
+    set_head(hash)?
+    hash
+}
+
+/// State tries of the latest blocks, kept in memory so that the next block need not read them again.
+/// Their nodes are found by hash, so what is kept changes how fast a block runs and never its result.
+pub struct Recent {
+    priv trie: Option<beth.trie.Trie>
+    priv roots: Vec<(beth.primitives.B256, u32)>
+    /// Whether blocks record what they replace, which `prune_states` needs.
+    priv journal: bool
+}
+
+/// About 200 bytes each.
+priv const MAX_RECENT_NODES: u64 = 400_000
+
+pub fn Recent.new() -> Recent { Recent { trie: .None, roots: [], journal: false } }
+
+/// For a store whose old states are to be pruned.
+pub fn Recent.with_journal() -> Recent { Recent { trie: .None, roots: [], journal: true } }
+
+/// Takes the trie out, opened at `root`. A caller that fails halfway simply does not `keep` it.
+priv fn Recent.open(mut r: Recent, root: beth.primitives.B256) -> beth.trie.Trie {
+    if std.mem.replace(mut r.trie, .None) is .Some(t) {
+        for x in r.roots {
+            if x.0 == root {
+                t.reopen(x.1)
+                return t
+            }
+        }
+    }
+    let t = beth.trie.Trie.at_root(root)
+    r.roots = [(root, t.mark())]
+    t.reopen(t.mark())
+    t
+}
+
+priv fn Recent.keep(mut r: Recent, move t: beth.trie.Trie, root: beth.primitives.B256) {
+    if t.size() > MAX_RECENT_NODES { return }
+    if r.roots.len() >= 64 { r.roots.drop_front(32) }
+    r.roots.push((root, t.mark()))
+    r.trie = .Some(t)
+}
+
+/// Whether the store still holds this state.
+pub fn has_state(root: beth.primitives.B256) -> bool needs { beth.db.Store } fails { beth.db.Error } {
+    root == beth.trie.EMPTY_ROOT || beth.db.Store.get(.Node, beth.trie.state_root_key(root))?.is_some()
+}
+
+// ---- dropping old states ----
+
+/// Stores a block's new state. A node remembers the highest block that wrote it, on any branch, so that
+/// `prune_states` can tell whether one replaced earlier has come back since.
+priv fn store_nodes(nodes: Vec<beth.trie.Encoded>, height: u64) needs { beth.db.Store } fails { beth.db.Error } {
+    let highest: u64 = 0
+    if beth.db.Store.get(.Meta, b"highest")? is .Some(b) && b.len() == 8 { highest = std.bytes.load_u64_be(b, 0) }
+    // Only a block at a height already seen can meet a node that a higher one wrote.
+    for x in nodes { if height > highest || (beth.trie.node_height(x.key)? ?? 0) < height { x.store(height)? } }
+    if height > highest { beth.db.Store.put(.Meta, b"highest", number_key(height))? }
+}
+
+/// Records which trie nodes a block replaced, for `prune_states` to delete when nobody can go back
+/// to the state before it.
+priv fn note_replaced(hash: beth.primitives.B256, stale: Vec<Vec<u8>>, nodes: Vec<beth.trie.Encoded>, key: std.crypto.SipKey)
+    needs { beth.db.Store } fails { beth.db.Error }
+{
+    let kept: std.SecureMap<Vec<u8>, bool> = std.SecureMap.with_key(key)
+    for x in nodes { kept.insert(x.key.clone(), true) }
+    let list: Vec<u8> = []
+    for k in stale { if kept.get_cloned(k) is .None { beth.rlp.put_bytes(mut list, k) } }
+    beth.db.Store.put(.Replaced, hash.bytes, list)?
+}
+
+/// Most blocks one `prune_states` catches up with, so that it stays short.
+priv const PRUNE_AT_ONCE: u64 = 16
+
+/// Deletes trie nodes that only states older than the last `keep` blocks need. Never goes past the
+/// finalized block when there is one, since the chain may still be reorganised after it. Nodes of
+/// blocks that a reorg left behind stay. True when there is more to do.
+pub fn prune_states(keep: u64) -> bool needs { beth.db.Store } fails { beth.db.Error } {
+    let .Some(head) = pointer(.Head)? else { return false }
+    let .Some(top) = header(head)? else { fail .Missing(.Header) }
+    let limit = top.number.saturating_sub(keep)
+    if pointer(.Finalized)? is .Some(f) && header(f)? is .Some(h) { limit = std.num.min(limit, h.number) }
+    let done: u64 = 0
+    if beth.db.Store.get(.Meta, b"pruned")? is .Some(b) && b.len() == 8 { done = std.bytes.load_u64_be(b, 0) }
+    let last = std.num.min(limit, done + PRUNE_AT_ONCE)
+    if last <= done { return false }
+    for n in done + 1..last + 1 {
+        let .Some(hash) = canonical_hash(n)? else { fail .Missing(.Canonical) }
+        // Blocks from before pruning was turned on recorded nothing.
+        let .Some(list) = beth.db.Store.get(.Replaced, hash.bytes)? else { continue }
+        let keys = beth.rlp.Reader.new(list)
+        while !keys.is_done() {
+            let k = keys.bytes() catch { _ => fail .Corrupt(.Replaced) }
+            // A higher block wrote the node again; if it goes once more, that block's successor says so.
+            if beth.trie.node_height(k)? is .Some(h) && h > n { continue }
+            beth.db.Store.remove(.Node, k)?
+        }
+        beth.db.Store.remove(.Replaced, hash.bytes)?
+    }
+    beth.db.Store.put(.Meta, b"pruned", number_key(last))?
+    last < limit
+}
+
+/// Validates and runs a block on its parent, wherever that is, and stores it. The head does not move.
+/// The state root in every stored header is one this node computed.
+pub fn import_block(
+    b: beth.primitives.Block, known: Known, config: beth.primitives.ChainConfig, key: std.crypto.SipKey, mut recent: Recent,
+)
+    -> Result<beth.primitives.B256, BadBlock> needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
+{
+    let hash = beth.rlp.header_hash(b.header)
+    if header(hash)? is .Some(_) { return .Ok(hash) }
+    let .Some(parent) = header(b.header.parent_hash)? else { return .Err(.UnknownParent) }
+    if (try { check_header(b.header, parent, config)? }) is .Err(why) { return .Err(why) }
+    if !has_state(parent.state_root)? { return .Err(.UnknownParent) }
+    let env = block_env(b.header, config, ancestors(b.header.parent_hash)?)
+    let m = Machine.over(recent.open(parent.state_root), key)
+    match run_block(mut m, env, b, known, config)? {
+        .Ok(ran) => {
+            m.world.store_code()?
+            store_nodes(ran.nodes, b.header.number)?
+            if recent.journal { note_replaced(hash, m.world.take_stale(), ran.nodes, key)? }
+            recent.keep(m.world.into_state(), b.header.state_root)
+            store_block(b, hash, ran.receipts)?
+            if !ran.access_list.is_empty() { beth.db.Store.put(.AccessList, hash.bytes, ran.access_list)? }
+        }
+        .Err(why) => return .Err(why)
+    }
+    .Ok(hash)
+}
+
+/// Makes a stored block the head, rewriting the canonical index along the branch that leads to it.
+/// Every read comes before the first write, so a failure leaves the old head whole.
+pub fn set_head(hash: beth.primitives.B256) needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error } {
+    let .Some(top) = header(hash)? else { fail .Missing(.Header) }
+    // The old branch: its numbers above the new head, and every transaction it had.
+    let above = top.number + 1
+    let gone: Vec<beth.primitives.B256> = []
+    while canonical_hash(above)? is .Some(old) {
+        gone.append_copy(transaction_hashes(old)?)
+        above += 1
+    }
+    // The new one, newest first.
+    let fresh: Vec<(beth.primitives.B256, Vec<beth.primitives.B256>)> = []
+    let at = hash
+    let n = top.number
+    while true {
+        let old = canonical_hash(n)?
+        if old == .Some(at) { break }
+        if old is .Some(o) { gone.append_copy(transaction_hashes(o)?) }
+        fresh.push((at, transaction_hashes(at)?))
+        if n == 0 { break }
+        let .Some(h) = header(at)? else { fail .Missing(.Header) }
+        at = h.parent_hash
+        n -= 1
+    }
+
+    for i in top.number + 1..above { beth.db.Store.remove(.Canonical, number_key(i))? }
+    for tx in gone { beth.db.Store.remove(.TxIndex, tx.bytes)? }
+    for i in 0..fresh.len() {
+        let of = fresh[i].0
+        beth.db.Store.put(.Canonical, number_key(top.number - i), of.bytes)?
+        for k in 0..fresh[i].1.len() {
+            let v: Vec<u8> = of.bytes.to_vec()
+            v.push_u64_be(k)
+            beth.db.Store.put(.TxIndex, fresh[i].1[k].bytes, v)?
+        }
+    }
+    set_pointer(.Head, hash)?
+}
+
+priv fn transaction_hashes(hash: beth.primitives.B256) -> Vec<beth.primitives.B256> needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error } {
+    let .Some(b) = block(hash)? else { fail .Missing(.Block) }
+    std.tasks.par_map_dynamic(b.transactions, 64) { t => beth.rlp.tx_hash(t) }
+}
+
+/// What a consensus client chooses about a block it wants built.
+pub struct Attributes {
+    pub timestamp: u64
+    pub prev_randao: beth.primitives.B256
+    pub beneficiary: beth.primitives.Address
+    pub withdrawals: Option<Vec<beth.primitives.Withdrawal>>
+    pub parent_beacon_root: Option<beth.primitives.B256>
+    /// From Amsterdam the consensus client also names the slot.
+    pub slot: Option<u64> = .None
+}
+
+pub struct Built {
+    pub block: beth.primitives.Block
+    pub requests: Vec<Vec<u8>>
+    /// Priority fees the beneficiary earns.
+    pub value: uint.U256
+    /// Empty before Amsterdam.
+    pub access_list: Vec<u8>
+}
+
+/// Builds a block on `parent` from `candidates`, each with its verified sender, in order, leaving out any that are not valid there.
+/// `gas_target` is where the gas limit should drift.
+pub fn build_block(
+    parent_hash: beth.primitives.B256, a: Attributes, candidates: Vec<(beth.primitives.Transaction, beth.primitives.Address)>,
+    config: beth.primitives.ChainConfig, gas_target: u64, key: std.crypto.SipKey, mut recent: Recent,
+) -> Result<Built, BadBlock> needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error } {
+    let .Some(parent) = header(parent_hash)? else { return .Err(.UnknownParent) }
+    if a.timestamp <= parent.timestamp { return .Err(.Timestamp) }
+    let fork = config.fork_at(a.timestamp)
+    let step = std.num.max(parent.gas_limit / 1024, 1) - 1
+    let zero = beth.primitives.B256.ZERO
+    let h = beth.primitives.Header {
+        parent_hash, ommers_hash: EMPTY_OMMERS, beneficiary: a.beneficiary, state_root: zero
+        transactions_root: zero, receipts_root: zero, bloom: [], difficulty: uint.U256.ZERO
+        number: parent.number + 1
+        gas_limit: std.num.clamp(gas_target, parent.gas_limit - step, parent.gas_limit + step)
+        gas_used: 0, timestamp: a.timestamp, extra_data: b"beth", prev_randao: a.prev_randao, nonce: [0; 8]
+        base_fee: next_base_fee(parent)
+    }
+    if a.withdrawals.is_some() != fork.at_least(.Shanghai) || a.parent_beacon_root.is_some() != fork.at_least(.Cancun)
+        || a.slot.is_some() != fork.at_least(.Amsterdam) {
+        return .Err(.FieldForFork)
+    }
+    if a.withdrawals is .Some(ws) { h.withdrawals_root = .Some(withdrawals_root(ws)) }
+    if fork.at_least(.Cancun) {
+        h.excess_blob_gas = .Some(next_excess_blob_gas(parent, fork, config.blobs_at(a.timestamp)))
+        h.parent_beacon_root = a.parent_beacon_root
+    }
+    h.slot = a.slot
+    if !has_state(parent.state_root)? { return .Err(.UnknownParent) }
+    let env = block_env(h, config, ancestors(parent_hash)?)
+    let m = Machine.over(recent.open(parent.state_root), key)
+    m.begin_block(env, a.parent_beacon_root)?
+    let ran = BlockRun { receipts: [], gas_used: 0, blobs_used: 0, requests: [] }
+    let txs: Vec<beth.primitives.Transaction> = []
+    let value = uint.U256.ZERO
+    let bytes: u64 = 0
+    for c in candidates {
+        let tx = c.0
+        let len = beth.rlp.encode_tx(tx).len()
+        // Leaves room for the header and withdrawals under EIP-7934's limit.
+        if bytes + len > MAX_BLOCK_BYTES - 65536 { continue }
+        if m.include(env, mut ran, tx, c.1)? is .Ok(done) {
+            bytes += len
+            value = value.wrapping_add(uint.U256.from_u64(done.gas_used).wrapping_mul(effective_gas_price(tx, h.base_fee).wrapping_sub(h.base_fee)))
+            txs.push(tx.clone())
+        }
+    }
+    match move m.end_block(env, config.deposit_contract, ran.receipts, a.withdrawals)? {
+        .Ok(r) => ran.requests = r
+        .Err(why) => return .Err(why)
+    }
+    h.gas_used = ran.header_gas(fork)
+    if fork.at_least(.Amsterdam) {
+        match move access_list_of(m, h.gas_limit)? {
+            .Ok(list) => ran.access_list = list.rlp
+            .Err(why) => return .Err(why)
+        }
+        h.access_list_hash = .Some(beth.primitives.keccak(ran.access_list))
+    }
+    if fork.at_least(.Cancun) { h.blob_gas_used = .Some(ran.blobs_used * beth.primitives.BLOB_GAS) }
+    if fork.at_least(.Prague) { h.requests_hash = .Some(requests_hash(ran.requests)) }
+    h.bloom = beth.primitives.logs_bloom(ran.receipts)
+    // Nothing is stored: the block comes back through `import_block` if it is chosen.
+    let unused: Vec<beth.trie.Encoded> = []
+    let (root, txs_root, rs_root) = scope {
+        let of_txs = fork { transactions_root(txs) }
+        let of_receipts = fork { receipts_root(ran.receipts) }
+        let root = try { m.world.seal_wide(mut unused)? }
+        let roots = (of_txs.join_ok(), of_receipts.join_ok())
+        (match root { .Ok(x) => x, .Err(e) => fail e }, roots.0, roots.1)
+    }
+    h.state_root = root
+    h.transactions_root = txs_root
+    h.receipts_root = rs_root
+    recent.keep(m.world.into_state(), root)
+    .Ok(Built {
+        block: beth.primitives.Block { header: h, transactions: txs, withdrawals: a.withdrawals.clone() }
+        requests: ran.requests.clone(), value, access_list: ran.access_list.clone()
+    })
+}

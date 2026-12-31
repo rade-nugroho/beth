@@ -1,0 +1,95 @@
+namespace beth.eest
+
+/// Forks in activation order, as `network` names them. The BPO forks change only blob parameters.
+priv const NETWORKS: [str; 12] = [
+    "Paris", "Shanghai", "Cancun", "Prague", "Osaka", "BPO1", "BPO2", "BPO3", "BPO4", "Amsterdam", "AmsterdamBPODecrease", "AmsterdamBPOIncrease",
+]
+
+priv fn network_index(name: str) -> Option<u64> {
+    for i in 0..NETWORKS.len() { if NETWORKS[i] == name { return .Some(i) } }
+    .None
+}
+
+/// The chain rules `network` means, or `None` for a fork Beth does not run.
+priv fn chain_config(t: std.json.Cursor, network: str) -> Option<beth.primitives.ChainConfig> fails { beth.rpc.BadJson } {
+    let first = network.clone()
+    let second = ""
+    let at = network.find("To") ?? 0
+    if at > 0 {
+        first = network[0..at].clone()
+        let end = network.find("AtTime15k") ?? network.len()
+        second = network[at + 2..end].clone()
+    }
+    let .Some(from) = network_index(first) else { return .None }
+    let to = from
+    if !second.is_empty() {
+        // "AmsterdamToBPOIncrease" leaves out the fork that the change follows.
+        let .Some(i) = (if network_index(second) is .Some(k) { Option<u64>.Some(k) } else { network_index("$first$second") }) else { return .None }
+        to = i
+    }
+    let starts: Vec<Option<u64>> = []
+    for i in 0..NETWORKS.len() { starts.push(if i <= from { .Some(0) } else if i <= to { .Some(15000) } else { .None }) }
+    let blobs: Vec<beth.primitives.BlobUpdate> = []
+    if beth.rpc.maybe(t, "config")? is .Some(config) && beth.rpc.maybe(config, "blobSchedule")? is .Some(s) {
+        for i in 2..NETWORKS.len() {
+            let .Some(time) = starts[i] else { continue }
+            if beth.rpc.maybe(s, NETWORKS[i])? is .Some(b) {
+                blobs.push(beth.primitives.BlobUpdate { time, params: read_blob_params(b)? })
+            }
+        }
+    }
+    .Some(beth.primitives.ChainConfig {
+        chain_id: 1, shanghai: starts[1], cancun: starts[2], prague: starts[3], osaka: starts[4], amsterdam: starts[9]
+        deposit_contract: beth.primitives.DEPOSIT_CONTRACT, blobs
+    })
+}
+
+/// Imports every block of a `blockchain_test`, checking that exactly the ones marked invalid are refused.
+priv fn run_blockchain_test(name: str, t: std.json.Cursor, mut r: Report) needs { beth.db.Store, std.tasks.Tasks } fails { beth.rpc.BadJson, beth.db.Error } {
+    let network = beth.rpc.text(beth.rpc.need(t, "network")?, "network")?
+    let .Some(config) = chain_config(t, network)? else {
+        r.skipped += 1
+        return
+    }
+    let genesis = beth.evm.World.new(beth.trie.EMPTY_ROOT, KEY)
+    beth.rpc.load_accounts(mut genesis, beth.rpc.need(t, "pre")?)?
+    let root = genesis.commit()?
+    let first = beth.rlp.decode_block(beth.rpc.read_data(beth.rpc.need(t, "genesisRLP")?, "genesisRLP")?) catch {
+        _ => fail beth.rpc.BadJson { what: "genesisRLP" }
+    }
+    if first.header.state_root != root {
+        r.failures.push("$name: genesis state root ${root.hex()}")
+        return
+    }
+    let head = beth.evm.store_genesis(first.header)?
+    let blocks = beth.rpc.need(t, "blocks")?
+    let n: u64 = 0
+    let recent = beth.evm.Recent.new()
+    while beth.rpc.next_item(mut blocks, "blocks")? is .Some(b) {
+        n += 1
+        let raw = beth.rpc.read_data(beth.rpc.need(b, "rlp")?, "rlp")?
+        let expected = if beth.rpc.maybe(b, "expectException")? is .Some(v) { beth.rpc.text(v, "expectException")? } else { "" }
+        let refused = ""
+        match try { beth.rlp.decode_block(raw)? } {
+            .Err(e) => refused = "undecodable: $e"
+            .Ok(block) => match beth.evm.import_block(block, beth.evm.Known {}, config, KEY, mut recent)? {
+                .Err(e) => refused = "$e"
+                .Ok(hash) => head = hash
+            }
+        }
+        if refused.is_empty() && !expected.is_empty() {
+            r.failures.push("$name: block $n accepted, expected $expected")
+            return
+        }
+        if !refused.is_empty() && expected.is_empty() {
+            r.failures.push("$name: block $n refused: $refused")
+            return
+        }
+    }
+    beth.evm.set_head(head)?
+    if head != beth.rpc.read_b256(beth.rpc.need(t, "lastblockhash")?, "lastblockhash")? {
+        r.failures.push("$name: head is ${head.hex()}")
+        return
+    }
+    r.passed += 1
+}

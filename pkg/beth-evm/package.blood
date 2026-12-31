@@ -1,0 +1,15 @@
+/// `beth.evm`: transaction and block execution, Paris to Osaka. State comes only through `beth.db.Store`.
+Package {
+    name: "beth-evm"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "beth-primitives" }
+        Dep { name: "beth-rlp" }
+        Dep { name: "beth-crypto" }
+        Dep { name: "beth-db" }
+        Dep { name: "beth-trie" }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

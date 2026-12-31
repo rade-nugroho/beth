@@ -1,0 +1,531 @@
+namespace beth.rpc
+
+// The Engine API: how a consensus client delivers blocks, chooses the head and asks for new blocks.
+
+priv const ENGINE_METHODS: [str; 24] = [
+    "engine_newPayloadV1", "engine_newPayloadV2", "engine_newPayloadV3", "engine_newPayloadV4", "engine_newPayloadV5",
+    "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4",
+    "engine_getPayloadV1", "engine_getPayloadV2", "engine_getPayloadV3", "engine_getPayloadV4", "engine_getPayloadV5", "engine_getPayloadV6",
+    "engine_getPayloadBodiesByHashV1", "engine_getPayloadBodiesByRangeV1", "engine_getPayloadBodiesByHashV2", "engine_getPayloadBodiesByRangeV2",
+    "engine_getBlobsV1", "engine_getBlobsV2", "engine_getBlobsV3", "engine_getBlobsV4",
+    "engine_getClientVersionV1",
+]
+
+priv fn unsupported_fork() -> jsonrpc.RpcError { jsonrpc.RpcError.new(-38005, "Unsupported fork") }
+
+/// Whether this method's version covers the fork; for forkchoiceUpdated, of the attributes.
+priv fn covers(method: str, fork: beth.primitives.Fork) -> bool {
+    match method {
+        "engine_newPayloadV1" | "engine_forkchoiceUpdatedV1" | "engine_getPayloadV1" => fork is .Paris
+        "engine_newPayloadV2" | "engine_forkchoiceUpdatedV2" | "engine_getPayloadV2" => !fork.at_least(.Cancun)
+        "engine_newPayloadV3" | "engine_getPayloadV3" => fork is .Cancun
+        "engine_forkchoiceUpdatedV3" => fork.at_least(.Cancun) && !fork.at_least(.Amsterdam)
+        "engine_newPayloadV4" => fork.at_least(.Prague) && !fork.at_least(.Amsterdam)
+        "engine_getPayloadV4" => fork is .Prague
+        "engine_getPayloadV5" => fork is .Osaka
+        "engine_newPayloadV5" | "engine_forkchoiceUpdatedV4" | "engine_getPayloadV6" => fork.at_least(.Amsterdam)
+        _ => false
+    }
+}
+
+priv fn read_withdrawals(c: std.json.Cursor) -> Vec<beth.primitives.Withdrawal> fails { BadJson } {
+    let out: Vec<beth.primitives.Withdrawal> = []
+    let items = c
+    while next_item(mut items, "withdrawals")? is .Some(x) {
+        out.push(beth.primitives.Withdrawal {
+            index: read_u64(need(x, "index")?, "index")?, validator: read_u64(need(x, "validatorIndex")?, "validatorIndex")?
+            address: read_address(need(x, "address")?, "address")?, gwei: read_u64(need(x, "amount")?, "amount")?
+        })
+    }
+    out
+}
+
+/// An execution payload as a block, or why its transactions do not decode.
+priv fn read_payload(c: std.json.Cursor) -> Result<beth.primitives.Block, str> needs { std.tasks.Tasks } fails { BadJson } {
+    let txs: Vec<beth.primitives.Transaction> = []
+    let items = need(c, "transactions")?
+    while next_item(mut items, "transactions")? is .Some(t) {
+        let raw = read_data(t, "transaction")?
+        match move try { beth.rlp.decode_tx(raw)? } {
+            .Ok(tx) => txs.push(tx)
+            .Err(e) => return .Err("transaction ${txs.len()} does not decode: $e")
+        }
+    }
+    let ws: Option<Vec<beth.primitives.Withdrawal>> = if maybe(c, "withdrawals")? is .Some(v) { .Some(read_withdrawals(v)?) } else { .None }
+    let header = beth.primitives.Header {
+        parent_hash: read_b256(need(c, "parentHash")?, "parentHash")?, ommers_hash: beth.evm.EMPTY_OMMERS
+        beneficiary: read_address(need(c, "feeRecipient")?, "feeRecipient")?
+        state_root: read_b256(need(c, "stateRoot")?, "stateRoot")?
+        transactions_root: beth.evm.transactions_root(txs)
+        receipts_root: read_b256(need(c, "receiptsRoot")?, "receiptsRoot")?
+        bloom: read_data(need(c, "logsBloom")?, "logsBloom")?, difficulty: uint.U256.ZERO
+        number: read_u64(need(c, "blockNumber")?, "blockNumber")?
+        gas_limit: read_u64(need(c, "gasLimit")?, "gasLimit")?, gas_used: read_u64(need(c, "gasUsed")?, "gasUsed")?
+        timestamp: read_u64(need(c, "timestamp")?, "timestamp")?
+        extra_data: read_data(need(c, "extraData")?, "extraData")?
+        prev_randao: read_b256(need(c, "prevRandao")?, "prevRandao")?, nonce: [0; 8]
+        base_fee: read_u256(need(c, "baseFeePerGas")?, "baseFeePerGas")?
+        withdrawals_root: if ws is .Some(x) { .Some(beth.evm.withdrawals_root(x)) } else { .None }
+        blob_gas_used: if maybe(c, "blobGasUsed")? is .Some(v) { .Some(read_u64(v, "blobGasUsed")?) } else { .None }
+        excess_blob_gas: if maybe(c, "excessBlobGas")? is .Some(v) { .Some(read_u64(v, "excessBlobGas")?) } else { .None }
+    }
+    .Ok(beth.primitives.Block { header, transactions: txs, withdrawals: ws })
+}
+
+priv fn put_status(mut w: std.json.Writer, status: str, latest: Option<beth.primitives.B256>, why: str) {
+    w.begin_object()
+    w.field_str("status", status)
+    if latest is .Some(h) { w.field_str("latestValidHash", h.hex()) } else { w.field_null("latestValidHash") }
+    if why.is_empty() { w.field_null("validationError") } else { w.field_str("validationError", why) }
+    w.end_object()
+}
+
+priv fn last_valid(n: Node, hash: beth.primitives.B256) -> Option<beth.primitives.B256> {
+    for x in n.invalid { if x.0 == hash { return .Some(x.1) } }
+    .None
+}
+
+priv fn mark_invalid(mut n: Node, hash: beth.primitives.B256, latest: beth.primitives.B256) {
+    if n.invalid.len() >= 512 { n.invalid.drop_front(256) }
+    n.invalid.push((hash, latest))
+}
+
+priv fn new_payload(mut n: Node, method: str, params: std.json.Cursor, mut w: std.json.Writer)
+    needs { beth.db.Store, std.tasks.Tasks } fails { jsonrpc.RpcError, BadJson, beth.db.Error }
+{
+    let p = need_arg(params, 0, "executionPayload")?
+    let time = read_u64(need(p, "timestamp")?, "timestamp")?
+    let fork = n.config.fork_at(time)
+    if !covers(method, fork) { fail unsupported_fork() }
+    // Which fields a payload has is part of the method's structure, not of the block's validity.
+    if maybe(p, "withdrawals")?.is_some() != fork.at_least(.Shanghai) { fail BadJson { what: "withdrawals" } }
+    for k in ["blobGasUsed", "excessBlobGas"] {
+        if maybe(p, k)?.is_some() != fork.at_least(.Cancun) { fail BadJson { what: k.clone() } }
+    }
+    for k in ["blockAccessList", "slotNumber"] {
+        if maybe(p, k)?.is_some() != fork.at_least(.Amsterdam) { fail BadJson { what: k.clone() } }
+    }
+    let claimed = read_b256(need(p, "blockHash")?, "blockHash")?
+    let parent = read_b256(need(p, "parentHash")?, "parentHash")?
+    let block = match move read_payload(p)? {
+        .Ok(b) => b
+        .Err(why) => {
+            put_status(mut w, "INVALID", .None, why)
+            return
+        }
+    }
+    if fork.at_least(.Cancun) {
+        block.header.parent_beacon_root = .Some(read_b256(need_arg(params, 2, "parentBeaconBlockRoot")?, "parentBeaconBlockRoot")?)
+        let have: Vec<beth.primitives.B256> = []
+        for t in block.transactions { for h in t.blob_hashes { have.push(h) } }
+        let want: Vec<beth.primitives.B256> = []
+        let items = need_arg(params, 1, "expectedBlobVersionedHashes")?
+        while next_item(mut items, "expectedBlobVersionedHashes")? is .Some(h) { want.push(read_b256(h, "versioned hash")?) }
+        if have != want {
+            put_status(mut w, "INVALID", .None, "blob versioned hashes do not match")
+            return
+        }
+    }
+    if fork.at_least(.Prague) {
+        let requests: Vec<Vec<u8>> = []
+        let items = need_arg(params, 3, "executionRequests")?
+        while next_item(mut items, "executionRequests")? is .Some(r) {
+            let bytes = read_data(r, "execution request")?
+            // Each is a type and non-empty data, in strictly ascending type order.
+            if bytes.len() < 2 || (!requests.is_empty() && requests[requests.len() - 1][0] >= bytes[0]) { fail BadJson { what: "executionRequests" } }
+            requests.push(bytes)
+        }
+        block.header.requests_hash = .Some(beth.evm.requests_hash(requests))
+    }
+    if fork.at_least(.Amsterdam) {
+        let list = read_data(need(p, "blockAccessList")?, "blockAccessList")?
+        if !beth.rlp.is_access_list(list) {
+            put_status(mut w, "INVALID", .None, "blockAccessList is not a block access list")
+            return
+        }
+        block.header.access_list_hash = .Some(beth.primitives.keccak(list))
+        block.header.slot = .Some(read_u64(need(p, "slotNumber")?, "slotNumber")?)
+    }
+    if beth.rlp.header_hash(block.header) != claimed {
+        put_status(mut w, "INVALID", .None, "blockHash does not match the payload")
+        return
+    }
+    if last_valid(n, parent) is .Some(latest) {
+        mark_invalid(mut n, claimed, latest)
+        put_status(mut w, "INVALID", .Some(latest), "descends from an invalid block")
+        return
+    }
+    let known = beth.evm.Known { senders: n.pool.senders(block.transactions), transactions_root: .Some(block.header.transactions_root) }
+    match beth.evm.import_block(block, known, n.config, n.key, mut n.recent)? {
+        .Ok(_) => put_status(mut w, "VALID", .Some(claimed), "")
+        .Err(.UnknownParent) => {
+            n.wanted = .Some(parent)
+            put_status(mut w, "SYNCING", .None, "")
+        }
+        .Err(why) => {
+            mark_invalid(mut n, claimed, parent)
+            put_status(mut w, "INVALID", .Some(parent), "$why")
+        }
+    }
+}
+
+/// `None` for the zero hash, which means "not decided yet".
+priv fn checkpoint(state: std.json.Cursor, name: str) -> Option<beth.primitives.B256> fails { BadJson } {
+    let h = read_b256(need(state, name)?, name)?
+    if h.is_zero() { .None } else { .Some(h) }
+}
+
+/// Number of the last canonical block on the way down from `h`, itself included, and the hashes above it.
+priv fn fork_point(h: beth.primitives.Header) -> (u64, Vec<beth.primitives.B256>) needs { beth.db.Store } fails { beth.db.Error } {
+    let above: Vec<beth.primitives.B256> = []
+    let at = beth.rlp.header_hash(h)
+    let number = h.number
+    let parent = h.parent_hash
+    while beth.evm.canonical_hash(number)? != .Some(at) && number > 0 {
+        above.push(at)
+        at = parent
+        number -= 1
+        parent = need_header(at)?.parent_hash
+    }
+    (number, above)
+}
+
+priv fn forkchoice(mut n: Node, method: str, params: std.json.Cursor, mut w: std.json.Writer)
+    needs { beth.db.Store, std.tasks.Tasks } fails { jsonrpc.RpcError, BadJson, beth.db.Error }
+{
+    let state = need_arg(params, 0, "forkchoiceState")?
+    // The columns the consensus client keeps. Beth samples no blobs, so it only checks their form.
+    if method == "engine_forkchoiceUpdatedV4" && arg(params, 2) is .Some(c) {
+        if read_data(c, "custodyColumns")?.len() != 16 { fail BadJson { what: "custodyColumns" } }
+    }
+    let head = read_b256(need(state, "headBlockHash")?, "headBlockHash")?
+    let safe = checkpoint(state, "safeBlockHash")?
+    let final = checkpoint(state, "finalizedBlockHash")?
+    let known_head = beth.evm.header(head)?
+    let .Some(h) = known_head else {
+        w.begin_object()
+        w.key("payloadStatus")
+        if last_valid(n, head) is .Some(latest) {
+            put_status(mut w, "INVALID", .Some(latest), "head is an invalid block")
+        } else {
+            n.wanted = .Some(head)
+            put_status(mut w, "SYNCING", .None, "")
+        }
+        w.field_null("payloadId")
+        w.end_object()
+        return
+    }
+    n.wanted = .None
+    let old = head_hash()?
+    let (fork, above) = fork_point(h)?
+    let floor: u64 = if beth.evm.pointer(.Finalized)? is .Some(f) { need_header(f)?.number } else { 0 }
+    if h.number < floor && above.is_empty() {
+        // An ancestor of the finalized block is valid, but there is no going back to it.
+        w.begin_object()
+        w.key("payloadStatus")
+        put_status(mut w, "VALID", .Some(head), "")
+        w.field_null("payloadId")
+        w.end_object()
+        return
+    }
+    for c in [safe, final] {
+        let .Some(x) = c else { continue }
+        let known = beth.evm.header(x)?
+        let .Some(there) = known else { fail jsonrpc.RpcError.new(-38002, "Invalid forkchoice state") }
+        let below = there.number <= std.num.min(fork, h.number) && beth.evm.canonical_hash(there.number)? == .Some(x)
+        if !below && !above.contains(x) { fail jsonrpc.RpcError.new(-38002, "Invalid forkchoice state") }
+    }
+    if fork < floor || !beth.evm.has_state(h.state_root)? { fail jsonrpc.RpcError.new(-38006, "Too deep reorg") }
+    if head != old { beth.evm.set_head(head)? }
+    if safe is .Some(x) { beth.evm.set_pointer(.Safe, x)? }
+    if final is .Some(x) { beth.evm.set_pointer(.Finalized, x)? }
+    if head != old {
+        let s = beth.evm.World.new(h.state_root, n.key)
+        n.pool.prune(mut s, n.config.fork_at(h.timestamp))?
+        if n.keep_states is .Some(keep) { let _ = beth.evm.prune_states(keep)? }
+    }
+
+    let id: Option<u64> = .None
+    if arg(params, 1) is .Some(a) {
+        let time = read_u64(need(a, "timestamp")?, "timestamp")?
+        let beacon = maybe(a, "parentBeaconBlockRoot")?
+        let ws = maybe(a, "withdrawals")?
+        let fork = n.config.fork_at(time)
+        let bad = jsonrpc.RpcError.new(-38003, "Invalid payload attributes")
+        let v4 = method == "engine_forkchoiceUpdatedV4"
+        if beacon.is_some() != (v4 || method == "engine_forkchoiceUpdatedV3") { fail bad }
+        let slot = maybe(a, "slotNumber")?
+        let gas_target = maybe(a, "targetGasLimit")?
+        if slot.is_some() != v4 || gas_target.is_some() != v4 { fail bad }
+        if !covers(method, fork) { fail unsupported_fork() }
+        if ws.is_some() != fork.at_least(.Shanghai) || time <= h.timestamp { fail bad }
+        let attributes = beth.evm.Attributes {
+            timestamp: time, prev_randao: read_b256(need(a, "prevRandao")?, "prevRandao")?
+            beneficiary: read_address(need(a, "suggestedFeeRecipient")?, "suggestedFeeRecipient")?
+            withdrawals: if ws is .Some(v) { .Some(read_withdrawals(v)?) } else { .None }
+            parent_beacon_root: if beacon is .Some(v) { .Some(read_b256(v, "parentBeaconBlockRoot")?) } else { .None }
+            slot: if slot is .Some(v) { .Some(read_u64(v, "slotNumber")?) } else { .None }
+        }
+        let target = if gas_target is .Some(v) { read_u64(v, "targetGasLimit")? } else { GAS_TARGET }
+        id = .Some(open_job(mut n, head, attributes, target))
+    }
+    w.begin_object()
+    w.key("payloadStatus")
+    put_status(mut w, "VALID", .Some(head), "")
+    if id is .Some(x) { w.field_str("payloadId", id_hex(x)) } else { w.field_null("payloadId") }
+    w.end_object()
+}
+
+priv fn id_hex(id: u64) -> str {
+    let b: Vec<u8> = []
+    b.push_u64_be(id)
+    beth.primitives.to_hex(b)
+}
+
+/// The same parent and attributes always give the same id.
+priv fn open_job(mut n: Node, parent: beth.primitives.B256, move a: beth.evm.Attributes, gas_target: u64) -> u64 {
+    let b: Vec<u8> = parent.bytes.to_vec()
+    b.push_u64_be(a.timestamp)
+    b.push_bytes(a.prev_randao.bytes)
+    b.push_bytes(a.beneficiary.bytes)
+    if a.withdrawals is .Some(ws) { b.push_bytes(beth.evm.withdrawals_root(ws).bytes) }
+    if a.parent_beacon_root is .Some(r) { b.push_bytes(r.bytes) }
+    if a.slot is .Some(s) { b.push_u64_be(s) }
+    b.push_u64_be(gas_target)
+    let id = beth.primitives.keccak(b).to_word().low_u64()
+    if n.jobs.any({ j => j.id == id }) { return id }
+    if n.jobs.len() >= 16 { n.jobs.drop_front(8) }
+    n.jobs.push(Job { id, parent, attributes: a, gas_target, built: .None, bundle: beth.rlp.Sidecar.empty() })
+    id
+}
+
+priv fn put_payload(mut w: std.json.Writer, b: beth.primitives.Block, access_list: [u8]) {
+    let h = b.header
+    w.begin_object()
+    w.field_str("parentHash", h.parent_hash.hex())
+    w.field_str("feeRecipient", h.beneficiary.hex())
+    w.field_str("stateRoot", h.state_root.hex())
+    w.field_str("receiptsRoot", h.receipts_root.hex())
+    put_data(mut w, "logsBloom", h.bloom)
+    w.field_str("prevRandao", h.prev_randao.hex())
+    put_u64(mut w, "blockNumber", h.number)
+    put_u64(mut w, "gasLimit", h.gas_limit)
+    put_u64(mut w, "gasUsed", h.gas_used)
+    put_u64(mut w, "timestamp", h.timestamp)
+    put_data(mut w, "extraData", h.extra_data)
+    put_quantity(mut w, "baseFeePerGas", h.base_fee)
+    w.field_str("blockHash", beth.rlp.header_hash(h).hex())
+    w.key("transactions")
+    w.begin_array()
+    for t in b.transactions { w.str(beth.primitives.to_hex(beth.rlp.encode_tx(t))) }
+    w.end_array()
+    if b.withdrawals is .Some(ws) { put_withdrawals(mut w, ws) }
+    if h.blob_gas_used is .Some(x) { put_u64(mut w, "blobGasUsed", x) }
+    if h.excess_blob_gas is .Some(x) { put_u64(mut w, "excessBlobGas", x) }
+    if h.slot is .Some(x) {
+        put_data(mut w, "blockAccessList", access_list)
+        put_u64(mut w, "slotNumber", x)
+    }
+    w.end_object()
+}
+
+priv fn get_payload(mut n: Node, method: str, params: std.json.Cursor, mut w: std.json.Writer)
+    needs { beth.db.Store, std.tasks.Tasks } fails { jsonrpc.RpcError, BadJson, beth.db.Error }
+{
+    let raw = read_data(need_arg(params, 0, "payloadId")?, "payloadId")?
+    let id = beth.primitives.B256.from_slice(raw).to_word().low_u64()
+    let .Some(i) = n.jobs.find_index({ j => j.id == id }) else { fail jsonrpc.RpcError.new(-38001, "Unknown payload") }
+    if !covers(method, n.config.fork_at(n.jobs[i].attributes.timestamp)) { fail unsupported_fork() }
+    if n.jobs[i].built is .None {
+        let parent = need_header(n.jobs[i].parent)?
+        let time = n.jobs[i].attributes.timestamp
+        let fork = n.config.fork_at(time)
+        let blobs = n.config.blobs_at(time)
+        let blob_fee = beth.evm.blob_base_fee(beth.evm.next_excess_blob_gas(parent, fork, blobs), blobs)
+        let txs = n.pool.candidates(beth.evm.next_base_fee(parent), blob_fee, fork.at_least(.Osaka))
+        match move beth.evm.build_block(n.jobs[i].parent, n.jobs[i].attributes, txs, n.config, n.jobs[i].gas_target, n.key, mut n.recent)? {
+            .Ok(b) => {
+                let .Some(bundle) = n.pool.bundle(b.block.transactions) else { fail jsonrpc.RpcError.internal_error("a sidecar of the new block is missing") }
+                n.jobs[i].bundle = bundle
+                n.jobs[i].built = .Some(b)
+            }
+            .Err(why) => fail jsonrpc.RpcError.new(-32000, "cannot build on this head: $why")
+        }
+    }
+    let .Some(b) = n.jobs[i].built else { fail jsonrpc.RpcError.new(-38001, "Unknown payload") }
+    if method == "engine_getPayloadV1" {
+        put_payload(mut w, b.block, b.access_list)
+        return
+    }
+    w.begin_object()
+    w.key("executionPayload")
+    put_payload(mut w, b.block, b.access_list)
+    put_quantity(mut w, "blockValue", b.value)
+    if method != "engine_getPayloadV2" {
+        w.key("blobsBundle")
+        w.begin_object()
+        w.key("commitments")
+        put_items(mut w, n.jobs[i].bundle.commitments, beth.primitives.KZG_BYTES)
+        w.key("proofs")
+        put_items(mut w, n.jobs[i].bundle.proofs, beth.primitives.KZG_BYTES)
+        w.key("blobs")
+        put_items(mut w, n.jobs[i].bundle.blobs, beth.primitives.BLOB_BYTES)
+        w.end_object()
+        w.field_bool("shouldOverrideBuilder", false)
+    }
+    if method == "engine_getPayloadV4" || method == "engine_getPayloadV5" || method == "engine_getPayloadV6" {
+        w.key("executionRequests")
+        w.begin_array()
+        for r in b.requests { w.str(beth.primitives.to_hex(r)) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+/// Every `size` bytes of `joined` as one array of data.
+priv fn put_items(mut w: std.json.Writer, joined: [u8], size: u64) {
+    w.begin_array()
+    for i in 0..joined.len() / size { w.str(beth.primitives.to_hex(joined[i * size..(i + 1) * size])) }
+    w.end_array()
+}
+
+/// Most blobs one `engine_getBlobs` request may name, which is also the least the specification lets a node refuse above.
+priv const MAX_BLOBS: u64 = 128
+
+/// Whether bit `i` of the bitarray is set. Like SSZ's bitvectors, each byte starts at its lowest bit.
+priv fn has_bit(bits: [u8], i: u64) -> bool { bits[i / 8] >> (i % 8).to_u8() & 1 == 1 }
+
+priv fn get_blobs(n: Node, method: str, params: std.json.Cursor, mut w: std.json.Writer) needs { beth.db.Store } fails { jsonrpc.RpcError, BadJson, beth.db.Error } {
+    let v1 = method == "engine_getBlobsV1"
+    if v1 && n.config.fork_at(need_header(head_hash()?)?.timestamp).at_least(.Osaka) { fail unsupported_fork() }
+    let hashes: Vec<beth.primitives.B256> = []
+    let items = need_arg(params, 0, "versionedHashes")?
+    while next_item(mut items, "versionedHashes")? is .Some(h) {
+        if hashes.len() == MAX_BLOBS { fail jsonrpc.RpcError.new(-38004, "Too large request") }
+        hashes.push(read_b256(h, "versionedHashes")?)
+    }
+    let bits: Vec<u8> = []
+    if method == "engine_getBlobsV4" {
+        bits = read_data(need_arg(params, 1, "indicesBitarray")?, "indicesBitarray")?
+        if bits.len() != 16 { fail BadJson { what: "indicesBitarray" } }
+    }
+    if method == "engine_getBlobsV2" && hashes.any({ h => n.pool.blob(h, true) is .None }) {
+        w.null()
+        return
+    }
+    w.begin_array()
+    for h in hashes {
+        let .Some(b) = n.pool.blob(h, !v1) else {
+            w.null()
+            continue
+        }
+        w.begin_object()
+        if bits.is_empty() {
+            put_data(mut w, "blob", b.blob)
+            if v1 {
+                put_data(mut w, "proof", b.proofs)
+            } else {
+                w.key("proofs")
+                put_items(mut w, b.proofs, beth.primitives.KZG_BYTES)
+            }
+        } else {
+            put_cells(mut w, b, bits)
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// The cells `bits` asks for and their proofs. The first half of an extended blob is the blob itself.
+priv fn put_cells(mut w: std.json.Writer, b: PooledBlob, bits: Vec<u8>) {
+    let half = beth.primitives.CELLS_PER_BLOB / 2
+    let all: Vec<u8> = []
+    for i in half / 8..bits.len() { if bits[i] != 0 && all.is_empty() { all = beth.crypto.blob_cells(b.blob) ?? [] } }
+    let cells: [u8] = if all.is_empty() { b.blob } else { all.view_of() }
+    w.key("blob_cells")
+    put_chosen(mut w, cells, beth.crypto.CELL_BYTES, bits)
+    w.key("proofs")
+    put_chosen(mut w, b.proofs, beth.primitives.KZG_BYTES, bits)
+}
+
+priv fn put_chosen(mut w: std.json.Writer, joined: [u8], size: u64, bits: Vec<u8>) {
+    w.begin_array()
+    for i in 0..joined.len() / size { if has_bit(bits, i) { w.str(beth.primitives.to_hex(joined[i * size..(i + 1) * size])) } }
+    w.end_array()
+}
+
+/// Most blocks one `engine_getPayloadBodies` request may name; the specification asks for at least 32.
+priv const MAX_BODIES: u64 = 128
+
+priv fn get_bodies(method: str, params: std.json.Cursor, mut w: std.json.Writer) needs { beth.db.Store } fails { jsonrpc.RpcError, BadJson, beth.db.Error } {
+    let hashes: Vec<Option<beth.primitives.B256>> = []
+    if method.contains("ByHash") {
+        let items = need_arg(params, 0, "blockHashes")?
+        while next_item(mut items, "blockHashes")? is .Some(h) { hashes.push(.Some(read_b256(h, "blockHashes")?)) }
+    } else {
+        let start = read_u64(need_arg(params, 0, "start")?, "start")?
+        let count = read_u64(need_arg(params, 1, "count")?, "count")?
+        if start == 0 || count == 0 { fail jsonrpc.RpcError.invalid_params("start and count must be at least 1") }
+        let head = need_header(head_hash()?)?.number
+        // Blocks past the head are left off the end rather than reported as missing.
+        let last = std.num.min(head, start.saturating_add(count - 1))
+        if start <= last {
+            if last - start >= MAX_BODIES { fail jsonrpc.RpcError.new(-38004, "Too large request") }
+            for i in start..last + 1 { hashes.push(beth.evm.canonical_hash(i)?) }
+        }
+    }
+    if hashes.len() > MAX_BODIES { fail jsonrpc.RpcError.new(-38004, "Too large request") }
+    w.begin_array()
+    for h in hashes {
+        let found: Option<beth.primitives.Block> = if h is .Some(x) { beth.evm.block(x)? } else { .None }
+        let (.Some(b), .Some(hash)) = (found, h) else {
+            w.null()
+            continue
+        }
+        w.begin_object()
+        w.key("transactions")
+        w.begin_array()
+        for t in b.transactions { w.str(beth.primitives.to_hex(beth.rlp.encode_tx(t))) }
+        w.end_array()
+        if b.withdrawals is .Some(ws) { put_withdrawals(mut w, ws) } else { w.field_null("withdrawals") }
+        if method.ends_with("V2") {
+            if beth.evm.access_list(hash)? is .Some(list) { put_data(mut w, "blockAccessList", list) } else { w.field_null("blockAccessList") }
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn engine_call(mut n: Node, method: str, params: std.json.Cursor, mut w: std.json.Writer)
+    needs { beth.db.Store, std.tasks.Tasks } fails { jsonrpc.RpcError, BadJson, beth.db.Error }
+{
+    if method == "engine_exchangeCapabilities" {
+        w.begin_array()
+        for m in ENGINE_METHODS { w.str(m) }
+        w.end_array()
+        return
+    }
+    let known_method = false
+    for m in ENGINE_METHODS { if m == method { known_method = true } }
+    if !known_method { fail jsonrpc.RpcError.method_not_found_name(method) }
+    if method.starts_with("engine_newPayload") {
+        new_payload(mut n, method, params, mut w)?
+    } else if method.starts_with("engine_forkchoiceUpdated") {
+        forkchoice(mut n, method, params, mut w)?
+    } else if method.starts_with("engine_getPayloadBodies") {
+        get_bodies(method, params, mut w)?
+    } else if method.starts_with("engine_getPayload") {
+        get_payload(mut n, method, params, mut w)?
+    } else if method.starts_with("engine_getBlobs") {
+        get_blobs(n, method, params, mut w)?
+    } else {
+        w.begin_array()
+        w.begin_object()
+        w.field_str("code", "BH")
+        w.field_str("name", "Beth")
+        w.field_str("version", VERSION)
+        w.field_str("commit", "0x00000000")
+        w.end_object()
+        w.end_array()
+    }
+}

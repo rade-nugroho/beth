@@ -1,0 +1,9 @@
+namespace beth.primitives
+
+test "keccak agrees with the standard library at every length across three blocks" {
+    let data: Vec<u8> = []
+    for i in 0..420 {
+        assert keccak(data).bytes == std.crypto.keccak256(data)
+        data.push((i * 7 + i / 256).to_u8())
+    }
+}
