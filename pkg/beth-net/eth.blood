@@ -195,7 +195,6 @@ priv fn read_hello(body: [u8]) -> (str, u64) fails { Error } {
 }
 
 /// Where our chain starts and how far it goes.
-@derive(Copy)
 pub struct ChainTip { pub genesis: beth.primitives.B256, pub genesis_time: u64, pub head: beth.primitives.B256, pub number: u64, pub time: u64 }
 
 pub fn chain_tip() -> ChainTip needs { beth.db.Store } fails { beth.db.Error } {

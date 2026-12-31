@@ -16,7 +16,6 @@ priv const TABLE_PER_SUBNET: u64 = 10
 priv const MAX_MISSES: u64 = 3
 priv const MAX_SILENT_LOOKUPS: u64 = 5
 
-@derive(Copy)
 priv struct Entry { node: Node, bucket: u64, spare: bool, heard: u64, misses: u64, silent: u64 }
 
 pub struct Table { priv me: beth.primitives.B256, priv entries: Vec<Entry> }
@@ -95,7 +94,7 @@ pub fn Table.add(mut t: Table, node: Node, now: u64) -> bool {
                 return false
             }
         }
-        t.entries[i].node = node
+        t.entries[i].node = node.clone()
         t.entries[i].heard = now
         t.entries[i].misses = 0
         return true
@@ -104,7 +103,7 @@ pub fn Table.add(mut t: Table, node: Node, now: u64) -> bool {
     if t.is_crowded(bucket, node.ip) { return false }
     let spare = t.entries.count({ e => e.bucket == bucket && !e.spare }) >= BUCKET_SIZE
     if spare && t.entries.count({ e => e.bucket == bucket && e.spare }) >= BUCKET_SPARES { return false }
-    t.entries.push(Entry { node, bucket, spare, heard: now, misses: 0, silent: 0 })
+    t.entries.push(Entry { node: node.clone(), bucket, spare, heard: now, misses: 0, silent: 0 })
     true
 }
 
@@ -155,7 +154,7 @@ priv fn insert_near(mut list: Vec<Node>, target: beth.primitives.B256, node: Nod
     let at = list.len()
     while at > 0 && nearer(target, node.id, list[at - 1].id) is .Less { at -= 1 }
     if at >= n { return false }
-    list.insert(at, node) ?? ()
+    list.insert(at, node.clone()) ?? ()
     list.truncate(n)
     true
 }

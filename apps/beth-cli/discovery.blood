@@ -50,16 +50,16 @@ priv fn discover(settings: beth.net.Settings, fd: view std.os.Fd, dialer: view S
                 follow_at = now + 5 * SECOND
             }
             let pause = if d.is_waiting() { SECOND / 20 } else { SECOND / 5 }
-            let ready = is_ready(fd, .of(.Readable), now + pause) catch { _ => {
+            let ready = is_ready(fd, .of(.Readable), now + pause) catch { std.sys.IoError { .. } => {
                 std.sys.Clock.sleep(std.time.millis(100))
                 false
             } }
             if ready {
                 for _ in 0..DATAGRAMS_AT_ONCE {
                     buf.clear()
-                    let got = std.sys.Net.recv_from(fd, mut buf, MAX_DATAGRAM) catch { _ => break }
+                    let got = std.sys.Net.recv_from(fd, mut buf, MAX_DATAGRAM) catch { std.sys.IoError { .. } => break }
                     // Anyone can send anything, so a refusal is not worth a line in the log.
-                    if got.addr is .V4 { ip, port } { d.receive(ip.addr, port, buf) catch { _refused => {} } }
+                    if got.addr is .V4 { ip, port } { d.receive(ip.addr, port, buf) ?? () }
                 }
             }
             d.tick()

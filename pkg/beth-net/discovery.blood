@@ -84,7 +84,6 @@ priv struct Contact {
 @derive(Copy, Eq)
 priv enum Want { Pong, Neighbors, Record }
 
-@derive(Copy)
 priv struct Ask {
     node: Node
     want: Want
@@ -102,7 +101,6 @@ priv struct Ask {
 @derive(Copy, Eq)
 priv enum Stage { New, Proving, Asked, Done, Dead }
 
-@derive(Copy)
 priv struct Step { node: Node, stage: Stage }
 
 pub struct Discovery {
@@ -160,7 +158,7 @@ pub fn Discovery.new(move s: Settings) -> Discovery needs { Datagrams } fails { 
     let head_time = s.genesis_time
     let now = Datagrams.now()
     let d = Discovery {
-        fork: fork_id(s.config, s.genesis, s.genesis_time, head_time), head_time, seq: Datagrams.unix() * 1000, record: [], me
+        fork: fork_id(s.config, s.genesis, s.genesis_time, head_time), head_time, seq: Datagrams.unix() * 1000, record: [], me: me.clone()
         table: Table.new(me.id), contacts: std.SecureMap.with_key(key), asks: [], records: [], target: me.key.bytes, steps: [], questions: 0
         looking: false, met: 0, lookups: 0, ended: now, pause: LOOKUP_EVERY, checked: now, found: [], second: 0, total: 0
         by_address: std.SecureMap.with_key(key), seen: std.SecureMap.with_key(key), seen_before: std.SecureMap.with_key(key), seen_since: now
@@ -208,7 +206,7 @@ priv fn recently(at: Option<u64>, span: u64, now: u64) -> bool { at is .Some(t) 
 
 priv fn Discovery.send(d: Discovery, to: Node, kind: u8, body: Vec<u8>) -> beth.primitives.B256 needs { Datagrams } {
     // The key was checked when `d` was made.
-    let (packet, hash) = seal_packet(d.s.secret, kind, body) catch { _ => return beth.primitives.B256.ZERO }
+    let (packet, hash) = seal_packet(d.s.secret, kind, body) catch { beth.crypto.KeyError.InvalidSecret | beth.crypto.KeyError.InvalidPoint => return beth.primitives.B256.ZERO }
     Datagrams.send(to.ip, to.udp, packet)
     hash
 }
@@ -223,7 +221,7 @@ priv fn ask(mut d: Discovery, node: Node, want: Want, inbound: bool) -> bool nee
         .Record => d.send(node, ENR_REQUEST_PACKET, enr_request_body(expires))
     }
     let now = Datagrams.now()
-    d.asks.push(Ask { node, want, hash, until: now + ANSWER_IN, inbound, pinged_us: if inbound { .Some(now) } else { .None }, answered: false, got: 0 })
+    d.asks.push(Ask { node: node.clone(), want, hash, until: now + ANSWER_IN, inbound, pinged_us: if inbound { .Some(now) } else { .None }, answered: false, got: 0 })
     true
 }
 
@@ -319,13 +317,13 @@ priv fn Discovery.on_ping(mut d: Discovery, from: Node, hash: beth.primitives.B2
     }
 }
 
-priv fn Discovery.on_pong(mut d: Discovery, from: Node, ping: beth.primitives.B256, seq: u64, now: u64) needs { Datagrams } fails { Refused } {
+priv fn Discovery.on_pong(mut d: Discovery, from: Node, ping: beth.primitives.B256, seq: u64, now: u64) fails { Refused } {
     let .Some(i) = d.asked(from.id, from.ip, .Pong) else { fail .Unsolicited }
     let a = d.asks[i]
     if a.hash != ping { fail .Unsolicited }
     let _ = d.asks.swap_remove(i) ?? a
-    let c = Contact { node: a.node, answered: now, pinged_us: a.pinged_us, record_asked: .None, seq: 0, fits: false }
-    if d.contacts.get_cloned(from.id) is .Some(old) {
+    let c = Contact { node: a.node.clone(), answered: now, pinged_us: a.pinged_us, record_asked: .None, seq: 0, fits: false }
+    if d.contacts.get_view(from.id) is .Some(old) {
         if c.pinged_us is .None { c.pinged_us = old.pinged_us }
         if old.node.ip == from.ip {
             c.record_asked = old.record_asked
@@ -367,7 +365,7 @@ priv fn Discovery.want_record(mut d: Discovery, id: beth.primitives.B256, seq: u
 /// Sends the closest nodes we know, which all have answered us.
 priv fn Discovery.tell_neighbors(d: Discovery, to: Node, target: [u8; 64]) needs { Datagrams } {
     let near: Vec<Node> = []
-    for n in d.table.closest(beth.primitives.keccak(target), BUCKET_SIZE) { if n.id != to.id && may_relay(to.ip, n.ip) { near.push(n) } }
+    for n in d.table.closest(beth.primitives.keccak(target), BUCKET_SIZE) { if n.id != to.id && may_relay(to.ip, n.ip) { near.push(n.clone()) } }
     let expires = Datagrams.unix() + VALID_FOR
     let at: u64 = 0
     while true {
@@ -426,7 +424,7 @@ priv fn consider(mut d: Discovery, node: Node) {
     let at = d.steps.len()
     while at > 0 && nearer(target, node.id, d.steps[at - 1].node.id) is .Less { at -= 1 }
     if at >= MAX_STEPS { return }
-    d.steps.insert(at, Step { node, stage: .New }) ?? ()
+    d.steps.insert(at, Step { node: node.clone(), stage: .New }) ?? ()
     d.steps.truncate(MAX_STEPS)
 }
 

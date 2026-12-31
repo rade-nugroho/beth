@@ -43,7 +43,7 @@ priv fn pass(air: view Shared<Mutex<Air>>, mut nodes: Vec<Discovery>, down: u64,
         }
         for f in flying {
             let i = index_of(f.to)
-            if i < down && i < nodes.len() { provide { Radio(air, f.to) } { nodes[i].receive(f.from, PORT, f.packet) catch { _ => {} } } }
+            if i < down && i < nodes.len() { provide { Radio(air, f.to) } { nodes[i].receive(f.from, PORT, f.packet) ?? () } }
         }
         for i in 0..std.num.min(down, nodes.len()) { provide { Radio(air, home_of(i)) } { nodes[i].tick() } }
     }
@@ -55,7 +55,7 @@ test "nodes that know one node find each other, and those that vanish are forgot
     let first = Node.new(beth.crypto.public_key(uint.U256.from_u64(1000))?, home_of(0), PORT, PORT)
     let nodes: Vec<Discovery> = []
     for i in 0..14u64 {
-        let s = settings(i, home_of(i), [first])
+        let s = settings(i, home_of(i), [first.clone()])
         if i == 13 {
             s.config.prague = .Some(1742999999)
             s.config.blobs = []
@@ -198,7 +198,7 @@ test "a stranger gets a pong and a ping, and more only after answering" {
     let (enr, _) = seal_packet(key, ENR_REQUEST_PACKET, enr_request_body(soon + 1))?
     assert hit(air, mut d, who.ip, enr).1 is .None
     // Answers nobody asked for.
-    for x in [seal_packet(key, NEIGHBORS_PACKET, neighbors_body([who], soon))?, seal_packet(key, ENR_RESPONSE_PACKET, enr_response_body(asked, d.record))?] {
+    for x in [seal_packet(key, NEIGHBORS_PACKET, neighbors_body([who.clone()], soon))?, seal_packet(key, ENR_RESPONSE_PACKET, enr_response_body(asked, d.record))?] {
         assert hit(air, mut d, who.ip, x.0) == (0, .Some(.Unsolicited))
     }
     // Ourselves, and addresses that are nobody's.
@@ -253,7 +253,7 @@ test "a record is taken only from the node it describes" {
     let d = provide { Radio(air, home_of(0)) } { Discovery.new(settings(0, home_of(0), []))? }
     let key = uint.U256.from_u64(77)
     let who = Node.new(beth.crypto.public_key(key)?, home_of(7), PORT, PORT)
-    d.contacts.insert(who.id, Contact { node: who, answered: 5000, pinged_us: .Some(5000), record_asked: .None, seq: 0, fits: false })
+    d.contacts.insert(who.id, Contact { node: who.clone(), answered: 5000, pinged_us: .Some(5000), record_asked: .None, seq: 0, fits: false })
     let other = uint.U256.from_u64(78)
     let good = Record { seq: 3, key: who.key, ip: .Some(home_of(9)), udp: PORT, tcp: 30304, fork: .Some(d.fork) }
     let answers = [

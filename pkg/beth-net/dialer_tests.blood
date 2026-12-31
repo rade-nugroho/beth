@@ -7,7 +7,7 @@ priv fn prospect(n: u64, ip: u32) -> Node {
 test "an address range gets no more than its share of sessions" {
     let me = prospect(9999, 0x01010101)
     let named = prospect(9998, 0x05050501)
-    let d = Dialer.new([me, named], KEY)
+    let d = Dialer.new([me.clone(), named.clone()], KEY)
     d.offer(me, 1)
     d.offer(named, 1)
     d.offer(Node { tcp: 0, ..prospect(9997, 0x01020304) }, 1)

@@ -6,7 +6,6 @@ namespace beth.net
 priv const MAX_RECORD: u64 = 300
 
 /// Where a node says, or has shown, that it can be reached. IPv4 only.
-@derive(Copy)
 pub struct Node {
     pub key: beth.crypto.PublicKey
     /// keccak256 of the key: the node's place in the table.

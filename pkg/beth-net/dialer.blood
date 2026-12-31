@@ -26,7 +26,6 @@ pub enum Visit {
     Useless
 }
 
-@derive(Copy)
 priv struct Prospect { node: Node, open: bool, failures: u64, tried: u64, not_before: u64 }
 
 pub struct Dialer {
@@ -42,7 +41,7 @@ pub fn Dialer.offer(mut d: Dialer, node: Node, now: u64) {
     if node.tcp == 0 || is_special(node.ip) || d.named.find_index({ n => n.id == node.id }) is .Some(_) { return }
     if d.prospects.get_cloned(node.id) is .Some(p) {
         // A new address starts afresh, unless it is a way around the wait.
-        if !p.open { d.prospects.insert(node.id, Prospect { node, ..p }) }
+        if !p.open { d.prospects.insert(node.id, Prospect { node: node.clone(), ..p }) }
         return
     }
     let near: u64 = 0
@@ -57,7 +56,7 @@ pub fn Dialer.offer(mut d: Dialer, node: Node, now: u64) {
         let .Some(w) = worst else { return }
         let _ = d.prospects.remove(w.node.id)
     }
-    d.prospects.insert(node.id, Prospect { node, open: false, failures: 0, tried: 0, not_before: now })
+    d.prospects.insert(node.id, Prospect { node: node.clone(), open: false, failures: 0, tried: 0, not_before: now })
 }
 
 /// Whether the address ranges of `ip` have room for one more session.
@@ -83,8 +82,9 @@ pub fn Dialer.next(mut d: Dialer, now: u64) -> Option<Node> {
         if better && d.has_room(p.node.ip) { best = .Some(p) }
     }
     let .Some(p) = best else { return .None }
-    d.prospects.insert(p.node.id, Prospect { open: true, tried: now, ..p })
-    .Some(p.node)
+    let node = p.node.clone()
+    d.prospects.insert(node.id, Prospect { open: true, tried: now, ..p })
+    .Some(node)
 }
 
 pub fn Dialer.done(mut d: Dialer, id: beth.primitives.B256, visit: Visit, now: u64) {

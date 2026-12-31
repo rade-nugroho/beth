@@ -1,4 +1,4 @@
-/// `beth.net`: devp2p's RLPx transport and the `eth` protocol, over a `Wire` effect the program supplies.
+/// `beth.net`: devp2p's RLPx transport, the `eth` protocol and node discovery, over the `Wire` and `Datagrams` effects the program supplies.
 Package {
     name: "beth-net"
     src: "."
