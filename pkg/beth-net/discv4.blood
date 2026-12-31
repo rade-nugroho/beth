@@ -1,0 +1,188 @@
+namespace beth.net
+
+// Packets of the Node Discovery Protocol, version 4 (`discv4.md`, with EIP-868's record requests).
+
+/// Largest packet the protocol allows.
+pub const MAX_PACKET: u64 = 1280
+/// Hash, signature and type.
+priv const PACKET_HEAD: u64 = 32 + 65 + 1
+/// Nodes in one Neighbors packet, so that it fits even with IPv6 addresses.
+priv const NEIGHBORS_EACH: u64 = 12
+
+/// Why a packet was dropped. None of these is worth an answer.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// Not a packet of this protocol: too long, too short, a wrong hash or not the fields its type has.
+    Malformed
+    BadSignature
+    /// Older than its sender allows, or valid for longer than any client asks.
+    Expired
+    Replayed
+    /// An answer to nothing that was asked.
+    Unsolicited
+    /// A request from a node that has not shown that it receives what is sent to its address.
+    Unproven
+    /// Its address, or everyone together, has sent too much this second.
+    TooMany
+}
+
+priv enum Message {
+    Ping { tcp: u16, expires: u64, seq: u64 }
+    Pong { ping: beth.primitives.B256, expires: u64, seq: u64 }
+    FindNode { target: [u8; 64], expires: u64 }
+    Neighbors { nodes: Vec<Node>, expires: u64 }
+    EnrRequest { expires: u64 }
+    EnrResponse { request: beth.primitives.B256, record: Vec<u8> }
+}
+
+priv const PING_PACKET: u8 = 1
+priv const PONG_PACKET: u8 = 2
+priv const FIND_PACKET: u8 = 3
+priv const NEIGHBORS_PACKET: u8 = 4
+priv const ENR_REQUEST_PACKET: u8 = 5
+priv const ENR_RESPONSE_PACKET: u8 = 6
+
+/// Signs a packet. Returns it with its hash, which answers refer to.
+priv fn seal_packet(secret: uint.U256, kind: u8, body: [u8]) -> (Vec<u8>, beth.primitives.B256) fails { beth.crypto.KeyError } {
+    let signed: Vec<u8> = [kind]
+    signed.push_bytes(body)
+    let sig = beth.crypto.sign(beth.primitives.keccak(signed), secret)?
+    let rest: Vec<u8> = sig.r.to_be_bytes().to_vec()
+    rest.push_bytes(sig.s.to_be_bytes())
+    rest.push(sig.y_parity)
+    rest.push_bytes(signed)
+    let hash = beth.primitives.keccak(rest)
+    let out: Vec<u8> = hash.bytes.to_vec()
+    out.push_bytes(rest)
+    (out, hash)
+}
+
+/// The hash a packet starts with, once it is known to be the right one.
+priv fn packet_hash(p: [u8]) -> beth.primitives.B256 fails { Refused } {
+    if p.len() <= PACKET_HEAD || p.len() > MAX_PACKET { fail .Malformed }
+    let hash = beth.primitives.keccak(p[32..])
+    if hash.bytes != p[0..32] { fail .Malformed }
+    hash
+}
+
+/// Who signed a packet whose hash was checked.
+priv fn packet_signer(p: [u8]) -> beth.crypto.PublicKey fails { Refused } requires p.len() > PACKET_HEAD {
+    let sig = beth.crypto.Signature { r: word_of(p[32..64]), s: word_of(p[64..96]), y_parity: p[96] }
+    beth.crypto.recover(beth.primitives.keccak(p[97..]), sig) ?? fail .BadSignature
+}
+
+/// An address and its UDP and TCP ports. The address is `None` when it is not an IPv4 one.
+priv fn read_endpoint(mut r: beth.rlp.Reader) -> (Option<u32>, u16, u16) fails { beth.rlp.Error } {
+    let b = r.bytes()?
+    let ip: Option<u32> = if b.len() == 4 { .Some(ipv4_of(b)) } else { .None }
+    (ip, read_port(mut r)?, read_port(mut r)?)
+}
+
+/// Reads a packet's fields. Fields and bytes after those the protocol names are ignored, as EIP-8 asks.
+priv fn read_message(p: [u8]) -> Message fails { Refused } requires p.len() > PACKET_HEAD {
+    try {
+        let top = beth.rlp.Reader.new(p[PACKET_HEAD..])
+        let r = top.list()?
+        match p[97] {
+            k if k == PING_PACKET => {
+                let _ = r.raw()?
+                let from = r.list()?
+                let (_, _, tcp) = read_endpoint(mut from)?
+                let _ = r.list()?
+                .Ping { tcp, expires: r.u64()?, seq: if r.is_done() { 0 } else { r.u64()? } }
+            }
+            k if k == PONG_PACKET => {
+                let _ = r.list()?
+                .Pong { ping: r.b256()?, expires: r.u64()?, seq: if r.is_done() { 0 } else { r.u64()? } }
+            }
+            k if k == FIND_PACKET => {
+                let b = r.bytes()?
+                if b.len() != 64 { fail beth.rlp.Error.WrongLength }
+                .FindNode { target: key_from(b).bytes, expires: r.u64()? }
+            }
+            k if k == NEIGHBORS_PACKET => {
+                let nodes: Vec<Node> = []
+                let list = r.list()?
+                while !list.is_done() {
+                    let n = list.list()?
+                    let (ip, udp, tcp) = read_endpoint(mut n)?
+                    let key = n.bytes()?
+                    if key.len() != 64 { fail beth.rlp.Error.WrongLength }
+                    if ip is .Some(at) { nodes.push(Node.new(key_from(key), at, udp, tcp)) }
+                }
+                .Neighbors { nodes, expires: r.u64()? }
+            }
+            k if k == ENR_REQUEST_PACKET => .EnrRequest { expires: r.u64()? }
+            k if k == ENR_RESPONSE_PACKET => .EnrResponse { request: r.b256()?, record: r.raw()?.to_vec() }
+            _ => fail beth.rlp.Error.UnknownType
+        }
+    } catch { _ => fail Refused.Malformed }
+}
+
+priv fn put_endpoint(mut b: Vec<u8>, ip: u32, udp: u16, tcp: u16) {
+    let at = b.len()
+    beth.rlp.put_bytes(mut b, ipv4_bytes(ip))
+    beth.rlp.put_u64(mut b, udp.to_u64())
+    beth.rlp.put_u64(mut b, tcp.to_u64())
+    beth.rlp.wrap_list(mut b, at)
+}
+
+priv fn ping_body(me: Node, to: Node, expires: u64, seq: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_u64(mut b, 4)
+    put_endpoint(mut b, me.ip, me.udp, me.tcp)
+    put_endpoint(mut b, to.ip, to.udp, 0)
+    beth.rlp.put_u64(mut b, expires)
+    beth.rlp.put_u64(mut b, seq)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+priv fn pong_body(ip: u32, udp: u16, tcp: u16, ping: beth.primitives.B256, expires: u64, seq: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put_endpoint(mut b, ip, udp, tcp)
+    beth.rlp.put_bytes(mut b, ping.bytes)
+    beth.rlp.put_u64(mut b, expires)
+    beth.rlp.put_u64(mut b, seq)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+priv fn find_body(target: [u8; 64], expires: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_bytes(mut b, target)
+    beth.rlp.put_u64(mut b, expires)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+priv fn neighbors_body(nodes: [Node], expires: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for n in nodes {
+        let at = b.len()
+        beth.rlp.put_bytes(mut b, ipv4_bytes(n.ip))
+        beth.rlp.put_u64(mut b, n.udp.to_u64())
+        beth.rlp.put_u64(mut b, n.tcp.to_u64())
+        beth.rlp.put_bytes(mut b, n.key.bytes)
+        beth.rlp.wrap_list(mut b, at)
+    }
+    beth.rlp.wrap_list(mut b, 0)
+    beth.rlp.put_u64(mut b, expires)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+priv fn enr_request_body(expires: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_u64(mut b, expires)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+priv fn enr_response_body(request: beth.primitives.B256, record: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_bytes(mut b, request.bytes)
+    b.push_bytes(record)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}

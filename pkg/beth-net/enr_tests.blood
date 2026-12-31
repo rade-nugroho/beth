@@ -1,0 +1,84 @@
+namespace beth.net
+
+priv const TEST_SECRET: str = "b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291"
+
+priv fn record_bytes(s: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(s[4..]), .UrlNoPad) ?? [] }
+
+// The example of `enr.md`.
+test "the published record is read and written" {
+    let raw = record_bytes("enr:-IS4QHCYrYZbAKWCBRlAy5zzaDZXJBGkcnh4MHcBFZntXNFrdvJjX04jRzjzCBOonrkTfj499SZuOh8R33Ls8RRcy5wBgmlkgnY0gmlwhH8AAAGJc2VjcDI1NmsxoQPKY0yuDUmstAHYpMa2_oxVtw0RW_QAdpzBQA8yWM0xOIN1ZHCCdl8")
+    let r = read_record(raw)?
+    assert r.seq == 1 && r.ip == .Some(0x7f000001) && r.udp == 30303 && r.tcp == 0 && r.fork is .None
+    let secret = uint.U256.parse_hex(TEST_SECRET)?
+    assert r.key == beth.crypto.public_key(secret)?
+    assert Node.new(r.key, 0, 0, 0).id.hex() == "0xa448f24c6d18e575453db13171562b71999873db5b286df957af199ec94617f7"
+    // go-ethereum signs with the same deterministic nonce, so writing gives the same bytes.
+    assert write_record(secret, r)? == raw
+    for i in 0..raw.len() {
+        assert (try { read_record(raw.slice(0, i))? }) is .Err(_)
+        let bad = raw.clone()
+        bad[i] ^= 1
+        assert (try { read_record(bad)? }) is .Err(_)
+    }
+}
+
+test "a record carries the fork id" {
+    let secret = uint.U256.from_u64(5)
+    let r = Record { seq: std.u64.MAX, key: beth.crypto.public_key(secret)?, ip: .Some(0xffffffff), udp: 65535, tcp: 65535, fork: .Some((0xffffffff, std.u64.MAX)) }
+    let raw = write_record(secret, r)?
+    let back = read_record(raw)?
+    assert raw.len() < MAX_RECORD && back.fork == r.fork && back.seq == r.seq && back.ip == r.ip && back.tcp == 65535 && back.udp == 65535
+}
+
+/// A record with these pairs, correctly signed.
+priv fn signed_pairs(pairs: Vec<u8>) -> Vec<u8> fails { beth.crypto.KeyError } {
+    let b: Vec<u8> = [1]
+    b.push_bytes(pairs)
+    let list = b.clone()
+    beth.rlp.wrap_list(mut list, 0)
+    let sig = beth.crypto.sign(beth.primitives.keccak(list), uint.U256.from_u64(5))?
+    let flat: Vec<u8> = sig.r.to_be_bytes().to_vec()
+    flat.push_bytes(sig.s.to_be_bytes())
+    let out: Vec<u8> = []
+    beth.rlp.put_bytes(mut out, flat)
+    out.push_bytes(b)
+    beth.rlp.wrap_list(mut out, 0)
+    out
+}
+
+priv fn join(a: Vec<u8>, b: Vec<u8>, c: Vec<u8>) -> Vec<u8> {
+    let v = a.clone()
+    v.push_bytes(b)
+    v.push_bytes(c)
+    v
+}
+
+test "a record must be sorted, small and of the v4 scheme" {
+    let key: Vec<u8> = []
+    beth.rlp.put_bytes(mut key, b"secp256k1")
+    beth.rlp.put_bytes(mut key, beth.crypto.public_key(uint.U256.from_u64(5))?.compress())
+    let id: Vec<u8> = b"\x82id\x82v4"
+    assert read_record(signed_pairs(join(id, key, []))?)?.seq == 1
+    // An unknown pair may hold a list.
+    assert read_record(signed_pairs(join(id, key, b"\x83zzz\xc2\x01\x02"))?)?.seq == 1
+    for bad in [join(key, id, []), join(id, id, key), join(b"\x82id\x82v5", key, []), key.clone(), join(id, [], []), join(id, key, b"\x83udp\x83\x01\x00\x00")] {
+        let raw = signed_pairs(bad)?
+        assert (try { read_record(raw)? }) is .Err(_)
+    }
+    let large: Vec<u8> = b"\x83zzz"
+    beth.rlp.put_bytes(mut large, [7u8; 200])
+    let raw = signed_pairs(join(id, key, large))?
+    assert (try { read_record(raw)? }) is .Err(.TooLarge)
+}
+
+test "nodes to start from are read from either form" {
+    let key = "d860a01f9722d78051619d1e2351aba3f43f943f6f00718d1b9baa4101932a1f5011f16bb2b1bb35db20d6fe28fa0bf09636d26a87d31de9ec6203eeedb1f666"
+    let n = parse_node("enode://$key@18.138.108.67:30303")?
+    assert n.ip == 0x128a6c43 && n.udp == 30303 && n.tcp == 30303
+    let m = parse_node("enode://$key@18.138.108.67:0?discport=20153")?
+    assert m.udp == 20153 && m.tcp == 0 && m.id == n.id
+    for bad in ["", "enr:", "enr:ĳĳ", "enode://", "enode://$key@", "enode://$key@1.2.3.4", "enode://$key@1.2.3.4:0", "enode://$key@1.2.3.4:5?discport=70000"
+        "enode://$key@1.2.3.4:5?x", "enode://$key@[::1]:5", "enode://${key[1..]}g@1.2.3.4:5", "enode://${"é".repeat(64)}@1.2.3.4:5"] {
+        assert (try { parse_node(bad)? }) is .Err(_)
+    }
+}

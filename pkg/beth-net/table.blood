@@ -1,0 +1,161 @@
+namespace beth.net
+
+// The Kademlia table: nodes that answered a ping, sorted by how far their id is from ours. The limits
+// per /24 are go-ethereum's; they keep the owner of one address range from filling the table.
+
+/// Nodes in a bucket, and those kept aside in case one of them goes.
+priv const BUCKET_SIZE: u64 = 16
+priv const BUCKET_SPARES: u64 = 10
+/// Distances have 256 bits. Nodes closer than this share the first bucket, since random ids hardly ever are.
+priv const NEAREST_BITS: u64 = 240
+priv const BUCKETS: u64 = 256 - NEAREST_BITS + 1
+/// Nodes of one /24, spares included, in a bucket and in the table.
+priv const BUCKET_PER_SUBNET: u64 = 2
+priv const TABLE_PER_SUBNET: u64 = 10
+/// Pings in a row, and lookups in a row, that a node may leave unanswered.
+priv const MAX_MISSES: u64 = 3
+priv const MAX_SILENT_LOOKUPS: u64 = 5
+
+@derive(Copy)
+priv struct Entry { node: Node, bucket: u64, spare: bool, heard: u64, misses: u64, silent: u64 }
+
+pub struct Table { priv me: beth.primitives.B256, priv entries: Vec<Entry> }
+
+priv fn is_loopback(ip: u32) -> bool { ip >> 24 == 127 }
+
+/// Loopback, private and link-local addresses, which no stranger can claim.
+priv fn is_local(ip: u32) -> bool { is_loopback(ip) || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe }
+
+/// Addresses that never belong to a node: unassigned, documentation, relay, benchmark, multicast and reserved ones.
+priv fn is_special(ip: u32) -> bool {
+    if ip >> 24 == 0 || ip >> 28 >= 14 || ip >> 17 == 0xc612 >> 1 { return true }
+    for net in [0xc00000u32, 0xc00002, 0xc01fc4, 0xc034c1, 0xc05863, 0xc0af30, 0xc63364, 0xcb0071] { if ip >> 8 == net { return true } }
+    false
+}
+
+/// Whether to believe a node at `from` that says there is another at `ip`. Local addresses only count from
+/// inside, so a stranger cannot point us at machines of our own network.
+priv fn may_relay(from: u32, ip: u32) -> bool {
+    !is_special(ip) && (!is_loopback(ip) || is_loopback(from)) && (!is_local(ip) || is_local(from))
+}
+
+/// Which of two ids is closer to `target`.
+priv fn nearer(target: beth.primitives.B256, a: beth.primitives.B256, b: beth.primitives.B256) -> std.Ordering {
+    for i in 0..32 {
+        let x = a.bytes[i] ^ target.bytes[i]
+        let y = b.bytes[i] ^ target.bytes[i]
+        if x != y { return x.cmp(y) }
+    }
+    .Equal
+}
+
+priv fn bucket_of(me: beth.primitives.B256, id: beth.primitives.B256) -> u64 {
+    for i in 0..32 {
+        let x = me.bytes[i] ^ id.bytes[i]
+        if x != 0 {
+            let bits: u64 = 8 * (32 - i) - (x.to_u32().leading_zeros().to_u64() - 24)
+            return if bits > NEAREST_BITS { bits - NEAREST_BITS } else { 0 }
+        }
+    }
+    0
+}
+
+pub fn Table.new(me: beth.primitives.B256) -> Table { Table { me, entries: [] } }
+
+/// Nodes in the table, without the spares.
+pub fn Table.len(t: Table) -> u64 { t.entries.count({ e => !e.spare }) }
+
+priv fn place_of(t: Table, id: beth.primitives.B256) -> Option<u64> { t.entries.find_index({ e => e.node.id == id }) }
+
+/// Whether the /24 of `ip` already has its share.
+priv fn Table.is_crowded(t: Table, bucket: u64, ip: u32) -> bool {
+    if is_local(ip) { return false }
+    let all: u64 = 0
+    let here: u64 = 0
+    for e in t.entries {
+        if e.node.ip >> 8 == ip >> 8 {
+            all += 1
+            if e.bucket == bucket { here += 1 }
+        }
+    }
+    all >= TABLE_PER_SUBNET || here >= BUCKET_PER_SUBNET
+}
+
+/// Takes note of a node that has just answered from this address. False when there is no room for it.
+pub fn Table.add(mut t: Table, node: Node, now: u64) -> bool {
+    if node.id == t.me { return false }
+    if place_of(t, node.id) is .Some(i) {
+        let e = t.entries[i]
+        let old = e.node
+        if e.node.ip != node.ip {
+            // It moved, so its old address no longer counts.
+            t.entries[i].node.ip = 0
+            if t.is_crowded(e.bucket, node.ip) {
+                t.entries[i].node = old
+                return false
+            }
+        }
+        t.entries[i].node = node
+        t.entries[i].heard = now
+        t.entries[i].misses = 0
+        return true
+    }
+    let bucket = bucket_of(t.me, node.id)
+    if t.is_crowded(bucket, node.ip) { return false }
+    let spare = t.entries.count({ e => e.bucket == bucket && !e.spare }) >= BUCKET_SIZE
+    if spare && t.entries.count({ e => e.bucket == bucket && e.spare }) >= BUCKET_SPARES { return false }
+    t.entries.push(Entry { node, bucket, spare, heard: now, misses: 0, silent: 0 })
+    true
+}
+
+/// Removes a node and lets a spare of its bucket take the place.
+priv fn Table.drop(mut t: Table, i: u64) {
+    let gone = t.entries[i]
+    let _ = t.entries.swap_remove(i) ?? gone
+    if gone.spare { return }
+    // The spare heard from last is the likeliest to be there.
+    let best: Option<u64> = .None
+    for k in 0..t.entries.len() {
+        let e = t.entries[k]
+        if e.bucket == gone.bucket && e.spare && (best is .None || (best is .Some(b) && e.heard > t.entries[b].heard)) { best = .Some(k) }
+    }
+    if best is .Some(b) { t.entries[b].spare = false }
+}
+
+/// Notes that a node did not answer a ping.
+pub fn Table.missed(mut t: Table, id: beth.primitives.B256) {
+    let .Some(i) = place_of(t, id) else { return }
+    t.entries[i].misses += 1
+    if t.entries[i].misses >= MAX_MISSES { t.drop(i) }
+}
+
+/// Notes whether a node answered a FindNode.
+pub fn Table.looked_up(mut t: Table, id: beth.primitives.B256, answered: bool) {
+    let .Some(i) = place_of(t, id) else { return }
+    t.entries[i].silent = if answered { 0 } else { t.entries[i].silent + 1 }
+    if t.entries[i].silent >= MAX_SILENT_LOOKUPS { t.drop(i) }
+}
+
+/// The node heard from longest ago, if that was at or before `since`.
+pub fn Table.stalest(t: Table, since: u64) -> Option<Node> {
+    let best: Option<Entry> = .None
+    for e in t.entries { if e.heard <= since && (best is .None || (best is .Some(b) && e.heard < b.heard)) { best = .Some(e) } }
+    if best is .Some(e) { .Some(e.node) } else { .None }
+}
+
+/// Up to `n` nodes closest to `target`, closest first.
+pub fn Table.closest(t: Table, target: beth.primitives.B256, n: u64) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for e in t.entries { if !e.spare { insert_near(mut out, target, e.node, n) } }
+    out
+}
+
+/// Puts `node` in its place in a list sorted by distance, which keeps the `n` nearest. Returns whether it is in.
+priv fn insert_near(mut list: Vec<Node>, target: beth.primitives.B256, node: Node, n: u64) -> bool {
+    let at = list.len()
+    while at > 0 && nearer(target, node.id, list[at - 1].id) is .Less { at -= 1 }
+    if at >= n { return false }
+    list.insert(at, node) ?? ()
+    list.truncate(n)
+    true
+}

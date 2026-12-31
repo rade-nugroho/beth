@@ -1,0 +1,82 @@
+namespace beth.net
+
+/// A node whose id differs from zero first at bit `256 - bits`; `n` tells nodes of one distance apart.
+priv fn node_at(bits: u64, n: u64, ip: u32) -> Node {
+    let id: [u8; 32] = [0; 32]
+    id[(256 - bits) / 8] = 0x80u8 >> ((256 - bits) % 8).to_u8()
+    id[30] = (n >> 8).to_u8()
+    id[31] = n.to_u8()
+    Node { key: beth.crypto.PublicKey { bytes: [0; 64] }, id: beth.primitives.B256 { bytes: id }, ip, udp: 30303, tcp: 30303 }
+}
+
+priv fn wide(n: u64) -> u32 { 0x08000000 + (n << 8).to_u32() }
+
+test "a bucket holds sixteen nodes, and a spare takes the place of one that is lost" {
+    let t = Table.new(beth.primitives.B256.ZERO)
+    for n in 0..40u64 { assert t.add(node_at(256, n, wide(n)), n) == (n < 26) }
+    assert t.len() == 16 && t.entries.len() == 26
+    assert !t.add(node_at(256, 60, wide(60)), 60) && t.add(node_at(255, 60, wide(60)), 60) && t.len() == 17
+    let first = node_at(256, 0, wide(0))
+    assert t.stalest(100) is .Some(s) && s.id == first.id && t.stalest(0) is .Some(_)
+    for _ in 1..MAX_MISSES { t.missed(first.id) }
+    assert place_of(t, first.id) is .Some(_)
+    // An answer clears the count.
+    assert t.add(first, 100)
+    for _ in 1..MAX_MISSES { t.missed(first.id) }
+    assert t.len() == 17
+    t.missed(first.id)
+    assert place_of(t, first.id) is .None && t.len() == 17 && t.entries.len() == 26
+    // The spare that was heard from last moved up.
+    assert place_of(t, node_at(256, 25, 0).id) is .Some(i) && !t.entries[i].spare
+    for i in 0..MAX_SILENT_LOOKUPS {
+        assert place_of(t, node_at(256, 25, 0).id) is .Some(_)
+        t.looked_up(node_at(256, 25, 0).id, i == 100)
+    }
+    assert place_of(t, node_at(256, 25, 0).id) is .None
+}
+
+test "one address range cannot fill the table" {
+    let t = Table.new(beth.primitives.B256.ZERO)
+    let added: u64 = 0
+    for bits in 230..257u64 { for n in 0..5u64 { if t.add(node_at(bits, bits * 5 + n, 0x08080800 + (bits % 16 * 5 + n).to_u32()), 1) { added += 1 } } }
+    assert added == TABLE_PER_SUBNET && t.len() == TABLE_PER_SUBNET
+    for b in 0..BUCKETS { assert t.entries.count({ e => e.bucket == b }) <= BUCKET_PER_SUBNET }
+    // Nor by moving there from elsewhere.
+    let roaming = node_at(256, 9999, wide(500))
+    assert t.add(roaming, 2)
+    roaming.ip = 0x08080899
+    assert !t.add(roaming, 3) && place_of(t, roaming.id) is .Some(i) && t.entries[i].node.ip == wide(500)
+    roaming.ip = wide(501)
+    assert t.add(roaming, 4) && t.entries[place_of(t, roaming.id) ?? 0].node.ip == wide(501)
+    // A network of our own may.
+    let home = Table.new(beth.primitives.B256.ZERO)
+    for n in 0..16u64 { assert home.add(node_at(256, n, 0x7f000001), 1) }
+    assert !home.add(Node { id: beth.primitives.B256.ZERO, ..roaming }, 1)
+}
+
+test "the closest nodes come first" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let t = Table.new(beth.primitives.B256.ZERO)
+    for n in 0..200u64 {
+        let id = beth.primitives.keccak([n.to_u8(), seed.to_u8()])
+        let _ = t.add(Node { id, ..node_at(1, 0, wide(n)) }, n)
+    }
+    let target = beth.primitives.keccak([r.next().to_u8()])
+    let near = t.closest(target, 16)
+    assert near.len() == 16
+    for i in 1..16 { assert nearer(target, near[i - 1].id, near[i].id) is .Less }
+    for e in t.entries { if !e.spare && near.find_index({ n => n.id == e.node.id }) is .None { assert nearer(target, near[15].id, e.node.id) is .Less } }
+}
+
+test "buckets follow the distance" {
+    let zero = beth.primitives.B256.ZERO
+    assert bucket_of(zero, zero) == 0 && bucket_of(zero, node_at(256, 0, 0).id) == 16 && bucket_of(zero, node_at(241, 0, 0).id) == 1
+    assert bucket_of(zero, node_at(240, 0, 0).id) == 0 && bucket_of(zero, node_at(100, 0, 0).id) == 0
+}
+
+test "addresses are relayed only where they mean something" {
+    for ip in [0u32, 0x00000001, 0xffffffff, 0xe0000001, 0xf0000001, 0xc0000201, 0xc6336401, 0xcb007101, 0xc6120001, 0xc6130001] { assert !may_relay(0x7f000001, ip) }
+    assert may_relay(0x08080808, 0x01020304) && may_relay(0x08080808, 0xc6140001) && may_relay(0x7f000001, 0x7f000001) && may_relay(0x0a000001, 0xc0a80001)
+    for ip in [0x7f000001u32, 0x0a000001, 0xac100001, 0xac1fffff, 0xc0a80001, 0xa9fe0001] { assert !may_relay(0x08080808, ip) }
+    assert !may_relay(0x0a000001, 0x7f000001) && may_relay(0x08080808, 0xac200001)
+}
