@@ -151,7 +151,14 @@ def reads():
         wire = http.client.HTTPConnection("127.0.0.1", n.port, timeout=120)
         into.append(n.post(body, wire=wire))
 
-    calls = [threading.Thread(target=ask, args=(batch, replies)) for _ in range(8)]
+    measured = threading.Event()
+
+    def keep_asking():
+        while not measured.is_set():
+            ask(batch[:3], replies)
+
+    # Twice as many callers as readers, each asking again at once, so no reader rests until the end.
+    calls = [threading.Thread(target=keep_asking) for _ in range(8)]
     for t in calls:
         t.start()
     time.sleep(0.3)
@@ -159,7 +166,8 @@ def reads():
     start = time.time()
     built = n.extend(20)
     pace = (time.time() - start) * 1000 / 20
-    going = sum(t.is_alive() for t in calls)
+    done = len(replies)
+    measured.set()
     for t in calls:
         t.join()
     # All four readers get seconds of work first, so none of the 64 places frees up while the 100 arrive.
@@ -173,11 +181,13 @@ def reads():
     for t in calls + more:
         t.join()
     codes = [status for status, _ in spare]
-    print(f"   one eth_call takes {single * 1000:.0f} ms; {going} of 8 batches of 10 were still running afterwards")
+    n.wire = None  # The server closes a connection left idle for a minute, which a slow machine takes to get here.
+    print(f"   one eth_call takes {single * 1000:.0f} ms; {done} batches of 3 were answered meanwhile")
     print(f"   forkchoiceUpdated idle: {percentiles(idle)}")
     print(f"   forkchoiceUpdated busy: {percentiles(busy)}; a block built, delivered and chosen in {pace:.1f} ms")
-    check(going > 2 and max(busy) < 250, "forkchoiceUpdated is quick while long eth_calls run")
-    check([s for s, _ in replies] == [200] * 12 and (codes.count(200), codes.count(503)) == (60, 40),
+    # Behind a reader it would wait for a batch, three times as long. The bound moves with the machine's speed.
+    check(max(busy) < single * 1000, "forkchoiceUpdated never waits as long as one eth_call while they keep every reader busy")
+    check(all(s == 200 for s, _ in replies) and (codes.count(200), codes.count(503)) == (60, 40),
           f"callers over the limit get an error ({codes.count(503)} of 100)")
     check(n.head()["hash"] == built[-1], "the head is the last one chosen")
     n.stop()
