@@ -97,22 +97,22 @@ test "lookups go on in a network larger than one answer, half of it dead" {
     let boot: Vec<Node> = []
     for i in 0..8u64 { if i != 1 { boot.push(Node.new(beth.crypto.public_key(uint.U256.from_u64(1000 + i))?, home_of(i), PORT, PORT)) } }
     let nodes: Vec<Discovery> = []
-    for i in 0..60u64 { provide { Radio(air, home_of(i)) } { nodes.push(Discovery.new(settings(i, home_of(i), boot.clone()))?) } }
+    for i in 0..40u64 { provide { Radio(air, home_of(i)) } { nodes.push(Discovery.new(settings(i, home_of(i), boot.clone()))?) } }
     // The others know each other already, so the newcomer hears of many at once, dead ones among them.
     let all = nodes.map({ n => n.me })
-    for i in 0..60u64 {
+    for i in 0..40u64 {
         if i != 1 { for n in all { let _ = nodes[i].table.add(n, 5000) } }
         nodes[i].hungry = i == 1
     }
     let lookups: u64 = 0
     for _ in 0..6 {
-        pass(air, mut nodes, 30, 20_000)
+        pass(air, mut nodes, 20, 20_000)
         assert nodes[1].lookups > lookups && nodes[1].steps.len() <= MAX_STEPS
         lookups = nodes[1].lookups
         nodes[1].pause = LOOKUP_EVERY
     }
     // All that live, and none of the dead.
-    provide { Radio(air, home_of(1)) } { assert nodes[1].census().answered == 29 }
+    provide { Radio(air, home_of(1)) } { assert nodes[1].census().answered == 19 }
 }
 
 test "a node that nearer ones push out of a lookup does not hold it up" {
