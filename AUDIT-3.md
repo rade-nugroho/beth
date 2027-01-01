@@ -117,11 +117,26 @@ Swept by a delegated agent; I settled its one open item by test rather than by a
 ## What passed, with numbers
 
 - `blood check`: ok.
-- Full unit suite (clone, incl. the F1-fix regression): **148 passed / 0 failed**.
+- Full unit suite (clone, incl. both new regressions, 149 tests): **148 passed**, **1 timeout**
+  (not a correctness failure — see below).
 - Crypto + net suites: **76 passed / 0 failed**; fork-id subset: **5 passed**.
 - F1-fix regression `review3_f1_fix.blood`: passes.
 - RLP Reader trap-safety `review3_reader_fuzz.blood`: passes — the no-trap assumption is now
   verified, not assumed (see below).
+
+### The one non-pass: a slow simulation test, not a defect
+
+`beth.net."lookups go on in a network larger than one answer, half of it dead"`
+(`pkg/beth-net/discovery_tests.blood`, added by branch commit `2f9e897` — pre-existing, not a
+review artifact) exceeds the **30 s** default timeout on this machine: it runs ~31 s of CPU
+simulating a whole network, half of it unresponsive, over many rounds. It **passes** under the
+60 s cap its own rerun hint suggests
+(`--timeout='…=60'` → executed 1, passed 1). It is timing-sensitive, not hung, and flaps at the
+30 s default depending on load and test-cache state (earlier full runs cached it as pass). This
+is not a node defect: every per-operation bound in the discovery code is a small constant
+(`MAX_STEPS=64`, `MAX_QUESTIONS=48`, `ALPHA=3`, per-/24 caps), so a single node's per-packet
+work is bounded — the 31 s is the in-process harness, not one node's workload. Worth a CI call
+(raise this test's cap to 60 s, or mark it slow); I did not change the branch's test file.
 
 ## `beth.rlp.Reader` never traps (the load-bearing assumption, now checked)
 
