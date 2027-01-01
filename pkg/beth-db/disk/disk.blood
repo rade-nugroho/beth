@@ -9,14 +9,15 @@ priv fn fault(e: kv.Error) -> beth.db.Fault {
     }
 }
 
-/// An open engine plus the writes not yet committed; `None` marks a removal.
-priv linear struct DiskState { db: kv.KvDb, pending: Map<Vec<u8>, Option<Vec<u8>>> }
+/// An open engine plus the writes not yet committed; `None` marks a removal. In order rather than hashed,
+/// since whoever sends transactions can choose keys that collide.
+priv linear struct DiskState { db: kv.KvDb, pending: std.BTreeMap<Vec<u8>, Option<Vec<u8>>> }
 
 priv fn open_disk(dir: str) -> Shared<Mutex<DiskState>> needs { std.sys.Fs } fails { beth.db.Error } {
     // Trie nodes are written once and never updated, so large tables beat frequent small flushes.
     let config = kv.Config { memtable_bytes: 64 * 1024 * 1024 }
     let db = kv.KvDb.open_with(dir, config) catch { e => fail .Backend(fault(e)) }
-    Shared.new_mutex(DiskState { db, pending: Map.new() })
+    Shared.new_mutex(DiskState { db, pending: std.BTreeMap.new() })
 }
 
 priv fn close_disk(move state: Shared<Mutex<DiskState>>) needs { std.sys.Fs } {

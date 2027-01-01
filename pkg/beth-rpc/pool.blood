@@ -63,7 +63,8 @@ pub fn Pool.find(p: Pool, hash: beth.primitives.B256) -> Option<(beth.primitives
 /// covers the signature too, so it stands for one sender only.
 pub fn Pool.senders(p: Pool, txs: Vec<beth.primitives.Transaction>) -> Vec<Option<beth.primitives.Address>> needs { std.tasks.Tasks } {
     if p.txs.is_empty() { return [] }
-    let from: Map<beth.primitives.B256, beth.primitives.Address> = Map.new()
+    // In order rather than hashed: senders can choose hashes that collide.
+    let from: std.BTreeMap<beth.primitives.B256, beth.primitives.Address> = std.BTreeMap.new()
     for t in p.txs { from.insert(t.hash, t.from) }
     let hashes = std.tasks.par_map_dynamic(txs, 64) { t => beth.rlp.tx_hash(t) }
     hashes.map({ h => from.get_cloned(h) })
