@@ -1,7 +1,6 @@
 # Beth — Third Defensive Review (AUDIT-3): the `discovery` branch
 
-Scope: the new peer-discovery code (branch `discovery`, 9 commits on `main`), before it goes
-to `main`, plus an attempt to break the F1 pruning fix. This review changed nothing in
+Scope: the new peer-discovery code (branch `discovery`, 9 commits), since merged into `main`, plus an attempt to break the F1 pruning fix. This review changed nothing in
 `/Users/macbook/BEX`; all work, tests and commits live in the clone at
 `/private/tmp/.../review-3/` (DB `review-3-db`), on top of a `baseline` commit.
 
@@ -10,8 +9,11 @@ written and run by me; only reproduced findings listed. Areas 2 and 3 were swept
 delegated agents whose "clean" claims I re-checked against the tree and the test runs below;
 I did not relay any claim I could not confirm.
 
-Tests ran on loopback only; nothing was sent to public nodes. `blood check` passes on the
-clone; the full unit suite is **148 passed / 0 failed**.
+Tests ran on loopback only; nothing was sent to public nodes. `blood check` passes; the full
+unit suite is **158 passed / 0 failed** — Blood 0.0.30, `blood test --timeout=120` with the
+verdict cache off (`BLOOD_NO_VERDICT_CACHE=1`), run on this branch merged with `main`@`7821bee`,
+which is the shape CI's `pull_request` job builds. That is `main`'s 156 plus the two regressions
+added here.
 
 ---
 
@@ -105,38 +107,35 @@ Swept by a delegated agent; I settled its one open item by test rather than by a
   recovers both y-parities and accepts only on exact `PublicKey` equality, with high-`s` refused.
   The agent flagged `secp256k1.blood:67` (`… .to_u8() == b[0] & 1`) as depending on Blood's
   `&`/`==` precedence. **Settled empirically:** a precedence inversion would pick the wrong `y`
-  for ~half of keys and break the compress→decompress round-trip, but the crypto suite is
-  **76 passed / 0 failed**. Parity selection is correct.
+  for ~half of keys and break the compress→decompress round-trip, but `beth-crypto` is
+  **39 passed / 0 failed**. Parity selection is correct.
 - **`accepts_fork` / `read_fork` (commit 8e497b9).** EIP-2124 behind/ahead/`next` gating; the
   agent hand-traced it against go-ethereum's `TestValidation` cases. `read_fork` guards
   `b.len() != 4` before an exact-4 shift loop; every `?` is inside a `catch → .Incompatible`, so
-  a malformed peer fork id never traps. Covered by **5 passing** fork-id tests.
+  a malformed peer fork id never traps. Covered by the **10 passing** `-k fork` tests.
 
 ---
 
 ## What passed, with numbers
 
 - `blood check`: ok.
-- Full unit suite (clone, incl. both new regressions, 149 tests): **148 passed**, **1 timeout**
-  (not a correctness failure — see below).
-- Crypto + net suites: **76 passed / 0 failed**; fork-id subset: **5 passed**.
+- Full unit suite (incl. both new regressions, 158 tests): **158 passed / 0 failed**.
+- `beth-crypto`: **39 passed / 0 failed**; `beth-net`: **38 passed / 0 failed**; the `-k fork`
+  subset: **10 passed / 0 failed**.
 - F1-fix regression `review3_f1_fix.blood`: passes.
 - RLP Reader trap-safety `review3_reader_fuzz.blood`: passes — the no-trap assumption is now
   verified, not assumed (see below).
 
-### The one non-pass: a slow simulation test, not a defect
+### The formerly-slow simulation test — now settled
 
 `beth.net."lookups go on in a network larger than one answer, half of it dead"`
-(`pkg/beth-net/discovery_tests.blood`, added by branch commit `2f9e897` — pre-existing, not a
-review artifact) exceeds the **30 s** default timeout on this machine: it runs ~31 s of CPU
-simulating a whole network, half of it unresponsive, over many rounds. It **passes** under the
-60 s cap its own rerun hint suggests
-(`--timeout='…=60'` → executed 1, passed 1). It is timing-sensitive, not hung, and flaps at the
-30 s default depending on load and test-cache state (earlier full runs cached it as pass). This
-is not a node defect: every per-operation bound in the discovery code is a small constant
-(`MAX_STEPS=64`, `MAX_QUESTIONS=48`, `ALPHA=3`, per-/24 caps), so a single node's per-packet
-work is bounded — the 31 s is the in-process harness, not one node's workload. Worth a CI call
-(raise this test's cap to 60 s, or mark it slow); I did not change the branch's test file.
+(`pkg/beth-net/discovery_tests.blood`) used to brush the 30 s default timeout. Since `main`
+commit `21682a7` shrank the simulated network (60 → 40 nodes) it runs in ~4.6 s — well under
+CI's `blood test --timeout=120` — and passed cleanly in the full run above. No CI cap change is
+needed; the earlier suggestion to raise its cap or mark it slow is moot. It was never a node
+defect: every per-operation bound in the discovery code is a small constant (`MAX_STEPS=64`,
+`MAX_QUESTIONS=48`, `ALPHA=3`, per-/24 caps), so a single node's per-packet work is bounded; the
+cost was always the in-process harness, not one node's workload.
 
 ## `beth.rlp.Reader` never traps (the load-bearing assumption, now checked)
 
