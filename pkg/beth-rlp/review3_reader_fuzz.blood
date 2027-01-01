@@ -4,16 +4,18 @@ namespace beth.rlp
 // beth.rlp.Reader failing recoverably (not trapping) on malformed input. A trap aborts the
 // process, so if this test returns at all, the Reader did not trap on any of these inputs.
 
-priv fn reader_survives(b: [u8]) -> bool {
-    // Each primitive on a fresh reader; any Error is caught, so only a trap could stop us.
-    let r1 = Reader.new(b); let _ = r1.raw() catch { _ => b"" }
-    let r2 = Reader.new(b); let _ = r2.bytes() catch { _ => b"" }
-    let r3 = Reader.new(b); let _ = r3.u64() catch { _ => 0 }
-    let r4 = Reader.new(b); let _ = r4.u256() catch { _ => uint.U256.ZERO }
-    let r5 = Reader.new(b); let _ = r5.b256() catch { _ => beth.primitives.B256.ZERO }
-    let r6 = Reader.new(b); let inner = r6.list() catch { _ => Reader.new(b"") }; let _ = inner.is_done()
-    let r7 = Reader.new(b); let _ = r7.is_list() catch { _ => false }
-    true
+// try{} captures each fails-call as a Result, so a recoverable failure is observed, never swallowed
+// (only an uncatchable trap could stop the run). Returns how many of the seven primitives rejected b.
+priv fn reader_survives(b: [u8]) -> u64 {
+    let rejected: u64 = 0
+    let r1 = Reader.new(b); if (try { r1.raw()? }) is .Err(_) { rejected += 1 }
+    let r2 = Reader.new(b); if (try { r2.bytes()? }) is .Err(_) { rejected += 1 }
+    let r3 = Reader.new(b); if (try { r3.u64()? }) is .Err(_) { rejected += 1 }
+    let r4 = Reader.new(b); if (try { r4.u256()? }) is .Err(_) { rejected += 1 }
+    let r5 = Reader.new(b); if (try { r5.b256()? }) is .Err(_) { rejected += 1 }
+    let r6 = Reader.new(b); if (try { r6.list()?.is_done() }) is .Err(_) { rejected += 1 }
+    let r7 = Reader.new(b); if (try { r7.is_list()? }) is .Err(_) { rejected += 1 }
+    rejected
 }
 
 test "rlp Reader never traps on malformed input" {
@@ -31,7 +33,15 @@ test "rlp Reader never traps on malformed input" {
         [0xc1, 0x80]                                     // list holding one empty string
         [0xf8, 0x02, 0xc0]                               // long list claiming 2 bytes, has 1 (truncated)
     ]
-    for b in cases { assert reader_survives(b) }
+    // Reaching the end of each call is the no-trap proof; an empty buffer is rejected by all seven.
+    for b in cases { let _ = reader_survives(b) }
+    assert reader_survives(b"") == 7
+
+    // The rejections are structured RLP errors, named here, not surprises or traps.
+    let t1 = Reader.new([0xb8]);        assert (try { t1.bytes()? }) is .Err(.Truncated)
+    let t2 = Reader.new([0x81, 0x7f]);  assert (try { t2.bytes()? }) is .Err(.NonCanonical)
+    let t3 = Reader.new([0xc0]);        assert (try { t3.bytes()? }) is .Err(.ExpectedBytes)
+
     // A well-formed list still reads back, so the guards do not reject valid input.
     let good: [u8] = [0xc2, 0x01, 0x02]
     let reader = Reader.new(good)
