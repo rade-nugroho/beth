@@ -120,6 +120,24 @@ Swept by a delegated agent; I settled its one open item by test rather than by a
 - Full unit suite (clone, incl. the F1-fix regression): **148 passed / 0 failed**.
 - Crypto + net suites: **76 passed / 0 failed**; fork-id subset: **5 passed**.
 - F1-fix regression `review3_f1_fix.blood`: passes.
+- RLP Reader trap-safety `review3_reader_fuzz.blood`: passes — the no-trap assumption is now
+  verified, not assumed (see below).
+
+## `beth.rlp.Reader` never traps (the load-bearing assumption, now checked)
+
+The whole Area-1 no-trap conclusion rests on `beth.rlp.Reader` failing recoverably, not
+trapping, on malformed input. Verified both ways:
+
+- **By reading `head` (rlp.blood:29).** Every subtraction is guarded — `src.len() - start`
+  (lines 39, 46) is safe because `start = at+1 ≤ src.len()` (line 30 rejects `at ≥ src.len()`)
+  and `start += width` stays `≤ src.len()` by the line-39 check; `b - 0xc0` / `b - 0x80` are
+  behind the `b < 0x80` early return; `short - 55` behind `short > 55`. Every index is
+  bounds-checked, every slice has `start ≤ end ≤ len`, and `short ≤ 63` caps `width` at 8, so
+  the length-accumulation loop fills at most a full u64 — no shift overflow.
+- **By test** (`review3_reader_fuzz.blood`): `raw`/`bytes`/`u64`/`u256`/`b256`/`list`/`is_list`
+  driven over empty, truncated, non-canonical, and width-8 / u64::MAX-length-prefix inputs —
+  all return a recoverable `Error`; a well-formed list still reads back. (The existing
+  `rlp_tests.blood:54` already pins the width-8 case `0xbf…ff → .Truncated`.)
 
 ## Examined, not a bug (by-design levers worth remembering)
 
@@ -132,9 +150,7 @@ Swept by a delegated agent; I settled its one open item by test rather than by a
 
 ## Not covered
 
-- `rlpx.blood` handshake internals and `beth.rlp.Reader` primitives (pre-existing, outside the
-  discovery diff). The whole no-trap argument rests on `beth.rlp.Reader` failing recoverably
-  rather than trapping on malformed input — worth a one-line confirmation, but it is relied on
-  everywhere already and the net suite exercises it.
+- `rlpx.blood` handshake internals (pre-existing, outside the discovery diff). (`beth.rlp.Reader`
+  trap-safety, previously listed here, is now verified above.)
 - The real `Store` backend's durability/atomicity (memory store only, as in prior reviews).
 - No live multi-node run; findings are from source + unit tests on loopback.
