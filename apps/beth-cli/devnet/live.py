@@ -160,17 +160,25 @@ def reads():
     built = n.extend(20)
     pace = (time.time() - start) * 1000 / 20
     going = sum(t.is_alive() for t in calls)
+    for t in calls:
+        t.join()
+    # All four readers get seconds of work first, so none of the 64 places frees up while the 100 arrive.
+    calls = [threading.Thread(target=ask, args=(batch, replies)) for _ in range(4)]
+    for t in calls:
+        t.start()
+    time.sleep(0.3)
     more = [threading.Thread(target=ask, args=(batch[:1], spare)) for _ in range(100)]
     for t in more:
         t.start()
     for t in calls + more:
         t.join()
-    refused = sum(status == 503 for status, _ in spare)
+    codes = [status for status, _ in spare]
     print(f"   one eth_call takes {single * 1000:.0f} ms; {going} of 8 batches of 10 were still running afterwards")
     print(f"   forkchoiceUpdated idle: {percentiles(idle)}")
     print(f"   forkchoiceUpdated busy: {percentiles(busy)}; a block built, delivered and chosen in {pace:.1f} ms")
     check(going > 2 and max(busy) < 250, "forkchoiceUpdated is quick while long eth_calls run")
-    check(all(s == 200 for s, _ in replies) and refused >= 40, f"callers over the limit get an error ({refused} of 100)")
+    check([s for s, _ in replies] == [200] * 12 and (codes.count(200), codes.count(503)) == (60, 40),
+          f"callers over the limit get an error ({codes.count(503)} of 100)")
     check(n.head()["hash"] == built[-1], "the head is the last one chosen")
     n.stop()
 
