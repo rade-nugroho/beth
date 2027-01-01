@@ -1,0 +1,42 @@
+namespace beth.rlp
+
+// Third review, closing the one uncovered assumption: every Area-1 no-trap conclusion rests on
+// beth.rlp.Reader failing recoverably (not trapping) on malformed input. A trap aborts the
+// process, so if this test returns at all, the Reader did not trap on any of these inputs.
+
+priv fn reader_survives(b: [u8]) -> bool {
+    // Each primitive on a fresh reader; any Error is caught, so only a trap could stop us.
+    let r1 = Reader.new(b); let _ = r1.raw() catch { _ => b"" }
+    let r2 = Reader.new(b); let _ = r2.bytes() catch { _ => b"" }
+    let r3 = Reader.new(b); let _ = r3.u64() catch { _ => 0 }
+    let r4 = Reader.new(b); let _ = r4.u256() catch { _ => uint.U256.ZERO }
+    let r5 = Reader.new(b); let _ = r5.b256() catch { _ => beth.primitives.B256.ZERO }
+    let r6 = Reader.new(b); let inner = r6.list() catch { _ => Reader.new(b"") }; let _ = inner.is_done()
+    let r7 = Reader.new(b); let _ = r7.is_list() catch { _ => false }
+    true
+}
+
+test "rlp Reader never traps on malformed input" {
+    let cases: Vec<[u8]> = [
+        b""                                              // empty
+        [0x80]                                           // empty string
+        [0xc0]                                           // empty list
+        [0x81, 0x7f]                                     // non-canonical single byte
+        [0xb8]                                           // long-string prefix, no length byte (truncated)
+        [0xb8, 0x00]                                     // long-string length with leading zero (non-canonical)
+        [0xb8, 0x05, 0x01, 0x02]                         // claims 5 payload bytes, has 2 (truncated)
+        [0xbf, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01]  // width-8 length prefix, payload missing
+        [0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]  // width-8 length = u64::MAX (max shift, no overflow)
+        [0xff]                                           // long-list prefix, width 8, truncated
+        [0xc1, 0x80]                                     // list holding one empty string
+        [0xf8, 0x02, 0xc0]                               // long list claiming 2 bytes, has 1 (truncated)
+    ]
+    for b in cases { assert reader_survives(b) }
+    // A well-formed list still reads back, so the guards do not reject valid input.
+    let good: [u8] = [0xc2, 0x01, 0x02]
+    let reader = Reader.new(good)
+    let inner = reader.list()?
+    assert inner.u64()? == 1
+    assert inner.u64()? == 2
+    assert inner.is_done()
+}
