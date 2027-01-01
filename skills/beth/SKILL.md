@@ -45,7 +45,7 @@ To start over, stop the node and delete `beth-data/`. A data directory accepts o
 ./beth sync --genesis apps/beth-cli/devnet/genesis.json --datadir other --peer enode://...
 ```
 
-`sync` copies and checks every block, then exits; `--head HASH` accepts only the chain ending in that block. A node started with `--peer enode://...` fetches missing blocks itself, up to the head its consensus client names. With `--p2p-port` it also finds peers itself on Hoodi and mainnet, or from any `--bootnode`; `--discovery off` stops that. One process at a time may open a data directory.
+`sync` copies and checks every block, then exits; `--head HASH` accepts only the chain ending in that block. A node started with `--peer enode://...` fetches missing blocks itself, up to the head its consensus client names. With `--p2p-port N --discovery on` it also finds peers itself on Hoodi and mainnet; another network needs `--bootnode` too. Discovery is off by default because it makes the node's IP address public: ask the user before turning it on. One process at a time may open a data directory.
 
 ## RPC
 

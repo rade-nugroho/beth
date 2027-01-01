@@ -19,13 +19,13 @@ pub struct NodeArgs {
     datadir: str,
     @cli.Command(help: "Port for JSON-RPC and the Engine API, on 127.0.0.1", default: "8545")
     http_port: u64,
-    @cli.Command(help: "Port for devp2p peers, TCP and UDP, on every address; 0 turns both off", default: "0")
+    @cli.Command(help: "Port for devp2p peers, on every address: TCP, and UDP with --discovery on; 0 turns both off", default: "0")
     p2p_port: u64,
     @cli.Command(help: "Peer to fetch missing blocks from: enode://KEY@IP:PORT; may be repeated")
     peer: Vec<str>,
     @cli.Command(help: "Node to start looking for peers from, instead of the built-in ones: enode://KEY@IP:PORT or enr:RECORD; may be repeated")
     bootnode: Vec<str>,
-    @cli.Command(help: "Whether to look for peers, on or off; without a bootnode for the chain it stays off", default: "on")
+    @cli.Command(help: "Whether to look for peers, on or off; on shows this node's IP address to strangers", default: "off")
     discovery: str,
     @cli.Command(help: "IPv4 address at which others reach this node, to tell them", default: "")
     external_ip: str,
@@ -166,7 +166,9 @@ priv fn run_node(a: NodeArgs)
         .Some(v4.addr)
     }
     if a.discovery != "on" && a.discovery != "off" { fail Problem { text: "--discovery must be on or off" } }
-    if p2p_port == 0 && !a.bootnode.is_empty() { fail Problem { text: "--bootnode needs --p2p-port" } }
+    let searching = a.discovery == "on"
+    if searching && p2p_port == 0 { fail Problem { text: "--discovery on needs --p2p-port" } }
+    if !searching && !a.bootnode.is_empty() { fail Problem { text: "--bootnode needs --discovery on" } }
     let node = Shared.new_mutex(if kept_states(a.keep_states)? is .Some(k) { beth.rpc.Node.pruned(g.config, key, k) } else { beth.rpc.Node.new(g.config, key) })
     defer Shared.release_mutex(move node)
     let urgent = Shared.new_atomic<u64>(0)
@@ -177,10 +179,10 @@ priv fn run_node(a: NodeArgs)
         let genesis = open_chain(bytes, g, key)?
         say("genesis ${genesis.hex()}")
         let boot = boot_nodes(a.bootnode, genesis)?
+        if searching && boot.is_empty() { fail Problem { text: "--discovery on needs a --bootnode on this chain" } }
         say("json-rpc http://127.0.0.1:$http_port (engine api secret: $jwt_path)")
         if p2p_port != 0 { say("enode://${std.enc.hex_str(public.bytes)}@${if a.external_ip.is_empty() { "127.0.0.1" } else { a.external_ip.clone() }}:$p2p_port") }
-        // A private chain has no bootnodes, so its nodes never send a packet that nobody asked for.
-        let search: Option<beth.net.Settings> = if p2p_port == 0 || a.discovery == "off" || boot.is_empty() { .None } else {
+        let search: Option<beth.net.Settings> = if !searching { .None } else {
             say("looking for peers from ${boot.len()} bootnodes, on UDP port $p2p_port")
             .Some(beth.net.Settings {
                 secret, config: g.config.clone(), genesis, genesis_time: g.header.timestamp, external, port: p2p_port, boot

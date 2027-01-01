@@ -36,6 +36,6 @@ Known limits listed in the [README](README.md#limits) are not vulnerabilities, b
 ## Running a node
 
 - JSON-RPC and the Engine API listen on `127.0.0.1` only. Do not forward that port to the internet: there is no TLS and no limit per caller, only one for all callers together.
-- `--p2p-port` listens on every address, over TCP and, while discovery is on, UDP. Discovery makes your IP address and node key public; `--discovery off` prevents that. The node serves at most 25 peers, three per address, and drops silent ones. Leave it off unless you need it.
+- `--p2p-port` listens on every address, over TCP and, with `--discovery on`, UDP. Discovery makes your IP address and node key public, so it is off by default. Every peer you connect to sees your address either way. The node serves at most 25 peers, three per address, and drops silent ones. Leave it off unless you need it.
 - `jwt.hex` and `nodekey` are created readable only by your user. Keep them that way in backups.
 - Beth never asks for or stores account private keys. Sign transactions in your wallet.

@@ -269,11 +269,16 @@ def has_udp(port):
 def discover():
     """Nodes that know one other find the rest, sync from them, shrug off abuse and forget those that vanish."""
     seed = Node("seed", 0)
-    check(not has_udp(seed.p2p), "without a bootnode, a node opens no UDP port")
+    check(not has_udp(seed.p2p), "a node that was not told to look for peers opens no UDP port")
     seed.stop()
-    seed.command += ["--bootnode", seed.enode]
+    for more, why in ((["--bootnode", seed.enode], "--bootnode needs --discovery on"),
+                      (["--discovery", "on"], "--discovery on needs a --bootnode on this chain")):
+        ran = subprocess.run(seed.command + more, capture_output=True, text=True, timeout=30)
+        check(ran.returncode != 0 and why in ran.stdout + ran.stderr, f"it refuses to start: {why}")
+    search = ["--discovery", "on", "--bootnode", seed.enode]
+    seed.command += search
     seed.start()
-    ring = [seed] + [Node(f"node{i}", i, more=["--bootnode", seed.enode]) for i in range(1, 12)]
+    ring = [seed] + [Node(f"node{i}", i, more=search) for i in range(1, 12)]
     began = time.time()
     met = lambda n: set(re.findall(r"connected to \S+ at (\S+)", n.log.read_text()))
     table = lambda n: int((re.findall(r"discovery: (\d+) nodes in the table", n.log.read_text()) or [0])[-1])

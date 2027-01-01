@@ -46,7 +46,7 @@ A second node can copy the chain, checking every block as it goes. Use the `enod
 
 A running node also fetches missing blocks itself. Start it with `--peer enode://...`, repeated for more peers, and it follows the head its consensus client names.
 
-With `--p2p-port`, a node on Hoodi or mainnet looks for peers by itself. On another network, name a node to start from with `--bootnode`; the first node names itself. `--discovery off` stops it.
+With `--p2p-port` and `--discovery on`, a node on Hoodi or mainnet looks for peers by itself. This is off by default because it shows your IP address to other nodes. On another network, also name a node to start from with `--bootnode`; the first node names itself.
 
 ## Layout
 
