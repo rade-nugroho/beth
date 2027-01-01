@@ -208,7 +208,7 @@ priv fn parse_enode(s: str) -> Enode fails { Problem } {
     Enode { key, addr }
 }
 
-priv fn run_sync(a: SyncArgs) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Problem, beth.db.Error, beth.net.Error } {
+priv fn run_sync(a: SyncArgs) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Problem, beth.db.Error } {
     let bytes = load_genesis(a.genesis)?
     let g = parse_genesis(bytes)?
     let peer = parse_enode(a.peer)?
@@ -219,21 +219,73 @@ priv fn run_sync(a: SyncArgs) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio,
     let head: Option<beth.primitives.B256> = if a.head.is_empty() { .None } else {
         .Some(beth.primitives.b256_from_hex(a.head) catch { _ => fail Problem { text: "--head must be a block hash" } })
     }
-    let e = entropy()?
     let id = beth.net.Identity { secret, client: beth.rpc.VERSION.clone(), config: g.config.clone() }
-    let fd = open_socket(peer.addr) catch { err => fail io(err) }
-    defer { std.sys.Net.close(move fd) ?? () }
-    provide { beth.db.disk.Disk(dir), Tcp(fd, std.u64.MAX) } {
+    provide { beth.db.disk.Disk(dir) } {
         let _ = open_chain(bytes, g, key)?
-        let p = beth.net.dial(id, peer.key, e) catch { why => fail Problem { text: "cannot open a session with the peer: $why" } }
-        say("connected to ${p.client} (eth/${p.version})")
         if head is .None { say("taking the peer's word for which chain to follow; name a block with --head to choose") }
-        let ended = if head is .Some(h) { beth.net.sync_to(mut p, h, g.config, key, keep)? } else { beth.net.sync(mut p, g.config, key, keep)? }
-        match ended {
+        let c = beth.net.Copying.to(head ?? beth.primitives.B256.ZERO, keep)
+        match copy_chain(mut c, peer, id, key, head is .None)? {
             .UpToDate(n) => say("imported $n blocks")
             .BadBlock { number, why } => fail Problem { text: "block $number from the peer is not valid: $why" }
-            .Unreachable => fail Problem { text: "the peer does not have block ${a.head}, or its chain starts at another genesis" }
+            .Unreachable => fail Problem { text: "the peer does not have block ${c.job.target.hex()}, or its chain starts at another genesis" }
         }
+    }
+}
+
+/// Times in a row that the peer may be lost, with nothing gained in between, before a sync gives up.
+priv const MAX_LOSSES: u64 = 10
+
+/// Copies a chain from one peer and dials it again when it is lost. A peer that was never reached is not
+/// dialled twice, since its address or key is then more likely wrong.
+priv fn copy_chain(mut c: beth.net.Copying, peer: Enode, id: beth.net.Identity, key: std.crypto.SipKey, trusting: bool) -> beth.net.Synced
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { Problem, beth.db.Error }
+{
+    let losses = MAX_LOSSES
+    loop {
+        let why = try { return copy_from(mut c, peer, id, key, trusting, mut losses)? } catch {
+            Problem { text } => fail Problem { text }
+            beth.db.Error.Backend(e) => fail .Backend(e)
+            beth.db.Error.Missing(what) => fail .Missing(what)
+            beth.db.Error.Corrupt(what) => fail .Corrupt(what)
+            beth.net.Error.Store(e) => fail e
+            std.sys.IoError { path: _, kind } => "$kind"
+            e => "$e"
+        }
+        losses += 1
+        if losses > MAX_LOSSES { fail Problem { text: "no session with the peer: $why" } }
+        say("lost the peer: $why; dialling it again")
+        std.sys.Clock.sleep(std.time.nanos(RETRY_AFTER))
+    }
+}
+
+/// Copies for as long as one session lasts. Every answer sets `losses` back to zero.
+priv fn copy_from(mut c: beth.net.Copying, peer: Enode, id: beth.net.Identity, key: std.crypto.SipKey, trusting: bool, mut losses: u64) -> beth.net.Synced
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store }
+    fails { Problem, beth.db.Error, beth.net.Error, std.sys.IoError }
+{
+    let e = entropy()?
+    let fd = open_socket(peer.addr)?
+    defer std.sys.Net.close_quiet(move fd)
+    let p = provide { Tcp(fd, std.sys.Clock.now() + PATIENCE) } { beth.net.dial(id, peer.key, e)? }
+    say("connected to ${p.client} (eth/${p.version})")
+    if trusting && c.job.target != p.head {
+        // A peer behind this node must not take its head back.
+        if beth.evm.header(p.head)? is .Some(h) && beth.evm.canonical_hash(h.number)? == .Some(p.head) { return .UpToDate(c.imported) }
+        c.job.aim(p.head)
+    }
+    let said = std.sys.Clock.now()
+    let before = c.imported
+    loop {
+        let ended = provide { Tcp(fd, std.sys.Clock.now() + PATIENCE) } { c.step(mut p, id.config, key)? }
+        if ended is .Some(how) { return how }
+        losses = 0
+        let now = std.sys.Clock.now()
+        if now - said < REPORT_EVERY { continue }
+        if c.imported == before { say("reading headers back from block ${c.job.top}: at ${c.job.low}") } else {
+            say("block ${c.height} of ${c.job.top}, ${(c.imported - before) * SECOND / (now - said)} blocks/s")
+        }
+        said = now
+        before = c.imported
     }
 }
 

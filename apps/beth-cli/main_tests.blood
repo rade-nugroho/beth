@@ -40,6 +40,14 @@ priv fn serve_one(listener: view std.os.Fd, id: beth.net.Identity) -> beth.primi
     }
 }
 
+/// Copies the chain that ends in the peer's head.
+priv fn copy_all(mut p: beth.net.Peer, config: beth.primitives.ChainConfig) -> beth.net.Synced
+    needs { beth.net.Wire, beth.db.Store, std.tasks.Tasks } fails { beth.net.Error, beth.db.Error }
+{
+    let c = beth.net.Copying.to(p.head, .None)
+    loop { if c.step(mut p, config, KEY)? is .Some(how) { return how } }
+}
+
 /// Replaces a short branch of its own by the peer's chain, then finds nothing left to fetch.
 priv fn follow(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKey) -> beth.primitives.B256
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem, beth.db.Error, beth.net.Error, std.sys.IoError }
@@ -53,9 +61,9 @@ priv fn follow(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKey) 
         let own = grow(id.config, 2, 13)?
         let p = beth.net.dial(id, remote, e)?
         assert p.version == 69 && p.client == "beth-test"
-        assert beth.net.sync(mut p, id.config, KEY, .None)? is .UpToDate(130)
+        assert copy_all(mut p, id.config)? is .UpToDate(130)
         assert beth.evm.canonical_hash(2)? != .Some(own)
-        assert beth.net.sync(mut p, id.config, KEY, .None)? is .UpToDate(0)
+        assert copy_all(mut p, id.config)? is .UpToDate(0)
         beth.evm.pointer(.Head)? ?? beth.primitives.B256.ZERO
     }
 }

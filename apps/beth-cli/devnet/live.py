@@ -252,13 +252,40 @@ def follow():
         x.stop()
 
 
+def flaky(port, target, limit):
+    """Relays to `target`. The first connection is cut after `limit` bytes from there, the second goes silent, later ones work."""
+    listener = socket.create_server(("127.0.0.1", port))
+
+    def relay(a, b, allowed, then):
+        try:
+            while data := a.recv(4096):
+                allowed -= len(data)
+                if allowed < 0:
+                    return then()
+                b.sendall(data)
+        except OSError:
+            pass
+        for s in (a, b):
+            s.close()
+
+    def run():
+        for turn in range(100):
+            near, far = listener.accept()[0], socket.create_connection(("127.0.0.1", target))
+            cut = lambda: [s.shutdown(socket.SHUT_RDWR) for s in (near, far)]
+            then = cut if turn == 0 else lambda: None
+            threading.Thread(target=relay, args=(near, far, 1 << 60, cut), daemon=True).start()
+            threading.Thread(target=relay, args=(far, near, limit if turn < 2 else 1 << 60, then), daemon=True).start()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def pull():
-    """`beth sync --head` accepts one chain only."""
+    """`beth sync --head` accepts one chain only, and no `beth sync` gives up when its peer is lost."""
     a = Node("source", 0)
     chain = a.extend(300)
 
-    def sync(name, *more):
-        r = subprocess.run([args.beth, "sync", "--genesis", genesis, "--datadir", root / name, "--peer", a.enode, *more],
+    def sync(name, *more, peer=a.enode):
+        r = subprocess.run([args.beth, "sync", "--genesis", genesis, "--datadir", root / name, "--peer", peer, *more],
                            capture_output=True, text=True, timeout=60)
         return r.returncode, r.stdout + r.stderr
 
@@ -268,7 +295,16 @@ def pull():
     check(code == 1 and "does not have block" in text, "sync --head refuses a block the peer does not have")
     code, text = sync("trusting")
     check(code == 0 and "imported 300 blocks" in text and "word" in text, "sync without --head follows the peer and says so")
+    code, text = sync("trusting")
+    check(code == 0 and "imported 0 blocks" in text, "sync finds nothing to do when it has the peer's chain")
+    port = args.ports + 9
+    flaky(port, a.p2p, 30_000)
+    code, text = sync("patient", "--head", chain[-1], peer=a.enode.rsplit(":", 1)[0] + f":{port}")
+    check(code == 0 and "imported 300 blocks" in text and text.count("dialling it again") == 2,
+          "sync goes on after a peer that hangs up and one that falls silent")
     a.stop()
+    code, text = sync("nobody")
+    check(code == 1 and "no session" in text and "again" not in text, "sync does not insist on a peer that was never there")
     p = Node("pulled", 1)
     check(p.head()["hash"] == chain[199], "the block named is the head")
     p.stop()

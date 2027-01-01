@@ -195,6 +195,21 @@ test "bodies and receipts are served by hash, skipping unknown blocks" {
     }
 }
 
+test "a sync drops old states as it goes" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let blocks: Vec<beth.primitives.Block> = []
+        provide { beth.db.Store.Memory } {
+            for h in make_chain(6)?.slice(1, 7) { blocks.push(beth.evm.block(h)? ?? fail std.NotFound {}) }
+        }
+        provide { beth.db.Store.Memory } {
+            let _ = make_chain(0)?
+            assert advance(blocks, rules(), KEY, .Some(2), mut beth.evm.Recent.with_journal())? is .Ok(_)
+            assert beth.evm.pointer(.Head)? == .Some(beth.rlp.header_hash(blocks[5].header))
+            for i in 0..6 { assert beth.evm.has_state(blocks[i].header.state_root)? == (i >= 3) }
+        }
+    }
+}
+
 test "a damaged store is reported as this node's fault, not the peer's" {
     provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
         let c = make_chain(1)?

@@ -44,6 +44,8 @@ A second node can copy the chain, checking every block as it goes. Use the `enod
 ./beth sync --genesis apps/beth-cli/devnet/genesis.json --datadir other --peer enode://...
 ```
 
+It says how far it is every ten seconds, and dials the peer again when it is lost. What is already copied is kept, so a sync that was stopped goes on where it was.
+
 A running node also fetches missing blocks itself. Start it with `--peer enode://...`, repeated for more peers, and it follows the head its consensus client names.
 
 With `--p2p-port` and `--discovery on`, a node on Hoodi or mainnet looks for peers by itself. This is off by default because it shows your IP address to other nodes. On another network, also name a node to start from with `--bootnode`; the first node names itself.
@@ -137,8 +139,9 @@ python3 tests/bench/blocks.py http://127.0.0.1:8545/ beth-data/jwt.hex http://12
 
 - **No mainnet sync.** There is no snap sync, and blocks before the merge are not supported. Beth follows a chain from a post-merge genesis, with peers you name or that it finds.
 - **Discovery is version 4, over IPv4.** There is no discv5, DNS node list or NAT traversal: behind a router, forward the port and pass `--external-ip`. In a two-minute run on Hoodi, Beth met 137 nodes and opened sessions with three. It downloads only from peers it dialled itself.
-- **Run with one consensus client, on private chains only.** Under Lighthouse 9.0.0, Beth builds and follows a chain from Prague through Osaka to Amsterdam, with blobs from Osaka on and with finality, and an empty node catches up from its peer. It has not followed a public network, and no other consensus client has been tried.
-- **`beth sync` without `--head` trusts its peer to pick the chain.** It checks that every block is valid, not that it is the canonical one. With `--head HASH`, or under `beth node --peer`, a peer can only withhold blocks.
+- **Run with one consensus client, on private chains only.** Under Lighthouse 9.0.0, Beth builds and follows a chain from Prague through Osaka to Amsterdam, with blobs from Osaka on and with finality, and an empty node catches up from its peer. No other consensus client has been tried.
+- **On a public network, only old blocks.** `beth sync --head` has copied and checked Hoodi's first 100,000 blocks, from Cancun into Prague, out of more than four million. Beth has not followed a public network at its head.
+- **`beth sync` without `--head` trusts its peer to pick the chain.** It ends at the newest block the peer had when they connected, and checks that every block is valid, not that it is the canonical one. With `--head HASH`, or under `beth node --peer`, a peer can only withhold blocks.
 - **Old states go, blocks stay.** The states of the last 1,024 blocks are kept, or as many as `--keep-states` says; 0 keeps all of them. Blocks and receipts are never deleted, nor is state that only a reorged-out block wrote.
 - **Blobs are kept in memory only.** The pool holds up to 128 MiB of blobs waiting for a block and 64 MiB from recent blocks, and a restart loses them. Transactions arrive by `eth_sendRawTransaction` alone, since Beth does not gossip them.
 - **Bounded concurrency.** Beth answers four public requests at once, queues 60 more and refuses the rest with HTTP 503. It serves 25 peers, three per address, and opens up to 16 sessions itself.

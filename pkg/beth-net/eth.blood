@@ -473,25 +473,6 @@ priv fn request(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>) -> Vec<Vec<u
     fail .Closed
 }
 
-/// Up to `amount` canonical headers from `number` upwards, checked to form a chain.
-pub fn Peer.headers(mut p: Peer, number: u64, amount: u64) -> Vec<beth.primitives.Header> needs { Wire, beth.db.Store } fails { Error } {
-    let q: Vec<u8> = []
-    beth.rlp.put_u64(mut q, number)
-    beth.rlp.put_u64(mut q, amount)
-    beth.rlp.put_u64(mut q, 0)
-    beth.rlp.put_u64(mut q, 0)
-    beth.rlp.wrap_list(mut q, 0)
-    let out: Vec<beth.primitives.Header> = []
-    for raw in request(mut p, GET_HEADERS, HEADERS, q)? {
-        let h = beth.rlp.decode_header(raw) catch { e => fail from_rlp(e) }
-        if h.number != number + out.len() { fail .Malformed }
-        if out.len() > 0 && h.parent_hash != beth.rlp.header_hash(out[out.len() - 1]) { fail .Malformed }
-        out.push(h)
-    }
-    if out.len() > amount { fail .Malformed }
-    out
-}
-
 /// Up to `amount` headers from the block `from` back towards genesis, newest first. Each one hashes to what
 /// the one before it names as its parent, so the peer cannot substitute any.
 priv fn ancestors(mut p: Peer, from: beth.primitives.B256, amount: u64) -> Vec<beth.primitives.Header> needs { Wire, beth.db.Store } fails { Error } {
@@ -522,58 +503,4 @@ priv fn bodies(mut p: Peer, headers: Vec<beth.primitives.Header>) -> Vec<beth.pr
     let out: Vec<beth.primitives.Block> = []
     for i in 0..raw.len() { out.push(beth.rlp.decode_body(headers[i], raw[i]) catch { e => fail from_rlp(e) }) }
     out
-}
-
-/// How a sync ended.
-@derive(Copy)
-pub enum Synced {
-    /// The peer has nothing newer.
-    UpToDate { imported: u64 }
-    /// The peer sent a block that is not valid.
-    BadBlock { number: u64, why: beth.evm.BadBlock }
-    /// The block asked for is unknown to the peer, or its chain does not start at our genesis.
-    Unreachable
-}
-
-/// The newest block number at which the peer's chain and ours agree.
-priv fn common_ancestor(mut p: Peer) -> u64 needs { Wire, beth.db.Store } fails { Error, beth.db.Error } {
-    let head = beth.evm.pointer(.Head)? ?? fail beth.db.Error.Missing(.Meta)
-    let h = beth.evm.header(head)? ?? fail beth.db.Error.Missing(.Header)
-    let n = h.number
-    while n > 0 {
-        let theirs = p.headers(n, 1)?
-        if theirs.len() == 1 && beth.evm.canonical_hash(n)? == .Some(beth.rlp.header_hash(theirs[0])) { break }
-        n -= 1
-    }
-    n
-}
-
-/// Follows the peer's canonical chain from where ours leaves it, running and checking every block.
-/// This takes the peer's word for which chain is canonical, as a consensus client otherwise decides:
-/// use it with peers you run.
-pub fn sync(mut p: Peer, config: beth.primitives.ChainConfig, key: std.crypto.SipKey, keep: Option<u64>) -> Synced
-    needs { Wire, beth.db.Store, std.tasks.Tasks } fails { Error, beth.db.Error }
-{
-    let at = common_ancestor(mut p)?
-    let imported: u64 = 0
-    let recent = if keep is .Some(_) { beth.evm.Recent.with_journal() } else { beth.evm.Recent.new() }
-    while true {
-        let headers = p.headers(at + 1, 128)?
-        if headers.is_empty() { break }
-        let blocks = bodies(mut p, headers)?
-        if blocks.is_empty() { fail Error.Malformed }
-        let last = beth.primitives.B256.ZERO
-        for b in blocks {
-            match beth.evm.import_block(b, beth.evm.Known {}, config, key, mut recent)? {
-                .Ok(hash) => last = hash
-                .Err(why) => return .BadBlock { number: b.header.number, why }
-            }
-            at += 1
-            imported += 1
-        }
-        beth.evm.set_head(last)?
-        if keep is .Some(k) { while beth.evm.prune_states(k)? {} }
-        beth.db.Store.commit()?
-    }
-    .UpToDate(imported)
 }

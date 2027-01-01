@@ -15,6 +15,8 @@ pub struct Download {
     pub target: beth.primitives.B256
     /// Number of the target, once a peer has shown its header.
     pub top: u64
+    /// Number of the lowest header seen on the way down from it.
+    pub low: u64
     /// Blocks not stored yet, each an ancestor of the one before it. The first is the target. Only these
     /// hashes are kept on the way down; the headers between them are asked for again on the way up.
     priv stops: Vec<beth.primitives.B256>
@@ -38,7 +40,7 @@ pub enum Fetched {
     Unreachable
 }
 
-pub fn Download.to(target: beth.primitives.B256) -> Download { Download { target, top: 0, stops: [target], earlier: [], next: [] } }
+pub fn Download.to(target: beth.primitives.B256) -> Download { Download { target, top: 0, low: 0, stops: [target], earlier: [], next: [] } }
 
 /// Aims at another block and keeps what is already known about the way there.
 pub fn Download.aim(mut d: Download, target: beth.primitives.B256) {
@@ -76,6 +78,7 @@ priv fn Download.descend(mut d: Download, mut p: Peer) -> Fetched needs { Wire, 
     if d.stops.len() == 1 { d.top = headers[0].number }
     for i in 0..headers.len() {
         let parent = headers[i].parent_hash
+        d.low = headers[i].number
         if is_stored(parent)? {
             d.next = headers.slice(0, i + 1)
             d.next.reverse()
@@ -102,32 +105,70 @@ priv fn is_whole(b: beth.primitives.Block) -> bool needs { std.tasks.Tasks } {
     beth.evm.transactions_root(b.transactions) == b.header.transactions_root && ws == b.header.withdrawals_root
 }
 
-/// Copies the chain that ends in `target` from one peer, running and checking every block, and makes
-/// `target` the head. No other chain is accepted. Drops all but the last `keep` states.
-pub fn sync_to(mut p: Peer, target: beth.primitives.B256, config: beth.primitives.ChainConfig, key: std.crypto.SipKey, keep: Option<u64>) -> Synced
-    needs { Wire, beth.db.Store, std.tasks.Tasks } fails { Error, beth.db.Error }
+/// Runs and checks blocks that follow one another, makes the last one the head and saves them. Drops all
+/// but the last `keep` states, so that a long sync never holds more. Returns the number of a bad block.
+priv fn advance(blocks: Vec<beth.primitives.Block>, config: beth.primitives.ChainConfig, key: std.crypto.SipKey, keep: Option<u64>, mut recent: beth.evm.Recent)
+    -> Result<(), (u64, beth.evm.BadBlock)> needs { beth.db.Store, std.tasks.Tasks } fails { beth.db.Error }
 {
-    let d = Download.to(target)
-    let imported: u64 = 0
-    let recent = if keep is .Some(_) { beth.evm.Recent.with_journal() } else { beth.evm.Recent.new() }
-    while true {
-        match d.fetch(mut p)? {
-            .Closer => {}
-            .Blocks(blocks) => {
-                for b in blocks {
-                    if beth.evm.import_block(b, beth.evm.Known {}, config, key, mut recent)? is .Err(why) {
-                        return .BadBlock { number: b.header.number, why }
-                    }
-                    imported += 1
-                }
-                beth.db.Store.commit()?
-            }
-            .Done => break
-            .Lacking | .Unreachable => return .Unreachable
+    let last = beth.primitives.B256.ZERO
+    for b in blocks {
+        match beth.evm.import_block(b, beth.evm.Known {}, config, key, mut recent)? {
+            .Ok(hash) => last = hash
+            .Err(why) => return .Err((b.header.number, why))
         }
     }
-    beth.evm.set_head(target)?
+    beth.evm.set_head(last)?
     if keep is .Some(k) { while beth.evm.prune_states(k)? {} }
     beth.db.Store.commit()?
-    .UpToDate(imported)
+    .Ok(())
+}
+
+/// How a sync ended.
+@derive(Copy)
+pub enum Synced {
+    /// The target is the head.
+    UpToDate { imported: u64 }
+    /// The peer sent a block that is not valid.
+    BadBlock { number: u64, why: beth.evm.BadBlock }
+    /// The block asked for is unknown to the peer, or its chain does not start at our genesis.
+    Unreachable
+}
+
+/// A chain being copied up to the target of `job`. Like a download it outlives any one peer.
+pub struct Copying {
+    pub job: Download
+    pub imported: u64
+    /// Number of the last block imported.
+    pub height: u64
+    priv keep: Option<u64>
+    priv recent: beth.evm.Recent
+}
+
+/// Drops all but the last `keep` states on the way.
+pub fn Copying.to(target: beth.primitives.B256, keep: Option<u64>) -> Copying {
+    let recent = if keep is .Some(_) { beth.evm.Recent.with_journal() } else { beth.evm.Recent.new() }
+    Copying { job: Download.to(target), imported: 0, height: 0, keep, recent }
+}
+
+/// Asks the peer for what is needed next, runs and checks the blocks it sends, and moves the head along.
+/// No chain but the target's is accepted. Returns how it ended, or `None` while there is more to do.
+pub fn Copying.step(mut c: Copying, mut p: Peer, config: beth.primitives.ChainConfig, key: std.crypto.SipKey) -> Option<Synced>
+    needs { Wire, beth.db.Store, std.tasks.Tasks } fails { Error, beth.db.Error }
+{
+    match c.job.fetch(mut p)? {
+        .Closer => .None
+        .Blocks(blocks) => {
+            if advance(blocks, config, key, c.keep, mut c.recent)? is .Err((number, why)) { return .Some(.BadBlock { number, why }) }
+            c.imported += blocks.len()
+            c.height = blocks[blocks.len() - 1].header.number
+            .None
+        }
+        .Done => {
+            beth.evm.set_head(c.job.target)?
+            if c.keep is .Some(k) { while beth.evm.prune_states(k)? {} }
+            beth.db.Store.commit()?
+            .Some(.UpToDate(c.imported))
+        }
+        .Lacking | .Unreachable => .Some(.Unreachable)
+    }
 }
