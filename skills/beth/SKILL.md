@@ -11,7 +11,7 @@ Read `README.md` for the design and limits, `SECURITY.md` before reporting a vul
 
 ## Build
 
-Needs Blood 0.0.28 (`blood --version`) and Clang 16 or newer. If `blood` is missing, ask the user before installing it from <https://github.com/anomalyco/blood>.
+Needs Blood 0.0.30 (`blood --version`) and Clang 16 or newer, or on 64-bit Arm, Clang 18 or Apple Clang 17. If `blood` is missing, ask the user before installing it from <https://github.com/anomalyco/blood>.
 
 ```sh
 blood build beth.cli.main -o beth

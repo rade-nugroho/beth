@@ -23,7 +23,7 @@ Amsterdam accounts for 69,784 of these. Every skipped case is for a fork before 
 
 ## Build and run
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and Clang 16 or newer.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.30 and Clang 16 or newer, or on 64-bit Arm, Clang 18 or Apple Clang 17.
 
 ```sh
 blood build beth.cli.main -o beth

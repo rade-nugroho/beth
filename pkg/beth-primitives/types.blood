@@ -80,7 +80,7 @@ pub fn b256_from_hex(s: str) -> B256 fails { std.Malformed } {
 
 /// JSON-RPC quantity: `0x` then hex with no leading zeros.
 pub fn quantity(x: uint.U256) -> str {
-    let digits = x.to_hex_bytes_lower()
+    let digits = x.to_hex_bytes()
     let from: u64 = 64 - std.num.max((x.bit_len() + 3) / 4, 1)
     let s = "0x"
     for i in from..64 { s.push(ascii(digits[i])) }
