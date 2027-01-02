@@ -297,7 +297,8 @@ def pull():
     check(code == 0 and "imported 300 blocks" in text and "word" in text, "sync without --head follows the peer and says so")
     code, text = sync("trusting")
     check(code == 0 and "imported 0 blocks" in text, "sync finds nothing to do when it has the peer's chain")
-    port = args.ports + 9
+    # It listens until this program ends, so it stays clear of the nodes of `discover`, which take 24 ports.
+    port = args.ports + 24
     flaky(port, a.p2p, 30_000)
     code, text = sync("patient", "--head", chain[-1], peer=a.enode.rsplit(":", 1)[0] + f":{port}")
     check(code == 0 and "imported 300 blocks" in text and text.count("dialling it again") == 2,
