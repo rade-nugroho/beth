@@ -31,11 +31,16 @@ priv fn checked(root: beth.primitives.B256, from: beth.primitives.B256, leaves: 
     }
 }
 
-test "every honest range is accepted, and says whether more follows" {
+/// Leaves of the tries whose honest ranges are checked.
+priv fn honest() -> Vec<Vec<Leaf>> {
     let sets = awkward()
     for n in [1u64, 2, 17, 300] { for size in [1u64, 33, 100] { sets.push(sorted_leaves(n, size)) } }
+    sets
+}
+
+test "every honest range is accepted, and says whether more follows" {
     let zero = beth.primitives.B256.ZERO
-    for all in sets {
+    for all in honest() {
         provide { beth.db.Store.Memory } {
             let (t, root) = filled(all)?
             let n = all.len()
@@ -300,6 +305,161 @@ test "no byte of a root node can trap" {
                 let _ = checked(root, all[0].key, all, bad)
                 let _ = checked(root, next_to(all[0].key, true), [], bad)
             }
+        }
+    }
+}
+
+priv fn same(a: Vec<Leaf>, b: Vec<Leaf>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].key != b[i].key || a[i].value != b[i].value { return false } }
+    true
+}
+
+/// Bytes a range counts for these leaves.
+priv fn weight(leaves: Vec<Leaf>) -> u64 {
+    let sum: u64 = 0
+    for l in leaves { sum += 32 + l.value.len() }
+    sum
+}
+
+test "ranges read one after another are the whole trie" {
+    let top = beth.primitives.B256.from_word(uint.U256.MAX)
+    for all in honest() {
+        provide { beth.db.Store.Memory } {
+            let (_, root) = filled(all)?
+            for max_bytes in [0u64, 500, u64.MAX] {
+                let t = Trie.at_root(root)
+                let got: Vec<Leaf> = []
+                let from = beth.primitives.B256.ZERO
+                while true {
+                    let r = t.range(from, top, max_bytes)?
+                    assert checked(root, from, r.leaves, r.proof) == .Some(r.more)
+                    let n = r.leaves.len()
+                    assert n > 0 && (n == 1 || weight(r.leaves.slice(0, n - 1)) < max_bytes)
+                    assert !r.more || weight(r.leaves) >= max_bytes
+                    if max_bytes == 0 { assert n == 1 }
+                    from = next_to(r.leaves[n - 1].key, true)
+                    for l in r.leaves { got.push(l.clone()) }
+                    if !r.more { break }
+                }
+                assert same(got, all)
+            }
+        }
+    }
+}
+
+test "a range ends with the first key at or above the limit" {
+    for all in honest() {
+        provide { beth.db.Store.Memory } {
+            let (_, root) = filled(all)?
+            let t = Trie.at_root(root)
+            let n = all.len()
+            for p in 0..20 {
+                let i = p * 7 % n
+                let j = i + p * 13 % (n - i)
+                let from = all[i].key
+                let limits: Vec<beth.primitives.B256> = [all[j].key]
+                let between = next_to(all[j].key, false)
+                if !all[j].key.is_zero() && (j == i || between != all[j - 1].key) { limits.push(between) }
+                for limit in limits {
+                    let r = t.range(from, limit, u64.MAX)?
+                    assert same(r.leaves, all.slice(i, j + 1)) && r.more == (j + 1 < n)
+                    assert checked(root, from, r.leaves, r.proof) == .Some(r.more)
+                    for k in 0..r.proof.len() { assert !r.proof.slice(0, k).contains(r.proof[k]) }
+                }
+                let full = t.range(from, beth.primitives.B256.from_word(uint.U256.MAX), weight(all.slice(i, j + 1)))?
+                assert same(full.leaves, all.slice(i, j + 1))
+                let least = t.range(from, beth.primitives.B256.ZERO, u64.MAX)?
+                assert same(least.leaves, all.slice(i, i + 1)) && least.more == (i + 1 < n)
+            }
+        }
+    }
+}
+
+test "a range above the last key is empty and proven" {
+    let top = beth.primitives.B256.from_word(uint.U256.MAX)
+    let sets = honest()
+    sets.push([])
+    for all in sets {
+        provide { beth.db.Store.Memory } {
+            let (_, root) = filled(all)?
+            let after = if all.is_empty() { beth.primitives.B256.ZERO } else { next_to(all[all.len() - 1].key, true) }
+            if !all.is_empty() && after.is_zero() { continue }
+            for from in [after, top] {
+                for limit in [beth.primitives.B256.ZERO, top] {
+                    for max_bytes in [0u64, u64.MAX] {
+                        let t = Trie.at_root(root)
+                        let r = t.range(from, limit, max_bytes)?
+                        assert r.leaves.is_empty() && !r.more
+                        assert checked(root, from, [], r.proof) == .Some(false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Leaves that leave the path of key zero at every nibble, so that the path to the lowest has 65 nodes.
+priv fn deepest() -> Vec<Leaf> {
+    let keys: Vec<Vec<u8>> = [ending(0, 0)]
+    for i in 0..64 {
+        let k = ending(0, 0)
+        k[i / 2] = if i % 2 == 0 { 0x10 } else { 1 }
+        keys.push(k)
+    }
+    leaves_of(keys, 40)
+}
+
+test "a range reads the nodes between its ends and no other, and reports a missing one" {
+    let top = beth.primitives.B256.from_word(uint.U256.MAX)
+    for all in [deepest(), sorted_leaves(300, 33), forty({ b => 0xa0 | b & 15 })] {
+        let nodes: Vec<Encoded> = []
+        let root = build(.None, [], all, mut nodes).root(.None, mut nodes)
+        for i in [0u64, 1, all.len() / 2, all.len() - 1] {
+            let j = std.num.min(i + 3, all.len() - 1)
+            for from in [all[i].key, if i == 0 { beth.primitives.B256.ZERO } else { next_to(all[i - 1].key, true) }] {
+                let needed = nodes.filter({ n =>
+                    let place = n.key[1..n.key.len() - 32]
+                    bound(place, 15) >= from && bound(place, 0) <= all[j].key
+                })
+                assert needed.len() <= 65 * (j + 1 - i) + 130
+                provide { beth.db.Store.Memory } {
+                    for n in needed { n.store(0)? }
+                    let t = Trie.at_root(root)
+                    let r = t.range(from, all[j].key, u64.MAX)?
+                    assert same(r.leaves, all.slice(i, j + 1))
+                    assert checked(root, from, r.leaves, r.proof) == .Some(r.more)
+                    for n in needed {
+                        beth.db.Store.remove(.Node, n.key)?
+                        let t = Trie.at_root(root)
+                        assert try { t.range(from, all[j].key, u64.MAX)? } is .Err(.Missing(.Node))
+                        n.store(0)?
+                    }
+                }
+            }
+        }
+    }
+    provide { beth.db.Store.Memory } {
+        let t = Trie.at_root(beth.primitives.keccak(b"other"))
+        assert try { t.range(beth.primitives.B256.ZERO, top, u64.MAX)? } is .Err(.Missing(.Node))
+    }
+}
+
+test "a range reports a stored node that cannot be one" {
+    let top = beth.primitives.B256.from_word(uint.U256.MAX)
+    let branch: Vec<Vec<u8>> = Vec.filled(17, b"\x80".to_vec())
+    branch[0] = zeros(0, true, b"v")
+    let bad: Vec<Vec<u8>> = [
+        b"junk".to_vec()
+        zeros(63, true, b"v"), zeros(65, true, b"v"), zeros(65, false, zeros(0, true, b"v"))
+        zeros(64, false, listed(branch))
+    ]
+    for rlp in bad {
+        let root = beth.primitives.keccak(rlp)
+        provide { beth.db.Store.Memory } {
+            Encoded { key: state_root_key(root), hash: root, rlp: rlp.clone() }.store(0)?
+            let t = Trie.at_root(root)
+            assert try { t.range(beth.primitives.B256.ZERO, top, u64.MAX)? } is .Err(.Corrupt(.Node))
         }
     }
 }
