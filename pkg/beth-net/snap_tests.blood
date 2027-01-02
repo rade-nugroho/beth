@@ -74,6 +74,28 @@ priv fn shake_hands() -> (Session, Session, beth.crypto.PublicKey) fails { Error
     (read_ack(secrets[0], ack, auth, ea)?, theirs, key)
 }
 
+test "a guest over the limit is told so" {
+    provide { beth.db.Store.Memory } {
+        let guest = Identity { secret: uint.U256.from_u64(5), client: "x", config: rules() }
+        let host = Identity { secret: uint.U256.from_u64(6), client: "y", config: rules() }
+        let key = beth.crypto.public_key(host.secret)?
+        let e = entropy(EPH_A, NONCE_A, 3)
+        // What `dial` sends depends on nothing else, so its answer can be waiting for it. One byte more must stay unread.
+        let sent = make_auth(guest.secret, key, e)?
+        sent.push(7)
+        let to_host = Shared.new_mutex(Pipe { bytes: sent })
+        defer Shared.release_mutex(move to_host)
+        let to_guest = Shared.new_mutex(Pipe { bytes: [] })
+        defer Shared.release_mutex(move to_guest)
+        let out = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move out)
+        provide { Pipes(to_host, to_guest, false, out) } { turn_away(host, entropy(EPH_B, NONCE_B, 5))? }
+        assert Shared.with_mutex(to_host, { mut p => p.bytes.clone() }) == [7]
+        provide { Pipes(to_guest, to_host, false, out) } { assert (try { dial(guest, key, e)? }) is .Err(.Disconnected(4)) }
+        assert Shared.with_mutex(to_guest, { mut p => p.bytes.len() }) == 0
+    }
+}
+
 /// `id` and then `rest`, in a list.
 priv fn reply_of(id: u64, rest: [u8]) -> Vec<u8> {
     let b: Vec<u8> = []

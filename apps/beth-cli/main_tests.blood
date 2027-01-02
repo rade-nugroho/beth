@@ -453,6 +453,70 @@ test "sessions are limited in all and per address" {
     assert admits(Vec.filled(MAX_GUESTS - 1, here), here) && !admits(Vec.filled(MAX_GUESTS, here), lan)
 }
 
+/// Dials a node with no room, and returns why there is no session.
+priv fn knock(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKey, turns: view Shared<std.sync.Semaphore>) -> Option<beth.net.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, beth.db.Store } fails { Problem, std.sys.IoError }
+{
+    let e = entropy()?
+    let fd = open_socket(std.sys.SocketAddr.localhost(port))?
+    defer std.sys.Net.close_quiet(move fd)
+    match move try { provide { Tcp(fd, turns, std.sys.Clock.now() + PATIENCE) } { beth.net.dial(id, remote, e)? } } {
+        .Ok(_) => .None
+        .Err(why) => .Some(why)
+    }
+}
+
+/// Dials a full node alone, behind a crowd that says nothing, and once more when that is gone.
+priv fn crowd(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKey, turns: view Shared<std.sync.Semaphore>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError }
+{
+    provide { beth.db.Store.Memory } {
+        let began = std.sys.Clock.now()
+        assert knock(port, id, remote, turns)? == .Some(.Disconnected(4)) && std.sys.Clock.now() < began + SECOND
+
+        began = std.sys.Clock.now()
+        let silent: Vec<std.os.Fd> = []
+        defer silent.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        for i in 0..10 {
+            silent.push(open_socket(std.sys.SocketAddr.localhost(port))?)
+            // The doorman has time to take the first, so that four more can wait.
+            if i == 0 { std.sys.Clock.sleep(std.time.millis(200)) }
+        }
+        // Nothing is ever sent to them, so one that can be read was hung up on.
+        assert is_ready(silent[9], .of(.Readable), began + SECOND)?
+        assert knock(port, id, remote, turns)? == .Some(.Closed) && std.sys.Clock.now() < began + 2 * SECOND
+        let held: u64 = 0
+        for fd in silent { if !is_ready(fd, .of(.Readable), std.sys.Clock.now() + SECOND / 50)? { held += 1 } }
+        assert held == 5
+        for fd in silent { assert is_ready(fd, .of(.Readable), began + 6 * SECOND)? }
+        assert std.sys.Clock.now() >= began + 4 * SECOND
+
+        began = std.sys.Clock.now()
+        assert knock(port, id, remote, turns)? == .Some(.Disconnected(4)) && std.sys.Clock.now() < began + SECOND
+    }
+}
+
+test "a full node says so and still hangs up on a crowd" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, beth.db.Store.Memory } {
+        let g = parse_genesis(std.bytes.of_str(GENESIS))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let server = identity(11, g.config)
+        let remote = beth.crypto.public_key(server.secret)?
+        let turns = Shared.new(std.sync.Semaphore.new(1))
+        defer Shared.release(move turns)
+        let here: u32 = 0x7f000001
+        let open: Shared<Mutex<Vec<u32>>> = Shared.new_mutex(Vec.filled(MAX_GUESTS, here))
+        defer Shared.release_mutex(move open)
+        race {
+            receive_guests(server, listener, open, turns)
+            crowd(port, identity(12, g.config), remote, turns)?
+        }
+        assert Shared.with_mutex(open, { mut o => o.len() }) == MAX_GUESTS
+    }
+}
+
 test "a silent or trickling peer runs out of time" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

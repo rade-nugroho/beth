@@ -7,10 +7,14 @@ namespace beth.cli
 priv const MAX_GUESTS: u64 = 25
 /// Of those, how many may share an address. This machine's own processes are exempt.
 priv const MAX_PER_ADDRESS: u64 = 3
+/// Guests over those limits that may wait to be told so.
+priv const MAX_SURPLUS: u64 = 4
 
 priv const SECOND: u64 = 1_000_000_000
 /// Time for a peer to finish the handshake, and to answer one request.
 priv const PATIENCE: u64 = 15 * SECOND
+/// Time for a guest over the limits, from when it was accepted, to be told so.
+priv const COURTESY: u64 = 5 * SECOND
 /// Longest wait for a message, or for the peer to take one.
 priv const MAX_SILENCE: u64 = 60 * SECOND
 /// How often a quiet peer is pinged.
@@ -104,16 +108,17 @@ priv fn admits(open: Vec<u32>, addr: u32) -> bool {
     addr >> 24 == 127 || open.count({ x => x == addr }) < MAX_PER_ADDRESS
 }
 
-/// A connection waiting for a thread.
-priv linear struct Guest { fd: std.os.Fd, addr: u32 }
+/// A connection waiting for a thread, accepted at `since`.
+priv linear struct Guest { fd: std.os.Fd, addr: u32, since: u64 }
 
 priv fn Guest.hang_up(move g: Guest) needs { std.sys.Net } {
-    let Guest { fd, addr: _ } = move g
+    let Guest { fd, addr: _, since: _ } = move g
     std.sys.Net.close_quiet(move fd)
 }
 
-/// Accepts connections and hands each to a free thread, or hangs up on those over the limits.
-priv fn accept_guests(listener: view std.os.Fd, seats: view std.sync.Channel<Guest>, open: view Shared<Mutex<Vec<u32>>>)
+/// Accepts connections and hands each to a free thread. Those over the limits go to `surplus`, or are hung up on
+/// when that is full.
+priv fn accept_guests(listener: view std.os.Fd, seats: view std.sync.Channel<Guest>, surplus: view std.sync.Channel<Guest>, open: view Shared<Mutex<Vec<u32>>>)
     needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Clock }
 {
     while !std.tasks.scope_cancelled() {
@@ -133,15 +138,27 @@ priv fn accept_guests(listener: view std.os.Fd, seats: view std.sync.Channel<Gue
             if yes { o.push(addr) }
             yes
         }
-        if !admitted {
-            std.sys.Net.close_quiet(move fd)
-            continue
-        }
-        // There are as many seats as sessions, so this never waits.
-        match move seats.send(Guest { fd, addr }) {
+        let g = Guest { fd, addr, since: std.sys.Clock.now() }
+        // This never waits: there are as many seats as sessions, and `try_send` gives up at once.
+        match move if admitted { seats.send(g) } else { surplus.try_send(g) } {
             .Ok(_) => {}
             .Err(.Full { item: g }) | .Err(.Closed { item: g }) => g.hang_up()
         }
+    }
+}
+
+/// Tells one guest after another that there is no room. Anyone can cause this at will, so it is not logged.
+priv fn turn_guests_away(id: beth.net.Identity, surplus: view std.sync.Channel<Guest>, turns: view Shared<std.sync.Semaphore>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    while true {
+        let g = surplus.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let _: Option<()> = try {
+            std.sys.Net.set_nonblocking(g.fd, true)?
+            let e = entropy()?
+            provide { Tcp(g.fd, turns, g.since + COURTESY) } { beth.net.turn_away(id, e)? }
+        }
+        g.hang_up()
     }
 }
 
@@ -158,19 +175,29 @@ priv fn seat(id: beth.net.Identity, seats: view std.sync.Channel<Guest>, open: v
     }
 }
 
+/// Serves those who connect to `listener`. `open` has the addresses of those with a seat.
+priv fn receive_guests(id: beth.net.Identity, listener: view std.os.Fd, open: view Shared<Mutex<Vec<u32>>>, turns: view Shared<std.sync.Semaphore>)
+    needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store }
+{
+    let seats = std.sync.Channel.new<Guest>(MAX_GUESTS)
+    defer seats.close_drain { move g => g.hang_up() }
+    let surplus = std.sync.Channel.new<Guest>(MAX_SURPLUS)
+    defer surplus.close_drain { move g => g.hang_up() }
+    let _ = all {
+        accept_guests(listener, seats, surplus, open)
+        turn_guests_away(id, surplus, turns)
+        std.tasks.for_n_unordered(MAX_GUESTS, MAX_GUESTS) { _ => seat(id, seats, open, turns) }
+    }
+}
+
 priv fn serve_guests(id: beth.net.Identity, port: u16, turns: view Shared<std.sync.Semaphore>)
     needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { std.sys.IoError }
 {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
-    let seats = std.sync.Channel.new<Guest>(MAX_GUESTS)
-    defer seats.close_drain { move g => g.hang_up() }
     let open: Shared<Mutex<Vec<u32>>> = Shared.new_mutex([])
     defer Shared.release_mutex(move open)
-    let _ = all {
-        accept_guests(listener, seats, open)
-        std.tasks.for_n_unordered(MAX_GUESTS, MAX_GUESTS) { _ => seat(id, seats, open, turns) }
-    }
+    receive_guests(id, listener, open, turns)
 }
 
 // ---- fetching what the consensus client asks for ----

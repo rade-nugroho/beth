@@ -299,13 +299,26 @@ pub fn dial(id: Identity, remote: beth.crypto.PublicKey, e: Entropy) -> Peer nee
     introduce(id, read_ack(id.secret, read_packet()?, auth, e)?, remote)?
 }
 
-/// Answers a peer that dialled us.
-pub fn accept(id: Identity, e: Entropy) -> Peer needs { Wire, beth.db.Store } fails { Error } {
+/// The responder's side of the handshake: the session, and the key of the peer that dialled us.
+priv fn respond(id: Identity, e: Entropy) -> (Session, beth.crypto.PublicKey) needs { Wire } fails { Error } {
     let packet = read_packet()?
     let auth = read_auth(id.secret, packet)?
     let (ack, s) = make_ack(auth, packet, e) catch { _ => fail .BadKey }
     Wire.write(ack)?
-    introduce(id, s, auth.remote)?
+    (s, auth.remote)
+}
+
+/// Answers a peer that dialled us.
+pub fn accept(id: Identity, e: Entropy) -> Peer needs { Wire, beth.db.Store } fails { Error } {
+    let (s, key) = respond(id, e)?
+    introduce(id, s, key)?
+}
+
+/// Answers a peer that dialled us only to say that there is no room (devp2p reason 4).
+pub fn turn_away(id: Identity, e: Entropy) needs { Wire } fails { Error } {
+    let (s, _) = respond(id, e)?
+    // Uncompressed, as no Hello was exchanged.
+    Wire.write(s.seal(DISCONNECT, [0xc1, 4])?)?
 }
 
 // ---- answering requests ----
