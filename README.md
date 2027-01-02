@@ -145,6 +145,7 @@ python3 tests/bench/blocks.py http://127.0.0.1:8545/ beth-data/jwt.hex http://12
 - **Old states go, blocks stay.** The states of the last 1,024 blocks are kept, or as many as `--keep-states` says; 0 keeps all of them. Blocks and receipts are never deleted, nor is state that only a reorged-out block wrote.
 - **Blobs are kept in memory only.** The pool holds up to 128 MiB of blobs waiting for a block and 64 MiB from recent blocks, and a restart loses them. Transactions arrive by `eth_sendRawTransaction` alone, since Beth does not gossip them.
 - **Bounded concurrency.** Beth answers four public requests at once, queues 60 more and refuses the rest with HTTP 503. It serves 25 peers, three per address, and opens up to 16 sessions itself.
+- **No limit on what peers ask for.** They can ask for state as often as they like, which slows the node, so do not open the p2p port to strangers on a node that matters.
 - **Constant-time signing stops at software.** The node's devp2p key is used without secret-dependent branches or memory accesses, but Blood cannot set the CPU's data-independent timing mode, and RLPx's AES uses table lookups. Beth holds no account keys.
 
 ## Coding agents

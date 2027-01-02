@@ -100,6 +100,7 @@ priv fn put_accounts(mut out: Vec<u8>, q: Query) needs { beth.db.Store } fails {
 }
 
 /// Whole storages one after another. The first that is not whole comes with a proof and is the last.
+/// The dearest request, 110 bytes for one large storage, reads about 87,000 nodes.
 priv fn put_slots(mut out: Vec<u8>, q: Query) needs { beth.db.Store } fails { beth.db.Error } {
     if !beth.evm.has_state(q.root)? { fail .Missing(.Node) }
     let state = beth.trie.Trie.at_root(q.root)

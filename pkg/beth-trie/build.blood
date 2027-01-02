@@ -15,6 +15,7 @@ pub enum Piece {
 }
 
 /// The part below the nibbles `prefix`. Every leaf starts with them, and keys ascend without repeats.
+/// Neither is checked: a repeated key traps, and leaves out of order are lost.
 pub fn build(owner: Option<beth.primitives.B256>, prefix: [u8], leaves: Vec<Leaf>, mut fresh: Vec<Encoded>) -> Piece {
     let place = prefix.to_vec()
     build_range(owner, mut place, leaves, 0, leaves.len(), mut fresh)

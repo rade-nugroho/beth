@@ -1,6 +1,6 @@
 namespace beth.net
 
-// devp2p sessions and the `eth` protocol, versions 68 and 69.
+// devp2p sessions and the `eth` protocol, versions 68 and 69. A session may carry `snap/2` beside it.
 
 /// One connection's bytes. The program provides it over a socket.
 pub service Wire {
@@ -306,7 +306,7 @@ pub fn accept(id: Identity, e: Entropy) -> Peer needs { Wire, beth.db.Store } fa
 
 // ---- answering requests ----
 
-/// Serves blocks and receipts until the peer leaves.
+/// Serves blocks and receipts, and state over `snap`, until the peer leaves.
 pub fn serve(mut p: Peer) needs { Wire, beth.db.Store } fails { Error } { while true { p.turn()? } }
 
 /// Reads one message and answers it if it asks for something.

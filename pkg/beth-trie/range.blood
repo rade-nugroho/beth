@@ -144,7 +144,7 @@ priv fn show_node(c: Claim, ref: [u8]) -> Shown fails { beth.rlp.Error } {
 pub struct Range { pub leaves: Vec<Leaf>, pub proof: Vec<Vec<u8>>, pub more: bool }
 
 /// The leaves from `from` on. Stops after the first at or above `limit`, or once keys and values come to `max_bytes`, but not before the first leaf.
-/// Reads at most 65 nodes for each leaf it returns, and 130 more.
+/// Reads at most 65 nodes for each leaf it returns, and 130 more. Call after `commit`.
 pub fn Trie.range(mut t: Trie, from: beth.primitives.B256, limit: beth.primitives.B256, max_bytes: u64) -> Range needs { beth.db.Store } fails { beth.db.Error } {
     let leaves: Vec<Leaf> = []
     let size: u64 = 0
