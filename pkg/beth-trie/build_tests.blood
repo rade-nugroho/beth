@@ -1,0 +1,118 @@
+namespace beth.trie
+
+/// `n` leaves in order. `size` bytes a value.
+priv fn sorted_leaves(n: u64, size: u64) -> Vec<Leaf> { leaves_of(Vec.from_fn(n) { i => word(i) }, size) }
+
+priv fn leaves_of(move keys: Vec<Vec<u8>>, size: u64) -> Vec<Leaf> {
+    let sorted = keys
+    sorted.sort_by({ a, b => std.bytes.cmp(a, b) })
+    sorted.map({ k => Leaf { key: beth.primitives.B256.from_slice(k), value: Vec.filled(size, k[31] | 1) } })
+}
+
+/// Keys and RLP of `nodes`, sorted by key.
+priv fn stored(nodes: Vec<Encoded>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out = nodes.map({ n => (n.key.clone(), n.rlp.clone()) })
+    out.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    out
+}
+
+/// Root and stored nodes, sorted by key, of the trie `Trie.insert` makes.
+priv fn inserted(owner: Option<beth.primitives.B256>, leaves: Vec<Leaf>) -> (beth.primitives.B256, Vec<(Vec<u8>, Vec<u8>)>) {
+    let t = Trie.empty()
+    t.owner = owner
+    provide { beth.db.Store.Memory } {
+        for l in leaves { t.insert(l.key.bytes, l.value) catch { _ => assert false } }
+    }
+    let fresh: Vec<Encoded> = []
+    let root = t.seal(mut fresh)
+    (root, stored(fresh))
+}
+
+/// The same from `build` over the whole, and from 256 parts joined twice.
+priv fn built(owner: Option<beth.primitives.B256>, leaves: Vec<Leaf>, parts: bool) -> (beth.primitives.B256, Vec<(Vec<u8>, Vec<u8>)>) {
+    let fresh: Vec<Encoded> = []
+    let top = if parts {
+        let outer: Vec<Piece> = []
+        for hi in 0..16 {
+            let inner: Vec<Piece> = []
+            for lo in 0..16 {
+                let own = leaves.filter({ l => l.key.bytes[0].to_u64() == hi * 16 + lo })
+                inner.push(build(owner, [hi.to_u8(), lo.to_u8()], own, mut fresh))
+            }
+            outer.push(join(owner, [hi.to_u8()], inner, mut fresh))
+        }
+        join(owner, [], outer, mut fresh)
+    } else {
+        build(owner, [], leaves, mut fresh)
+    }
+    let root = top.root(owner, mut fresh)
+    (root, stored(fresh))
+}
+
+/// A key of `fill` bytes that ends in `last`.
+priv fn ending(fill: u8, last: u8) -> Vec<u8> {
+    let k: Vec<u8> = Vec.filled(31, fill)
+    k.push(last)
+    k
+}
+
+/// Forty keys whose first byte is `f` of the one they would have had.
+priv fn forty(f: |u8| -> u8) -> Vec<Leaf> {
+    let keys = Vec.from_fn(40) { i =>
+        let k = word(i)
+        k[0] = f(k[0])
+        k
+    }
+    leaves_of(keys, 40)
+}
+
+/// Leaves that leave parts empty or with one leaf, share long prefixes, or make nodes shorter than 32 bytes.
+priv fn awkward() -> Vec<Vec<Leaf>> {
+    let low = ending(0, 0)
+    let high = ending(0xff, 0xff)
+    [
+        leaves_of([low.clone()], 40),
+        leaves_of([high.clone()], 40),
+        leaves_of([low, high], 40),
+        leaves_of([ending(0x11, 0x12), ending(0x11, 0x17)], 1),
+        leaves_of([ending(0x11, 0x12), ending(0x11, 0x17), ending(0x91, 0)], 1),
+        leaves_of(Vec.from_fn(16) { i => ending(0x11, i.to_u8() << 4) }, 1),
+        forty({ _ => 0xab }),
+        forty({ b => 0xa0 | b & 15 }),
+        leaves_of([ending(0x11, 0x11), ending(0x91, 0x91)], 40),
+    ]
+}
+
+test "a trie built from sorted leaves equals the one inserted" {
+    for owner in [Option<beth.primitives.B256>.None, .Some(beth.primitives.keccak(b"owner"))] {
+        for size in [1u64, 31, 32, 33, 100] {
+            for n in [0u64, 1, 2, 3, 15, 16, 17, 300, 3000] {
+                let leaves = sorted_leaves(n, size)
+                let want = inserted(owner, leaves)
+                assert built(owner, leaves, false) == want && built(owner, leaves, true) == want
+            }
+        }
+        for leaves in awkward() {
+            let want = inserted(owner, leaves)
+            assert built(owner, leaves, false) == want && built(owner, leaves, true) == want
+        }
+    }
+}
+
+test "a branch shorter than 32 bytes is embedded below a parent and stored as a root" {
+    let leaves = leaves_of([ending(0x11, 0x12), ending(0x11, 0x17)], 1)
+    let prefix = to_nibbles(leaves[0].key.bytes)[0..63].to_vec()
+    let rlp = b"\xd5\x80\x80\xc2\x20\x13\x80\x80\x80\x80\xc2\x20\x17\x80\x80\x80\x80\x80\x80\x80\x80\x80".to_vec()
+    let fresh: Vec<Encoded> = []
+    assert build(.None, prefix, leaves, mut fresh).seal(.None, prefix, mut fresh) == rlp && fresh.is_empty()
+    let root = build(.None, prefix, leaves, mut fresh).root(.None, mut fresh)
+    assert root == beth.primitives.keccak(rlp) && stored(fresh) == [(state_root_key(root), rlp)]
+}
+
+test "a node of 31 bytes is embedded and one of 32 is stored" {
+    // A leaf with no path left takes 3 bytes more than its value.
+    for size in [28u64, 29] {
+        let leaves = leaves_of([ending(0x11, 0x12), ending(0x11, 0x17)], size)
+        assert built(.None, leaves, false) == inserted(.None, leaves)
+    }
+}

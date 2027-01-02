@@ -1,0 +1,137 @@
+namespace beth.trie
+
+/// A key of a state or storage trie and its value, which is never empty.
+pub struct Leaf { pub key: beth.primitives.B256, pub value: Vec<u8> }
+
+/// The top of a part of a trie. A leaf or an extension is not a stored node yet, since it grows when
+/// the part turns out to have no neighbours.
+pub enum Piece {
+    Empty
+    Leaf { path: Vec<u8>, value: Vec<u8> }
+    /// `child` is how a parent refers to the branch below: its hash as RLP, or the branch itself when
+    /// shorter than 32 bytes.
+    Extension { path: Vec<u8>, child: Vec<u8> }
+    Branch { child: Vec<u8> }
+}
+
+/// The part below the nibbles `prefix`. Every leaf starts with them, and keys ascend without repeats.
+pub fn build(owner: Option<beth.primitives.B256>, prefix: [u8], leaves: Vec<Leaf>, mut fresh: Vec<Encoded>) -> Piece {
+    let place = prefix.to_vec()
+    build_range(owner, mut place, leaves, 0, leaves.len(), mut fresh)
+}
+
+/// The part below `place` made of the leaves `from..to`. `place` comes back as it was.
+priv fn build_range(owner: Option<beth.primitives.B256>, mut place: Vec<u8>, leaves: Vec<Leaf>, from: u64, to: u64, mut fresh: Vec<Encoded>) -> Piece {
+    if from == to { return .Empty }
+    let at = place.len()
+    let first = to_nibbles(leaves[from].key.bytes)
+    if to - from == 1 { return .Leaf { path: first[at..].to_vec(), value: leaves[from].value.clone() } }
+    let last = to_nibbles(leaves[to - 1].key.bytes)
+    let shared = first[at..at + common_prefix(first[at..], last[at..])].to_vec()
+    if !shared.is_empty() {
+        place.push_bytes(shared)
+        let below = build_range(owner, mut place, leaves, from, to, mut fresh)
+        place.truncate(at)
+        return below.under(shared)
+    }
+    let parts: Vec<Piece> = Vec.with_capacity(16)
+    let start = from
+    for i in 0..16 {
+        let end = start
+        while end < to && nibble(leaves[end].key, at) == i.to_u8() { end += 1 }
+        place.push(i.to_u8())
+        parts.push(build_range(owner, mut place, leaves, start, end, mut fresh))
+        place.truncate(at)
+        start = end
+    }
+    join(owner, place, parts, mut fresh)
+}
+
+priv fn nibble(key: beth.primitives.B256, i: u64) -> u8 {
+    let b = key.bytes[i / 2]
+    if i % 2 == 0 { b >> 4 } else { b & 15 }
+}
+
+/// Joins the 16 parts one nibble below `prefix`.
+pub fn join(owner: Option<beth.primitives.B256>, prefix: [u8], move parts: Vec<Piece>, mut fresh: Vec<Encoded>) -> Piece requires parts.len() == 16 {
+    let used: u64 = 0
+    for p in parts { if !(p is .Empty) { used += 1 } }
+    let place = prefix.to_vec()
+    let rlp: Vec<u8> = []
+    let i: u8 = 0
+    for p in move parts {
+        if used == 1 && !(p is .Empty) { return p.under([i]) }
+        place.push(i)
+        rlp.push_bytes(p.seal(owner, place, mut fresh))
+        place.truncate(prefix.len())
+        i += 1
+    }
+    if used == 0 { return .Empty }
+    beth.rlp.put_bytes(mut rlp, [])
+    beth.rlp.wrap_list(mut rlp, 0)
+    .Branch { child: refer(owner, prefix, rlp, mut fresh) }
+}
+
+/// This part seen from `path` higher up, with nothing beside it.
+priv fn Piece.under(move p: Piece, path: [u8]) -> Piece {
+    let whole = path.to_vec()
+    match move p {
+        .Empty => .Empty
+        .Leaf { path: tail, value } => {
+            whole.push_bytes(tail)
+            .Leaf { path: whole, value }
+        }
+        .Extension { path: tail, child } => {
+            whole.push_bytes(tail)
+            .Extension { path: whole, child }
+        }
+        .Branch { child } => .Extension { path: whole, child }
+    }
+}
+
+/// Finishes a part that is the whole trie and returns its root.
+pub fn Piece.root(move p: Piece, owner: Option<beth.primitives.B256>, mut fresh: Vec<Encoded>) -> beth.primitives.B256 {
+    if p is .Empty { return EMPTY_ROOT }
+    // A stored branch is known by its hash alone.
+    if p is .Branch { child } && child.len() > 32 { return beth.primitives.B256.from_slice(child) }
+    store(owner, [], p.encode(), mut fresh)
+}
+
+/// How a parent at `place` without its last nibble refers to this part. RLP, `0x80` when it is empty.
+pub fn Piece.seal(move p: Piece, owner: Option<beth.primitives.B256>, place: [u8], mut fresh: Vec<Encoded>) -> Vec<u8> {
+    if p is .Branch { child } { return child.clone() }
+    refer(owner, place, p.encode(), mut fresh)
+}
+
+/// RLP of the top node, or for a branch what `child` holds.
+priv fn Piece.encode(move p: Piece) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match move p {
+        .Empty => return [0x80]
+        .Leaf { path, value } => {
+            put_compact(mut out, path, true)
+            beth.rlp.put_bytes(mut out, value)
+        }
+        .Extension { path, child } => {
+            put_compact(mut out, path, false)
+            out.push_bytes(child)
+        }
+        .Branch { child } => return child
+    }
+    beth.rlp.wrap_list(mut out, 0)
+    out
+}
+
+/// How a parent refers to the node `rlp` at `place`: the node itself when shorter than 32 bytes, or its hash once stored.
+priv fn refer(owner: Option<beth.primitives.B256>, place: [u8], move rlp: Vec<u8>, mut fresh: Vec<Encoded>) -> Vec<u8> {
+    if rlp.len() < 32 { return rlp }
+    let out: Vec<u8> = []
+    beth.rlp.put_bytes(mut out, store(owner, place, rlp, mut fresh).bytes)
+    out
+}
+
+priv fn store(owner: Option<beth.primitives.B256>, place: [u8], move rlp: Vec<u8>, mut fresh: Vec<Encoded>) -> beth.primitives.B256 {
+    let hash = beth.primitives.keccak(rlp)
+    fresh.push(Encoded { key: node_key(owner, place, hash), hash, rlp })
+    hash
+}
