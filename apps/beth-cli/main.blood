@@ -257,6 +257,7 @@ priv fn copy_chain(mut c: beth.net.Copying, peer: Enode, id: beth.net.Identity, 
             beth.db.Error.Missing(what) => fail .Missing(what)
             beth.db.Error.Corrupt(what) => fail .Corrupt(what)
             beth.net.Error.Store(e) => fail e
+            beth.net.Error.Disconnected(4) if losses == MAX_LOSSES => fail Problem { text: "the peer has no room for another one; try again later" }
             std.sys.IoError { path: _, kind } => "$kind"
             e => "$e"
         }

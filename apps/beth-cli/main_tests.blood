@@ -517,6 +517,83 @@ test "a full node says so and still hangs up on a crowd" {
     }
 }
 
+/// Takes one connection and tells whoever made it that there is no room.
+priv fn turn_one_away(listener: view std.os.Fd, id: beth.net.Identity, turns: view Shared<std.sync.Semaphore>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Problem, beth.net.Error, std.sys.IoError }
+{
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let e = entropy()?
+    provide { Tcp(fd, turns, std.sys.Clock.now() + PATIENCE) } { beth.net.turn_away(id, e)? }
+}
+
+/// Copies a chain from `peer`, and returns what went wrong.
+priv fn sync_fault(peer: Enode, id: beth.net.Identity) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Problem, beth.db.Error }
+{
+    provide { beth.db.Store.Memory } {
+        let bytes = std.bytes.of_str(GENESIS)
+        let _ = open_chain(bytes, parse_genesis(bytes)?, KEY)?
+        let c = beth.net.Copying.to(beth.primitives.B256.ZERO, .None)
+        try {
+            let _ = copy_chain(mut c, peer, id, KEY, true)?
+            ""
+        } catch {
+            Problem { text } => text
+            _ => ?
+        }
+    }
+}
+
+test "a sync from a full node says that it has no room" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = parse_genesis(std.bytes.of_str(GENESIS))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let server = identity(11, g.config)
+        let peer = Enode { key: beth.crypto.public_key(server.secret)?, addr: .localhost(std.sys.Net.local_port(listener)?) }
+        let turns = Shared.new(std.sync.Semaphore.new(1))
+        defer Shared.release(move turns)
+        let (_, fault) = all { turn_one_away(listener, server, turns)?, sync_fault(peer, identity(12, g.config))? }
+        assert fault == "the peer has no room for another one; try again later"
+    }
+}
+
+test "the log says how discovery stands when that is news" {
+    let census = beth.net.Census { table: 3, answered: 3, records: 3, fitting: 2 }
+    let more = beth.net.Census { table: 4, ..census }
+    let none = beth.net.Tally { known: 0, open: 0, full: 0 }
+    let some = beth.net.Tally { known: 2, open: 1, full: 0 }
+    let full = beth.net.Tally { known: 2, open: 0, full: 1 }
+    let fuller = beth.net.Tally { known: 2, open: 0, full: 2 }
+    let (at, minutes) = (1000 * SECOND, 60 * SECOND)
+    // What was said last, whether a full node was ever counted, how things stand now, and how soon that is said.
+    let cases: Vec<(beth.net.Tally, bool, beth.net.Census, beth.net.Tally, Option<u64>)> = [
+        // Nothing new.
+        (some, false, census, some, .None)
+        (full, true, census, full, .None)
+        // The census, with the tally or without.
+        (some, false, more, some, .Some(10 * SECOND))
+        (full, true, more, some, .Some(10 * SECOND))
+        // The first nodes to dial, and the first full one.
+        (none, false, census, some, .Some(10 * SECOND))
+        (none, false, census, full, .Some(10 * SECOND))
+        (some, false, census, full, .Some(10 * SECOND))
+        // Any other change of the tally alone.
+        (some, true, census, full, .Some(5 * minutes))
+        (full, true, census, some, .Some(5 * minutes))
+        (full, true, census, fuller, .Some(5 * minutes))
+        (some, false, census, beth.net.Tally { known: 3, ..some }, .Some(5 * minutes))
+    ]
+    for (said, full_said, census_now, tally_now, wait) in cases {
+        let r = Report { census, tally: said, full_said, at }
+        for after in [0u64, 10 * SECOND - 1, 10 * SECOND, 5 * minutes - 1, 5 * minutes, 60 * minutes] {
+            assert is_due(r, census_now, tally_now, at + after) == (wait is .Some(w) && after >= w)
+        }
+    }
+}
+
 test "a silent or trickling peer runs out of time" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

@@ -11,6 +11,8 @@ priv const DATAGRAMS_AT_ONCE: u64 = 64
 priv const MAX_DATAGRAM: u64 = 65536
 /// How often the log says how discovery stands, at most.
 priv const REPORT_EVERY: u64 = 10 * SECOND
+/// The same while only the tally of nodes to dial changes, which it does with every dial.
+priv const TALLY_EVERY: u64 = 300 * SECOND
 
 priv fn millis_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
@@ -32,6 +34,23 @@ priv fn boot_nodes(given: Vec<str>, genesis: beth.primitives.B256) -> Vec<beth.n
     out
 }
 
+/// What the log said last about discovery, and when.
+priv struct Report {
+    census: beth.net.Census
+    tally: beth.net.Tally
+    /// Whether any report so far counted a full node.
+    full_said: bool
+    at: u64
+}
+
+/// Whether how discovery stands is worth a line. The first nodes to dial and the first full one do not wait as long as
+/// other changes of the tally.
+priv fn is_due(r: Report, census: beth.net.Census, tally: beth.net.Tally, now: u64) -> bool {
+    if now < r.at + REPORT_EVERY { return false }
+    let first = r.tally.known == 0 || !r.full_said && tally.full > 0
+    census != r.census || tally != r.tally && (first || now >= r.at + TALLY_EVERY)
+}
+
 /// Runs discovery on `fd` and hands the nodes it finds to `dialer`.
 priv fn discover(settings: beth.net.Settings, fd: view std.os.Fd, dialer: view Shared<Mutex<beth.net.Dialer>>, slots: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, beth.db.Store } fails { Problem }
@@ -40,8 +59,7 @@ priv fn discover(settings: beth.net.Settings, fd: view std.os.Fd, dialer: view S
         let d = beth.net.Discovery.new(settings.clone()) catch { _ => fail Problem { text: "nodekey is not a valid key" } }
         let buf = std.bytes.Bytes.new()
         let follow_at: u64 = 0
-        let report_at: u64 = 0
-        let reported: Option<(beth.net.Census, beth.net.Tally)> = .None
+        let last: Option<Report> = .None
         while !std.tasks.scope_cancelled() {
             let now = std.sys.Clock.now()
             if now >= follow_at {
@@ -70,10 +88,9 @@ priv fn discover(settings: beth.net.Settings, fd: view std.os.Fd, dialer: view S
             }
             d.hungry = hungry
             let census = d.census()
-            if now >= report_at && reported != .Some((census, tally)) {
+            if last is .None || (last is .Some(r) && is_due(r, census, tally, now)) {
                 say("discovery: ${census.table} nodes in the table; of ${census.answered} that answered, ${census.fitting} are on this chain; ${tally.known} nodes to dial, ${tally.full} of them full, ${tally.open} dialled or in session")
-                reported = .Some((census, tally))
-                report_at = now + REPORT_EVERY
+                last = .Some(Report { census, tally, full_said: tally.full > 0 || (last is .Some(r) && r.full_said), at: now })
             }
         }
     }

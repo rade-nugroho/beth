@@ -50,7 +50,7 @@ A running node also fetches missing blocks itself. Start it with `--peer enode:/
 
 With `--p2p-port` and `--discovery on`, a node on Hoodi or mainnet looks for peers by itself: it asks other nodes, and reads the public node list of its network from DNS. This is off by default because it shows your IP address to other nodes, and because your DNS resolver learns that this machine looks for Ethereum nodes, and of which network. `--node-list off` leaves the list alone.
 
-On another network, also name a node to start from with `--bootnode`, where the first node names itself, or a list with `--node-list enrtree://KEY@DOMAIN`. The resolver is the first one in `/etc/resolv.conf`, or the one that `--dns-server IP:PORT` names.
+On another network, also name a node to start from with `--bootnode`, where the first node names itself, or a list with `--node-list enrtree://KEY@DOMAIN`. The resolver is the first one in `/etc/resolv.conf` that Beth can read, or the one that `--dns-server IP:PORT` names.
 
 ## Layout
 
