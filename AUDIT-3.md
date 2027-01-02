@@ -123,7 +123,7 @@ Swept by a delegated agent; I settled its one open item by test rather than by a
 - `beth-crypto`: **39 passed / 0 failed**; `beth-net`: **38 passed / 0 failed**; the `-k fork`
   subset: **10 passed / 0 failed**.
 - F1-fix regression `review3_f1_fix_tests.blood`: passes.
-- RLP Reader trap-safety `review3_reader_fuzz.blood`: passes — the no-trap assumption is now
+- RLP Reader trap-safety `review3_reader_fuzz_tests.blood`: passes — the no-trap assumption is now
   verified, not assumed (see below).
 
 ### The formerly-slow simulation test — now settled
@@ -148,7 +148,7 @@ trapping, on malformed input. Verified both ways:
   behind the `b < 0x80` early return; `short - 55` behind `short > 55`. Every index is
   bounds-checked, every slice has `start ≤ end ≤ len`, and `short ≤ 63` caps `width` at 8, so
   the length-accumulation loop fills at most a full u64 — no shift overflow.
-- **By test** (`review3_reader_fuzz.blood`): `raw`/`bytes`/`u64`/`u256`/`b256`/`list`/`is_list`
+- **By test** (`review3_reader_fuzz_tests.blood`): `raw`/`bytes`/`u64`/`u256`/`b256`/`list`/`is_list`
   driven over empty, truncated, non-canonical, and width-8 / u64::MAX-length-prefix inputs —
   all return a recoverable `Error`; a well-formed list still reads back. (The existing
   `rlp_tests.blood:54` already pins the width-8 case `0xbf…ff → .Truncated`.)
