@@ -71,7 +71,7 @@ priv fn discover(settings: beth.net.Settings, fd: view std.os.Fd, dialer: view S
             d.hungry = hungry
             let census = d.census()
             if now >= report_at && reported != .Some((census, tally)) {
-                say("discovery: ${census.table} nodes in the table; of ${census.answered} that answered, ${census.fitting} are on this chain; ${tally.known} nodes to dial, ${tally.full} of them full, ${tally.open} in session")
+                say("discovery: ${census.table} nodes in the table; of ${census.answered} that answered, ${census.fitting} are on this chain; ${tally.known} nodes to dial, ${tally.full} of them full, ${tally.open} dialled or in session")
                 reported = .Some((census, tally))
                 report_at = now + REPORT_EVERY
             }

@@ -62,7 +62,7 @@ test "a full node is asked again every two minutes or so" {
     for _ in 0..500 {
         assert d.next(now) is .Some(_)
         assert d.tally() == Tally { known: 1, open: 1, full: 0 }
-        d.done(n.id, .Full, now)
+        d.done(n.id, .Full { served: false }, now)
         assert d.tally() == Tally { known: 1, open: 0, full: 1 }
         let .Some(p) = d.prospects.get_cloned(n.id) else { fail std.NotFound {} }
         assert d.next(p.not_before - 1) is .None
@@ -81,11 +81,18 @@ test "a full node is asked again every two minutes or so" {
         now += wait * MINUTES
     }
     assert d.next(now) is .Some(_)
-    d.done(n.id, .Full, now)
+    d.done(n.id, .Full { served: false }, now)
     let .Some(p) = d.prospects.get_cloned(n.id) else { fail std.NotFound {} }
     assert p.failures == 3 && p.not_before >= now + 2 * MINUTES && p.not_before <= now + 2 * MINUTES + 30_000
-    assert d.next(p.not_before) is .Some(_)
-    d.done(n.id, .Served, p.not_before)
+    // One that was a peer for a while first has made up for its failures, but waits as long.
+    now = p.not_before
+    assert d.next(now) is .Some(_)
+    d.done(n.id, .Full { served: true }, now)
+    assert d.tally() == Tally { known: 1, open: 0, full: 1 }
+    let .Some(q) = d.prospects.get_cloned(n.id) else { fail std.NotFound {} }
+    assert q.failures == 0 && q.not_before >= now + 2 * MINUTES && q.not_before <= now + 2 * MINUTES + 30_000
+    assert d.next(q.not_before) is .Some(_)
+    d.done(n.id, .Served, q.not_before)
     assert d.tally() == Tally { known: 1, open: 0, full: 0 }
 }
 
@@ -94,29 +101,52 @@ test "a full node makes way for one that was never tried" {
     let full = prospect(1, 0x08080801)
     d.offer(full, 1)
     assert d.next(1) is .Some(_)
-    d.done(full.id, .Full, 1)
+    d.done(full.id, .Full { served: false }, 1)
     d.offer(prospect(2, 0x08080901), 10 * MINUTES)
     assert d.next(10 * MINUTES) is .Some(p) && p.ip == 0x08080901
     assert d.next(10 * MINUTES) is .Some(p) && p.id == full.id
 }
 
-test "full nodes do not keep others out of the list" {
+test "a node that failed makes way before full ones do" {
     let d = Dialer.new([], KEY)
     for n in 0..MAX_PROSPECTS { d.offer(prospect(n, 0x7f000001), 1) }
     for _ in 0..MAX_PROSPECTS / 2 {
         let n = d.next(2) ?? fail std.NotFound {}
-        d.done(n.id, .Full, 2)
+        d.done(n.id, .Full { served: false }, 2)
     }
     let failed = d.next(2) ?? fail std.NotFound {}
     d.done(failed.id, .Failed, 2)
     assert d.tally() == Tally { known: MAX_PROSPECTS, open: 0, full: MAX_PROSPECTS / 2 }
-    // The one that failed goes first, then full ones rather than those never tried.
+    // The one that failed goes first.
     d.offer(prospect(5000, 0x7f000001), 3)
-    assert !d.prospects.contains(failed.id)
+    assert !d.prospects.contains(failed.id) && d.prospects.contains(prospect(5000, 0).id)
     assert d.tally() == Tally { known: MAX_PROSPECTS, open: 0, full: MAX_PROSPECTS / 2 }
-    for n in 5001..5011u64 { d.offer(prospect(n, 0x7f000001), 3) }
-    for n in 5000..5011u64 { assert d.prospects.contains(prospect(n, 0).id) }
-    assert d.tally() == Tally { known: MAX_PROSPECTS, open: 0, full: MAX_PROSPECTS / 2 - 10 }
+}
+
+test "a stranger with two addresses does not push full nodes out of the list" {
+    // While the full nodes wait, and once all of them are due, when they go before anything offered later.
+    for later in [1 * MINUTES, 10 * MINUTES] {
+        let d = Dialer.new([], KEY)
+        for n in 0..MAX_PROSPECTS { d.offer(prospect(n, 0x20000000 + (n << 8).to_u32()), 1) }
+        for _ in 0..MAX_PROSPECTS {
+            let n = d.next(2) ?? fail std.NotFound {}
+            d.done(n.id, .Full { served: false }, 2)
+        }
+        assert d.tally().full == MAX_PROSPECTS
+        for n in 5000..5500u64 {
+            d.offer(prospect(n, 0x08080801), later + n)
+            d.offer(prospect(n, 0x09090901), later + n)
+        }
+        let at_a: u64 = 0
+        let at_b: u64 = 0
+        for p in d.prospects.values_view() {
+            if p.node.ip == 0x08080801 { at_a += 1 }
+            if p.node.ip == 0x09090901 { at_b += 1 }
+        }
+        assert at_a <= PROSPECTS_PER_SUBNET && at_b <= PROSPECTS_PER_SUBNET
+        // Each of the stranger's nodes took one place, and no more were taken.
+        assert d.tally() == Tally { known: MAX_PROSPECTS, open: 0, full: MAX_PROSPECTS - at_a - at_b }
+    }
 }
 
 test "the list of prospects is bounded, and those that failed make way" {
@@ -144,7 +174,7 @@ test "more nodes are wanted until the sessions are filled" {
     let f = Dialer.new([], KEY)
     for n in 0..4u64 { f.offer(prospect(n, 0x7f000001), 1) }
     let b = f.next(1) ?? fail std.NotFound {}
-    f.done(b.id, .Full, 1)
+    f.done(b.id, .Full { served: false }, 1)
     assert f.is_short(2, 1) && !f.is_short(2, 3 * MINUTES)
 }
 

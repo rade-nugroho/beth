@@ -366,7 +366,7 @@ priv fn seek(id: beth.net.Identity, dialer: view Shared<Mutex<beth.net.Dialer>>,
                 .None
             }
             std.sys.IoError { .. } => .None
-            beth.net.Error.Disconnected(4) => .Some(.Full)
+            beth.net.Error.Disconnected(4) => .Some(.Full { served: std.sys.Clock.now() > began + WORTH_KEEPING })
             why => if is_useless(why) { .Some(.Useless) } else { .None }
         }
         let ended: beth.net.Visit = refused ?? if std.sys.Clock.now() > began + WORTH_KEEPING { .Served } else { .Failed }

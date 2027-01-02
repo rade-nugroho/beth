@@ -24,7 +24,8 @@ pub enum Visit {
     /// It was a peer for a while.
     Served
     /// It is a peer, but had no room (devp2p reason 4).
-    Full
+    /// `served` if it was a peer for a while before it said so.
+    Full { served: bool }
     /// It did not answer or left soon.
     Failed
     /// It cannot be a peer of ours.
@@ -56,23 +57,29 @@ pub fn Dialer.new(move named: Vec<Node>, key: std.crypto.SipKey) -> Dialer { Dia
 pub fn Dialer.offer(mut d: Dialer, node: Node, now: u64) {
     if node.tcp == 0 || is_special(node.ip) || d.named.find_index({ n => n.id == node.id }) is .Some(_) { return }
     if d.prospects.get_cloned(node.id) is .Some(p) {
-        // A new address starts afresh, unless it is a way around the wait.
-        if !p.open { d.prospects.insert(node.id, Prospect { node: node.clone(), ..p }) }
+        // A new address is no way around the wait, nor into a range that has its share.
+        if !p.open && (p.node.ip >> 8 == node.ip >> 8 || !d.is_crowded(node.ip)) { d.prospects.insert(node.id, Prospect { node: node.clone(), ..p }) }
         return
     }
-    let near: u64 = 0
+    if d.is_crowded(node.ip) { return }
     let worst: Option<Prospect> = .None
     for p in d.prospects.values_view() {
-        if p.node.ip >> 8 == node.ip >> 8 { near += 1 }
-        // Those that failed most go first, then full ones, and among them those that have waited longest.
-        if !p.open && (worst is .None || (worst is .Some(w) && (p.failures > w.failures || p.failures == w.failures && (p.full && !w.full || p.full == w.full && p.not_before < w.not_before)))) { worst = .Some(p) }
+        // Those that failed most go first, and among them those that have waited longest.
+        if !p.open && (worst is .None || (worst is .Some(w) && (p.failures > w.failures || p.failures == w.failures && p.not_before < w.not_before))) { worst = .Some(p) }
     }
-    if near >= PROSPECTS_PER_SUBNET && !is_local(node.ip) { return }
     if d.prospects.len() >= MAX_PROSPECTS {
         let .Some(w) = worst else { return }
         let _ = d.prospects.remove(w.node.id)
     }
     d.prospects.insert(node.id, Prospect { node: node.clone(), open: false, full: false, failures: 0, tried: 0, not_before: now })
+}
+
+/// Whether as many nodes of the /24 of `ip` are remembered as may be.
+priv fn Dialer.is_crowded(d: Dialer, ip: u32) -> bool {
+    if is_local(ip) { return false }
+    let near: u64 = 0
+    for p in d.prospects.values_view() { if p.node.ip >> 8 == ip >> 8 { near += 1 } }
+    near >= PROSPECTS_PER_SUBNET
 }
 
 /// Whether the address ranges of `ip` have room for one more session.
@@ -108,16 +115,16 @@ pub fn Dialer.done(mut d: Dialer, id: beth.primitives.B256, visit: Visit, now: u
     let wait = match visit {
         .Served => REDIAL_AFTER
         // Spread out, so that nodes found together are not all asked at once.
-        .Full => REDIAL_FULL + d.key.hash13_le(d.key.hash13(id.bytes) ^ now, 8) % (REDIAL_SPREAD + 1)
+        .Full { .. } => REDIAL_FULL + d.key.hash13_le(d.key.hash13(id.bytes) ^ now, 8) % (REDIAL_SPREAD + 1)
         .Failed => std.num.min(REDIAL_AFTER << std.num.min(p.failures, 6), REDIAL_AT_LATEST)
         .Useless => REDIAL_USELESS
     }
     let failures = match visit {
-        .Served => 0
-        .Full => p.failures
+        .Served | .Full { served: true } => 0
+        .Full { served: false } => p.failures
         .Failed | .Useless => p.failures + 1
     }
-    d.prospects.insert(id, Prospect { open: false, full: visit == .Full, failures, not_before: now + wait, ..p })
+    d.prospects.insert(id, Prospect { open: false, full: visit is .Full { .. }, failures, not_before: now + wait, ..p })
 }
 
 pub fn Dialer.tally(d: Dialer) -> Tally {
