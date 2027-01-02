@@ -550,3 +550,226 @@ test "parameters too long to read while the node waits are refused" {
         assert std.text.from_utf8_lossy(n.handle(std.bytes.of_str(body), true) ?? std.bytes.Bytes.new()).contains("longer than")
     }
 }
+
+test "the resolver is found in resolv.conf" {
+    let found = Option.Some(std.sys.SocketAddr.parse("192.0.2.1:53")?)
+    for text in [
+        "nameserver 192.0.2.1\n", "nameserver 192.0.2.1", "nameserver\t192.0.2.1\r\n", "  nameserver \t 192.0.2.1 # home\n"
+        "# nameserver 192.0.2.9\n#nameserver 192.0.2.9\n; nameserver 192.0.2.9\n;nameserver 192.0.2.9\nsearch lan\noptions edns0\nnameserver 192.0.2.1\n"
+        "nameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver ::1\n"
+        "nameserver\nnameserver x\nnameservers 192.0.2.9\nnameserver 192.0.2.1\n"
+    ] { assert resolver_in(text) == found }
+    assert resolver_in("nameserver ::1\nnameserver 192.0.2.1\n") == .Some(std.sys.SocketAddr.parse("[::1]:53")?)
+    for text in ["", "\n", "nameserver", "nameserver x", "nameserver 192.0.2.1:53", "#nameserver 192.0.2.1", "domain 192.0.2.1"] { assert resolver_in(text) is .None }
+}
+
+test "the node list is the chain's, another or none" {
+    let (known, other) = (beth.primitives.HOODI_GENESIS, beth.primitives.B256.ZERO)
+    let link = "enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@nodes.example"
+    assert list_source("", .None, known)? is .Some(s) && s.at.domain == "all.hoodi.ethdisco.net" && !s.chosen
+    assert list_source("", .None, other)? is .None && list_source("off", .None, known)? is .None
+    let server = std.sys.SocketAddr.localhost(5353)
+    for genesis in [known, other] { assert list_source(link, .Some(server), genesis)? is .Some(s) && s.at.domain == "nodes.example" && s.chosen && s.server == .Some(server) }
+    for bad in ["on", "OFF", "nodes.example", "enrtree://nodes.example", "$link.", "https://nodes.example"] {
+        assert (try { list_source(bad, .None, known)? }) is .Err(Problem { text }) && text == "--node-list must be off or enrtree://KEY@DOMAIN"
+    }
+    assert parse_resolver("127.0.0.1:53")? == std.sys.SocketAddr.localhost(53) && parse_resolver("[::1]:53")?.port() == 53
+    for bad in ["127.0.0.1", "::1", "localhost:53", "127.0.0.1:0", "127.0.0.1:99999"] {
+        assert (try { parse_resolver(bad)? }) is .Err(Problem { text }) && text == "--dns-server must be IP:PORT"
+    }
+}
+
+// An answer of the public list all.hoodi.ethdisco.net, captured on 2 January 2027; its first two bytes are the question's id.
+priv const BRANCH_NAME: str = "WW7OVY6U3VNVPWB537MBMLYLT4.all.hoodi.ethdisco.net"
+priv const BRANCH_ANSWER: str = "1234818000010001000000011a5757374f5659365533564e565057423533374d424d4c594c543403616c6c05686f6f646908657468646973636f036e65740000100001c00c00100001000150cd00605f656e72747265652d6272616e63683a553447414a5a36374454494257483532584154535349494445592c475458325a5244424e4b34514f454852544c41354f4d453459412c4153454d3734415a544f52424e32464d564b4e42334a554a4e510000291000000000000000"
+
+/// Waits for the next question, and returns it with the address it came from.
+priv fn next_question(fd: view std.os.Fd) -> (Vec<u8>, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    assert is_ready(fd, .of(.Readable), std.u64.MAX)?
+    let from = std.sys.Net.recv_from(fd, mut buf, MAX_DATAGRAM)?.addr
+    (buf.into_vec(), from)
+}
+
+/// Answers two questions, each after forged and damaged answers, and lets the third wait.
+priv fn answer_late(fd: view std.os.Fd, stranger: view std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let ids: Vec<Vec<u8>> = []
+    for _ in 0..2 {
+        let (question, from) = next_question(fd)?
+        let right = std.enc.hex_decode_vec(BRANCH_ANSWER)?
+        right[0] = question[0]
+        right[1] = question[1]
+        ids.push(question.slice(0, 2))
+        let other_id = right.clone()
+        other_id[1] ^= 1
+        let forged = right.clone()
+        // A letter of the text.
+        forged[100] ^= 1
+        let _ = std.sys.Net.send_to(stranger, from, forged)?
+        for bad in [other_id, right.slice(0, 80), [], [0xffu8; 3000].to_vec()] { let _ = std.sys.Net.send_to(fd, from, bad)? }
+        std.sys.Clock.sleep(std.time.millis(300))
+        let _ = std.sys.Net.send_to(fd, from, right)?
+    }
+    assert ids[0] != ids[1]
+    let _ = next_question(fd)?
+}
+
+priv fn ask_thrice(server: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { beth.net.Error } {
+    provide { Resolver(server) } {
+        for _ in 0..2 { assert beth.net.Names.texts(BRANCH_NAME)? == ["enrtree-branch:U4GAJZ67DTIBWH52XATSSIIDEY,GTX2ZRDBNK4QOEHRTLA5OME4YA,ASEM74AZTORBN2FMVKNB3JUJNQ"] }
+        let began = std.sys.Clock.now()
+        assert (try { beth.net.Names.texts(BRANCH_NAME)? }) is .Err(_)
+        let took = std.sys.Clock.now() - began
+        assert took >= 4 * SECOND && took < 7 * SECOND
+    }
+}
+
+test "a text is looked up over a real socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            let fd = std.sys.bind_udp(std.sys.SocketAddr.parse(host)?)?
+            defer std.sys.Net.close_quiet(move fd)
+            let stranger = std.sys.bind_udp(std.sys.SocketAddr.parse(host)?)?
+            defer std.sys.Net.close_quiet(move stranger)
+            let port = std.sys.Net.local_port(fd)?
+            let server = std.sys.SocketAddr.parse("${host[..host.len() - 1]}$port")?
+            let _ = all { answer_late(fd, stranger)?, ask_thrice(server)? }
+        }
+    }
+}
+
+priv fn signed_root(top: str, seq: u64, signer: u64) -> str fails { beth.crypto.KeyError } {
+    let text = "enrtree-root:v1 e=$top l=$top seq=$seq"
+    let sig = beth.crypto.sign(beth.primitives.keccak(std.bytes.of_str(text)), uint.U256.from_u64(signer))?
+    let b: Vec<u8> = sig.r.to_be_bytes().to_vec()
+    b.push_bytes(sig.s.to_be_bytes())
+    b.push(sig.y_parity)
+    "$text sig=${std.enc.base64_str(b, .UrlNoPad)}"
+}
+
+/// The name a list stores `text` under.
+priv fn stored_as(text: str) -> str { std.enc.base32_str(beth.primitives.keccak(std.bytes.of_str(text)).bytes[0..16], .StandardNoPad) }
+
+/// The record of a node at 10.0.0.`n`.
+priv fn record_of(n: u64, fork: (u32, u64)) -> str fails { beth.crypto.KeyError } {
+    let secret = uint.U256.from_u64(1000 + n)
+    let r = beth.net.Record { seq: 1, key: beth.crypto.public_key(secret)?, ip: .Some(0x0a000000 + n.to_u32()), udp: 0, tcp: 30303, fork: .Some(fork) }
+    "enr:${std.enc.base64_str(beth.net.write_record(secret, r)?, .UrlNoPad)}"
+}
+
+/// The answer that gives `text`, of at most 255 bytes.
+priv fn reply_to(question: [u8], text: str) -> Vec<u8> {
+    let b = question[0..2].to_vec()
+    b.push_bytes([0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0])
+    b.push_bytes(question[12..question.len() - 11])
+    b.push_bytes([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 0])
+    b.push_u16_be((text.len() + 1).to_u16())
+    b.push(text.len().to_u8())
+    b.push_bytes(std.bytes.of_str(text))
+    b
+}
+
+/// A list at nodes.example that the user named, with `fd` as its DNS server.
+priv fn list_behind(fd: view std.os.Fd) -> ListSource needs { std.sys.Net } fails { std.sys.IoError, beth.crypto.KeyError } {
+    ListSource {
+        at: beth.net.ListAddress { key: beth.crypto.public_key(uint.U256.from_u64(77))?, domain: "nodes.example" }
+        chosen: true, server: .Some(std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?))
+    }
+}
+
+priv fn settings(g: beth.rpc.Genesis, genesis: beth.primitives.B256) -> beth.net.Settings {
+    beth.net.Settings {
+        secret: uint.U256.from_u64(12), config: g.config.clone(), genesis, genesis_time: g.header.timestamp, external: .None, port: 0, boot: [], seed: [0; 32], key: KEY
+    }
+}
+
+/// Answers from `entries`, and the list's own name with one of `roots` after another. Returns when each root was asked for, once they are used up.
+/// The walk that the third root begins meets a clock two hours on.
+priv fn serve_names(fd: view std.os.Fd, entries: Vec<str>, roots: Vec<str>) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl } fails { std.sys.IoError }
+{
+    let asked: Vec<u64> = []
+    let last: Option<u64> = .None
+    while true {
+        let (question, from) = next_question(fd)?
+        let now = std.sys.Clock.now()
+        if last is .Some(before) { assert now >= before + SECOND / 3 }
+        last = .Some(now)
+        let first = std.text.from_utf8_lossy(question.slice(13, 13 + question[12].to_u64()))
+        let text = entries.find({ e => stored_as(e) == first }) ?? ""
+        if first == "nodes" {
+            asked.push(now)
+            if asked.len() > roots.len() { return asked }
+            text = roots[asked.len() - 1].clone()
+        } else if asked.len() == 3 { std.sys.Clock.Test.advance(std.time.nanos(2 * 3600 * SECOND)) }
+        let _ = std.sys.Net.send_to(fd, from, reply_to(question, text))?
+    }
+    asked
+}
+
+test "a node list is walked again and again and each fault is said once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, beth.db.Store.Memory } {
+        let bytes = std.bytes.of_str(GENESIS)
+        let g = parse_genesis(bytes)?
+        let genesis = open_chain(bytes, g, KEY)?
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let fork = beth.net.fork_id(g.config, genesis, g.header.timestamp, g.header.timestamp)
+        let entries = [record_of(1, fork)?, record_of(2, (1, 0))?, record_of(3, fork)?].to_vec()
+        entries.push("enrtree-branch:${stored_as(entries[0])},${stored_as(entries[1])},${stored_as(entries[2])}")
+        let top = stored_as(entries[3])
+        let (bad, good, old) = (signed_root(top, 5, 78)?, signed_root(top, 5, 77)?, signed_root(top, 4, 77)?)
+        let source = list_behind(fd)?
+        let dialer = Shared.new_mutex(beth.net.Dialer.new([], KEY))
+        defer Shared.release_mutex(move dialer)
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            race {
+                read_list(source, settings(g, genesis), dialer)
+                {
+                    let t = serve_names(fd, entries, [bad.clone(), bad.clone(), good.clone(), good.clone(), old.clone(), old.clone(), good.clone(), bad.clone()].to_vec())?
+                    let minutes: Vec<u64> = []
+                    for i in 1..t.len() { minutes.push((t[i] - t[i - 1]) / (60 * SECOND)) }
+                    // Two bad roots, a walk of two hours, a whole walk, two old roots, nothing new, and a bad root once more.
+                    assert minutes == [1, 2, 150, 30, 1, 2, 30, 1]
+                }
+            }
+            let fault = "node list: the root at nodes.example is not signed with the list's key"
+            assert std.sys.Stdio.Capture.stdout_text()? == std.text.join([
+                "reading the node list nodes.example", fault.clone(), "node list: 0 nodes, 0 on this chain", "node list: 3 nodes, 2 on this chain"
+                "node list: the DNS server still has an older copy of the list; waiting for the new one", fault, ""
+            ], "\n")
+        }
+        assert Shared.with_mutex(dialer, { mut d => d.tally() }) == beth.net.Tally { known: 2, open: 0, full: 0 }
+    }
+}
+
+/// Waits for a question, answers it if told to, and returns a little later.
+priv fn hear_one(fd: view std.os.Fd, answered: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let (question, from) = next_question(fd)?
+    if answered { let _ = std.sys.Net.send_to(fd, from, reply_to(question, "enrtree"))? }
+    std.sys.Clock.sleep(std.time.millis(200))
+}
+
+test "reading a node list ends promptly when the node stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, beth.db.Store.Memory } {
+        let g = parse_genesis(std.bytes.of_str(GENESIS))?
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let source = list_behind(fd)?
+        let dialer = Shared.new_mutex(beth.net.Dialer.new([], KEY))
+        defer Shared.release_mutex(move dialer)
+        provide { std.sys.Stdio.Capture } {
+            // Once while an answer is awaited, and once in the pause after a bad root.
+            for answered in [false, true] {
+                let began = std.sys.Clock.now()
+                race {
+                    read_list(source, settings(g, beth.primitives.B256.ZERO), dialer)
+                    hear_one(fd, answered)?
+                }
+                assert std.sys.Clock.now() < began + SECOND
+            }
+            let first = "reading the node list nodes.example\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == "$first${first}node list: what nodes.example holds is not the root of a node list\n"
+        }
+    }
+}

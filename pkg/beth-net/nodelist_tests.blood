@@ -350,3 +350,21 @@ test "a record fits with a fork of our chain, an IPv4 address and a TCP port" {
     assert !s.fits(head_time, Record { fork: .None, ..r.clone() })
     assert !s.fits(head_time, Record { fork: .Some((1, 0)), ..r.clone() })
 }
+
+test "a list may name local addresses only if the user chose it" {
+    let s = settings(1, home_of(1), [])
+    let head_time = s.genesis_time
+    let r = Record { seq: 1, key: beth.crypto.public_key(s.secret)?, ip: .Some(home_of(2)), udp: 5, tcp: PORT, fork: .Some(fork_id(s.config, s.genesis, s.genesis_time, head_time)) }
+    for chosen in [true, false] {
+        let n = s.listed(head_time, r, chosen) ?? fail Error.Malformed
+        assert n.id == beth.primitives.keccak(r.key.bytes) && n.ip == home_of(2) && n.udp == 5 && n.tcp == PORT
+        assert s.listed(head_time, Record { fork: .None, ..r.clone() }, chosen) is .None
+        assert s.listed(head_time, Record { ip: .None, ..r.clone() }, chosen) is .None
+    }
+    // Loopback, the private ranges and link-local.
+    for ip in [0x7f000001u32, 0x0a000001, 0xac100001, 0xac1fffff, 0xc0a80001, 0xa9fe0001] {
+        let near = Record { ip: .Some(ip), ..r.clone() }
+        assert s.listed(head_time, near, true) is .Some(n) && n.ip == ip
+        assert s.listed(head_time, near, false) is .None
+    }
+}

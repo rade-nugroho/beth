@@ -25,8 +25,12 @@ pub struct NodeArgs {
     peer: Vec<str>,
     @cli.Command(help: "Node to start looking for peers from, instead of the built-in ones: enode://KEY@IP:PORT or enr:RECORD; may be repeated")
     bootnode: Vec<str>,
-    @cli.Command(help: "Whether to look for peers, on or off; on shows this node's IP address to strangers", default: "off")
+    @cli.Command(help: "Whether to look for peers, on or off; on shows this node's IP address to strangers and asks your DNS resolver for a public node list", default: "off")
     discovery: str,
+    @cli.Command(help: "Where else to look for peers with --discovery on: off or enrtree://KEY@DOMAIN; empty for the chain's public list", default: "")
+    node_list: str,
+    @cli.Command(help: "DNS resolver to ask for the node list, as IP:PORT; empty for the first one in /etc/resolv.conf", default: "")
+    dns_server: str,
     @cli.Command(help: "IPv4 address at which others reach this node, to tell them", default: "")
     external_ip: str,
     @cli.Command(help: "File with the 32-byte hex secret shared with the consensus client", default: "")
@@ -56,6 +60,7 @@ priv const USAGE: str = """
       beth init --genesis FILE [--datadir DIR]     write the genesis block and print its hash
       beth node --genesis FILE [--datadir DIR] [--http-port N] [--p2p-port N] [--peer ENODE]... [--jwt-secret FILE]
                 [--bootnode ENODE_OR_ENR]... [--discovery on|off] [--external-ip IP] [--keep-states N]
+                [--node-list off|ENRTREE] [--dns-server IP:PORT]
                                                   serve JSON-RPC, the Engine API and peers
       beth sync --genesis FILE [--datadir DIR] --peer ENODE [--head HASH] [--keep-states N]
                                                   copy and verify a peer's chain, then exit
@@ -169,6 +174,9 @@ priv fn run_node(a: NodeArgs)
     let searching = a.discovery == "on"
     if searching && p2p_port == 0 { fail Problem { text: "--discovery on needs --p2p-port" } }
     if !searching && !a.bootnode.is_empty() { fail Problem { text: "--bootnode needs --discovery on" } }
+    if !searching && !a.node_list.is_empty() { fail Problem { text: "--node-list needs --discovery on" } }
+    if !searching && !a.dns_server.is_empty() { fail Problem { text: "--dns-server needs --discovery on" } }
+    let resolver: Option<std.sys.SocketAddr> = if a.dns_server.is_empty() { .None } else { .Some(parse_resolver(a.dns_server)?) }
     let node = Shared.new_mutex(if kept_states(a.keep_states)? is .Some(k) { beth.rpc.Node.pruned(g.config, key, k) } else { beth.rpc.Node.new(g.config, key) })
     defer Shared.release_mutex(move node)
     let urgent = Shared.new_atomic<u64>(0)
@@ -179,7 +187,8 @@ priv fn run_node(a: NodeArgs)
         let genesis = open_chain(bytes, g, key)?
         say("genesis ${genesis.hex()}")
         let boot = boot_nodes(a.bootnode, genesis)?
-        if searching && boot.is_empty() { fail Problem { text: "--discovery on needs a --bootnode on this chain" } }
+        let list = if searching { list_source(a.node_list, resolver, genesis)? } else { Option<ListSource>.None }
+        if searching && boot.is_empty() && list is .None { fail Problem { text: "--discovery on needs a --bootnode or a --node-list on this chain" } }
         say("json-rpc http://127.0.0.1:$http_port (engine api secret: $jwt_path)")
         if p2p_port != 0 { say("enode://${std.enc.hex_str(public.bytes)}@${if a.external_ip.is_empty() { "127.0.0.1" } else { a.external_ip.clone() }}:$p2p_port") }
         let search: Option<beth.net.Settings> = if !searching { .None } else {
@@ -190,7 +199,7 @@ priv fn run_node(a: NodeArgs)
             })
         }
         // Either server failing stops the other.
-        let _ = all { serve_peers(node, urgent, id, p2p_port, peers, search)?, serve_rpc(node, urgent, jwt, http_port)? }
+        let _ = all { serve_peers(node, urgent, id, p2p_port, peers, search, list)?, serve_rpc(node, urgent, jwt, http_port)? }
     }
 }
 

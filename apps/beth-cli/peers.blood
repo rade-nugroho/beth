@@ -374,9 +374,9 @@ priv fn seek(id: beth.net.Identity, dialer: view Shared<Mutex<beth.net.Dialer>>,
     }
 }
 
-/// Looks for peers and keeps up to `slots` sessions with those it finds, besides the ones with `peers`.
-priv fn find_peers(search: beth.net.Settings, slots: u64, id: beth.net.Identity, peers: Vec<Enode>, turns: view Shared<std.sync.Semaphore>, node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u64>>, crew: view Shared<Mutex<Crew>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { std.sys.IoError, Problem }
+/// Looks for peers, in `list` too if there is one, and keeps up to `slots` sessions with those it finds, besides the ones with `peers`.
+priv fn find_peers(search: beth.net.Settings, list: Option<ListSource>, slots: u64, id: beth.net.Identity, peers: Vec<Enode>, turns: view Shared<std.sync.Semaphore>, node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u64>>, crew: view Shared<Mutex<Crew>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { std.sys.IoError, Problem }
 {
     let own = beth.crypto.public_key(id.secret) catch { _ => fail Problem { text: "nodekey is not a valid key" } }
     let named: Vec<beth.net.Node> = [beth.net.Node.new(own, 0, 0, 0)]
@@ -389,12 +389,14 @@ priv fn find_peers(search: beth.net.Settings, slots: u64, id: beth.net.Identity,
     let _ = all {
         discover(search, fd, dialer, slots)?
         if slots > 0 { std.tasks.for_n_unordered(slots, slots) { i => seek(id, dialer, peers.len() + i, turns, node, urgent, crew) } }
+        // With no slots nobody would dial what the list holds.
+        if slots > 0 && list is .Some(source) { read_list(source, search, dialer) }
     }
 }
 
-/// Serves peers on `port`, unless it is 0, keeps in touch with `peers` and looks for more if `search` says how.
-priv fn serve_peers(node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u64>>, id: beth.net.Identity, port: u16, peers: Vec<Enode>, search: Option<beth.net.Settings>)
-    needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { std.sys.IoError, Problem }
+/// Serves peers on `port`, unless it is 0, keeps in touch with `peers` and looks for more if `search` says how, in `list` too.
+priv fn serve_peers(node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u64>>, id: beth.net.Identity, port: u16, peers: Vec<Enode>, search: Option<beth.net.Settings>, list: Option<ListSource>)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, beth.db.Store } fails { std.sys.IoError, Problem }
 {
     let slots: u64 = if search is .Some(_) && peers.len() < OUTGOING { OUTGOING - peers.len() } else { 0 }
     let crew = Shared.new_mutex(Crew { job: beth.net.Download.to(beth.primitives.B256.ZERO), busy: false, ready: Vec.filled(peers.len() + slots, false), last: 0 })
@@ -404,6 +406,6 @@ priv fn serve_peers(node: Shared<Mutex<beth.rpc.Node>>, urgent: Shared<Atomic<u6
     let _ = all {
         if port != 0 { serve_guests(id, port, turns)? }
         if !peers.is_empty() { std.tasks.for_n_unordered(peers.len(), peers.len()) { i => keep_touch(id, peers[i], i, turns, node, urgent, crew) } }
-        if search is .Some(s) { find_peers(s, slots, id, peers, turns, node, urgent, crew)? }
+        if search is .Some(s) { find_peers(s, list, slots, id, peers, turns, node, urgent, crew)? }
     }
 }

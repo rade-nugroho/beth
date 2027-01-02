@@ -326,7 +326,7 @@ def discover():
     check(not has_udp(seed.p2p), "a node that was not told to look for peers opens no UDP port")
     seed.stop()
     for more, why in ((["--bootnode", seed.enode], "--bootnode needs --discovery on"),
-                      (["--discovery", "on"], "--discovery on needs a --bootnode on this chain")):
+                      (["--discovery", "on"], "--discovery on needs a --bootnode or a --node-list on this chain")):
         ran = subprocess.run(seed.command + more, capture_output=True, text=True, timeout=30)
         check(ran.returncode != 0 and why in ran.stdout + ran.stderr, f"it refuses to start: {why}")
     search = ["--discovery", "on", "--bootnode", seed.enode]

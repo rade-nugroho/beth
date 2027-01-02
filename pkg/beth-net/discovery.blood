@@ -74,6 +74,12 @@ priv fn Settings.shares_chain(s: Settings, head_time: u64, r: Record) -> bool { 
 /// Whether a record names a fork of our chain and a place to connect to.
 pub fn Settings.fits(s: Settings, head_time: u64, r: Record) -> bool { s.shares_chain(head_time, r) && r.ip is .Some(_) && r.tcp != 0 }
 
+/// The node that a record from a list names, if it fits. Local addresses only count in a list that the user chose, so
+/// that whoever signs the built-in one cannot point us at machines of our own network.
+pub fn Settings.listed(s: Settings, head_time: u64, r: Record, chosen: bool) -> Option<Node> {
+    if r.ip is .Some(ip) && s.fits(head_time, r) && (chosen || !is_local(ip)) { .Some(Node.new(r.key, ip, r.udp, r.tcp)) } else { .None }
+}
+
 /// A node that answered a ping.
 priv struct Contact {
     node: Node
