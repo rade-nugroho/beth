@@ -1,0 +1,114 @@
+namespace beth.net
+
+// Answers of the public node list all.hoodi.ethdisco.net to questions with id 0x1234, captured on 2 January 2027:
+// a branch of its tree, and the record a node published there.
+priv const BRANCH_NAME: str = "WW7OVY6U3VNVPWB537MBMLYLT4.all.hoodi.ethdisco.net"
+priv const BRANCH_ANSWER: str = "1234818000010001000000011a5757374f5659365533564e565057423533374d424d4c594c543403616c6c05686f6f646908657468646973636f036e65740000100001c00c00100001000150cd00605f656e72747265652d6272616e63683a553447414a5a36374454494257483532584154535349494445592c475458325a5244424e4b34514f454852544c41354f4d453459412c4153454d3734415a544f52424e32464d564b4e42334a554a4e510000291000000000000000"
+priv const LEAF_NAME: str = "ASEM74AZTORBN2FMVKNB3JUJNQ.all.hoodi.ethdisco.net"
+priv const LEAF_ANSWER: str = "1234818000010001000000011a4153454d3734415a544f52424e32464d564b4e42334a554a4e5103616c6c05686f6f646908657468646973636f036e65740000100001c00c00100001000150e300d9d8656e723a2d4a323451466a41704c7464324c6d45437430686a684e6744744a36635f4a4a4475466f4575775672714979714f42665479654235745a4a526a41585a394b6a5669456458743735577877766a41717237656f4139484742714d474741614c44566d442d67325630614d66476844726773756141676d6c6b676e5930676d6c7768496439517a654a6332566a634449314e6d73786f514c35324666533674786c4271476a774434556d4579386c4c777548494b616c37452d4e666478556d6163326f4e3059334343646c2d4464575277676e5a660000291000000000000000"
+
+/// The question for the TXT records of a.example, as an answer repeats it.
+priv const ASKED: str = "0161076578616d706c650000100001"
+
+priv fn refuses(answer: [u8], name: str) -> bool { (try { read_texts(answer, 0x1234, name)? }) is .Err(.Malformed) }
+
+test "a TXT question is written as RFC 1035 says" {
+    assert txt_question(0x1234, "a.example")? == hx("1234010000010000000000010161076578616d706c65000010000100002904d0000000000000")
+    let label = "a".repeat(63)
+    let longest = "$label.$label.$label.${label[2..]}"
+    assert longest.len() == 253 && txt_question(1, longest)?.len() == 12 + 255 + 4 + 11
+    assert txt_question(1, "_a-Z09.b")?.len() == 12 + 10 + 4 + 11
+    for bad in ["", ".", "a..b", ".a", "a.", "${label}a.b", "$label.$label.$label.${label[1..]}", "a b", "a/b", "é.b", "a\0.b"] {
+        assert (try { txt_question(1, bad)? }) is .Err(.Malformed)
+    }
+}
+
+test "texts are read from real TXT answers" {
+    let branch = read_texts(hx(BRANCH_ANSWER), 0x1234, BRANCH_NAME)?
+    assert branch == ["enrtree-branch:U4GAJZ67DTIBWH52XATSSIIDEY,GTX2ZRDBNK4QOEHRTLA5OME4YA,ASEM74AZTORBN2FMVKNB3JUJNQ"]
+    let leaf = read_texts(hx(LEAF_ANSWER), 0x1234, LEAF_NAME)?
+    assert leaf == ["enr:-J24QFjApLtd2LmECt0hjhNgDtJ6c_JJDuFoEuwVrqIyqOBfTyeB5tZJRjAXZ9KjViEdXt75WxwvjAqr7eoA9HGBqMGGAaLDVmD-g2V0aMfGhDrgsuaAgmlkgnY0gmlwhId9QzeJc2VjcDI1NmsxoQL52FfS6txlBqGjwD4UmEy8lLwuHIKal7E-NfdxUmac2oN0Y3CCdl-DdWRwgnZf"]
+    // The name in another case, asked or answered.
+    assert read_texts(hx(BRANCH_ANSWER), 0x1234, std.text.ascii_lower_str(BRANCH_NAME))? == branch
+    assert read_texts(hx("1234818000010001000000000141074558414d504c450000100001c00c001000010000000000020178"), 0x1234, "a.example")? == ["x"]
+}
+
+test "TXT answers of every allowed shape are read" {
+    let cases: Vec<(str, Vec<str>)> = [
+        // One text in two strings, and a letter that is split between two.
+        ("123481800001000100000000${ASKED}c00c00100001000000000006026162026364", ["abcd"])
+        ("123481800001000100000000${ASKED}c00c0010000100000000000401c301a9", ["é"])
+        // An alias first; the text belongs to the other name.
+        ("123481800001000200000000${ASKED}c00c000500010000000000040162c00ec02700100001000000000003026869", ["hi"])
+        // The owner written out.
+        ("123481800001000100000000${ASKED}0161076578616d706c65000010000100000000000403616263", ["abc"])
+        // Two records, in their order.
+        ("123481800001000200000000${ASKED}c00c001000010000000000020162c00c001000010000000000020161", ["b", "a"])
+        // Owners are not followed, so one that points to itself costs nothing.
+        ("123481800001000100000000${ASKED}c01b001000010000000000020178", ["x"])
+        // No TXT record, and no such name.
+        ("123481800001000000000000$ASKED", [])
+        ("123481830001000000000000$ASKED", [])
+        ("123481830001000100000000${ASKED}c00c001000010000000000020178", [])
+        // A text outside the answer section is not an answer.
+        ("123481800001000000000001${ASKED}c00c001000010000000000020178", [])
+    ]
+    for (raw, texts) in cases { assert read_texts(hx(raw), 0x1234, "a.example")? == texts }
+    let many = hx("123481800001ffff00000000$ASKED")
+    for _ in 0..70 { many.push_bytes(hx("000010000100000000000100")) }
+    assert read_texts(many, 0x1234, "a.example")?.len() == 64
+}
+
+test "other TXT answers are refused and nothing panics" {
+    let good = "123481800001000100000000${ASKED}c00c001000010000000000020178"
+    assert read_texts(hx(good), 0x1234, "a.example")? == ["x"]
+    assert (try { read_texts(hx(good), 0x1235, "a.example")? }) is .Err(.Malformed)
+    for name in ["b.example", "a.example.b", "a", "", "a..example"] { assert refuses(hx(good), name) }
+    for bad in [
+        // A question, another kind of request, cut off, and status 2.
+        "123401000001000100000000${ASKED}c00c001000010000000000020178"
+        "123489800001000100000000${ASKED}c00c001000010000000000020178"
+        "123483800001000100000000${ASKED}c00c001000010000000000020178"
+        "123481820001000100000000${ASKED}c00c001000010000000000020178"
+        // No question, two, one of another type, one of another class.
+        "123481800000000100000000c00c001000010000000000020178"
+        "123481800002000100000000$ASKED${ASKED}c00c001000010000000000020178"
+        "1234818000010001000000000161076578616d706c650000010001c00c001000010000000000020178"
+        "1234818000010001000000000161076578616d706c650000100003c00c001000010000000000020178"
+        // Names of pointers that run in a circle, where the question's name belongs.
+        "123481800001000100000000c00c00100001c00c001000010000000000020178"
+        "1234818000010001000000000161c00c00100001c00c001000010000000000020178"
+        // Strings that run past their record, into the next one and past the end.
+        "123481800001000200000000${ASKED}c00c001000010000000000020278c00c001000010000000000020178"
+        "123481800001000100000000${ASKED}c00c001000010000000000020578"
+        // A record past the end, in each section, and one that ends too late.
+        "123481800001000200000000${ASKED}c00c001000010000000000020178"
+        "123481800001000100010000${ASKED}c00c001000010000000000020178"
+        "123481800001000100000001${ASKED}c00c001000010000000000020178"
+        "123481800001000100000000${ASKED}c00c00100001000000000fff0178"
+        // An owner with a label of a kind that does not exist.
+        "123481800001000100000000${ASKED}8000001000010000000000020178"
+        // Not UTF-8.
+        "123481800001000100000000${ASKED}c00c0010000100000000000201ff"
+    ] { assert refuses(hx(bad), "a.example") }
+
+    let long = hx(good)
+    while long.len() < MAX_ANSWER { long.push(0) }
+    assert read_texts(long, 0x1234, "a.example")? == ["x"]
+    long.push(0)
+    assert refuses(long, "a.example")
+
+    for (raw, name) in [(hx(BRANCH_ANSWER), BRANCH_NAME), (hx(LEAF_ANSWER), LEAF_NAME)] {
+        for i in 0..raw.len() {
+            assert refuses(raw.slice(0, i), name)
+            for flip in [0x01u8, 0x20, 0x80, 0xff] {
+                let bad = raw.clone()
+                bad[i] ^= flip
+                match move try { read_texts(bad, 0x1234, name)? } {
+                    .Ok(texts) => assert texts.len() <= 1 && std.text.join(texts, "").len() < raw.len()
+                    .Err(why) => assert why == .Malformed
+                }
+            }
+        }
+    }
+}

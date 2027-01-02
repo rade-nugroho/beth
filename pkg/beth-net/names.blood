@@ -1,0 +1,106 @@
+namespace beth.net
+
+// Questions for DNS text records and the answers to them (RFC 1035). Anyone on the way can forge an answer, so what the
+// texts say must be checked by whoever asked.
+
+/// Largest answer taken; it is also what the question allows.
+pub const MAX_ANSWER: u64 = 1232
+/// Largest name, written with dots.
+priv const MAX_NAME: u64 = 253
+priv const MAX_LABEL: u64 = 63
+/// Records looked at in one answer.
+priv const MAX_RECORDS: u64 = 64
+priv const TXT_RECORD: u16 = 16
+/// The record that carries EDNS0 (RFC 6891).
+priv const OPT_RECORD: u16 = 41
+priv const INTERNET: u16 = 1
+priv const NO_SUCH_NAME: u8 = 3
+
+/// The question section: `name`, then the type and class of its TXT records.
+priv fn question_of(name: str) -> Vec<u8> fails { Error } {
+    if name.len() > MAX_NAME { fail .Malformed }
+    let b: Vec<u8> = []
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > MAX_LABEL { fail .Malformed }
+        b.push(label.len().to_u8())
+        for c in std.bytes.of_str(label) {
+            if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { fail .Malformed }
+            b.push(c)
+        }
+    }
+    b.push(0)
+    b.push_u16_be(TXT_RECORD)
+    b.push_u16_be(INTERNET)
+    b
+}
+
+/// A question for the TXT records of `name`, with recursion and room for `MAX_ANSWER` bytes (EDNS0).
+pub fn txt_question(id: u16, name: str) -> Vec<u8> fails { Error } {
+    let b: Vec<u8> = []
+    b.push_u16_be(id)
+    // Recursion desired; one question and one additional record.
+    b.push_bytes([1, 0, 0, 1, 0, 0, 0, 0, 0, 1])
+    b.push_bytes(question_of(name)?)
+    b.push(0)
+    b.push_u16_be(OPT_RECORD)
+    b.push_u16_be(MAX_ANSWER.to_u16())
+    b.push_bytes([0; 6])
+    b
+}
+
+/// Passes over a name. A pointer ends it and is not followed, so no name can lead in a circle.
+priv fn skip_name(mut r: std.bytes.Reader) fails { Error } {
+    while true {
+        let n = (r.u8() ?? fail .Malformed).to_u64()
+        if n == 0 { return }
+        if n >= 0xc0 {
+            r.skip(1) ?? fail .Malformed
+            return
+        }
+        if n > MAX_LABEL { fail .Malformed }
+        r.skip(n) ?? fail .Malformed
+    }
+}
+
+/// The strings of one TXT record as one text. Joined before they are read, since a letter may be split between two.
+priv fn join_strings(data: [u8]) -> str fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let text: Vec<u8> = []
+    while !r.is_empty() {
+        let n = r.u8() ?? fail .Malformed
+        text.push_bytes(r.take(n.to_u64()) ?? fail .Malformed)
+    }
+    std.text.from_utf8(text) catch { _ => fail .Malformed }
+}
+
+/// The texts in the answer to that question, each joined from its pieces. Empty when the name has none or does not exist. Fails for anything else, an answer cut off included.
+pub fn read_texts(answer: [u8], id: u16, name: str) -> Vec<str> fails { Error } {
+    if answer.len() > MAX_ANSWER { fail .Malformed }
+    let asked = question_of(name)?
+    let r = std.bytes.Reader.new(answer)
+    if (r.u16_be() ?? fail .Malformed) != id { fail .Malformed }
+    // An answer to a plain question, and not cut off. The other bits may be anything.
+    if (r.u8() ?? fail .Malformed) & 0xfa != 0x80 { fail .Malformed }
+    let status = (r.u8() ?? fail .Malformed) & 0x0f
+    if status != 0 && status != NO_SUCH_NAME { fail .Malformed }
+    if (r.u16_be() ?? fail .Malformed) != 1 { fail .Malformed }
+    let answers = (r.u16_be() ?? fail .Malformed).to_u64()
+    let others = (r.u16_be() ?? fail .Malformed).to_u64() + (r.u16_be() ?? fail .Malformed).to_u64()
+    // No length, type or class is changed by the lower case, so the whole section is compared at once.
+    let repeated = r.take(asked.len()) ?? fail .Malformed
+    for i in 0..asked.len() {
+        if std.text.ascii_lower(repeated[i]) != std.text.ascii_lower(asked[i]) { fail .Malformed }
+    }
+    let texts: Vec<str> = []
+    // The records after the answers are only passed over, to see that nothing is missing.
+    for i in 0..std.num.min(answers + others, MAX_RECORDS) {
+        skip_name(mut r)?
+        let kind = r.u16_be() ?? fail .Malformed
+        let class = r.u16_be() ?? fail .Malformed
+        r.skip(4) ?? fail .Malformed
+        let size = r.u16_be() ?? fail .Malformed
+        let data = r.take(size.to_u64()) ?? fail .Malformed
+        if status == 0 && i < answers && kind == TXT_RECORD && class == INTERNET { texts.push(join_strings(data)?) }
+    }
+    texts
+}
