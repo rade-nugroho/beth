@@ -22,8 +22,11 @@ pub struct Table { priv me: beth.primitives.B256, priv entries: Vec<Entry> }
 
 priv fn is_loopback(ip: u32) -> bool { ip >> 24 == 127 }
 
-/// Loopback, private and link-local addresses and those behind a carrier's NAT (RFC 6598), which nobody on the internet can claim.
-priv fn is_local(ip: u32) -> bool { is_loopback(ip) || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe || ip >> 22 == 0x191 }
+/// Loopback, private and link-local addresses, which no stranger can claim.
+priv fn is_local(ip: u32) -> bool { is_loopback(ip) || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe }
+
+/// Addresses that a carrier's NAT or a VPN such as Tailscale shares out (100.64.0.0/10). Strangers may be there too.
+priv fn is_shared(ip: u32) -> bool { ip >> 22 == 0x191 }
 
 /// Addresses that never belong to a node: unassigned, documentation, relay, benchmark, multicast and reserved ones.
 priv fn is_special(ip: u32) -> bool {
@@ -33,9 +36,9 @@ priv fn is_special(ip: u32) -> bool {
 }
 
 /// Whether to believe a node at `from` that says there is another at `ip`. Local addresses only count from
-/// inside, so a stranger cannot point us at machines of our own network.
+/// inside, so a stranger cannot point us at machines of our own network. Shared ones count from there and from each other.
 priv fn may_relay(from: u32, ip: u32) -> bool {
-    !is_special(ip) && (!is_loopback(ip) || is_loopback(from)) && (!is_local(ip) || is_local(from))
+    !is_special(ip) && (!is_loopback(ip) || is_loopback(from)) && (!is_local(ip) || is_local(from)) && (!is_shared(ip) || is_local(from) || is_shared(from))
 }
 
 /// Which of two ids is closer to `target`.

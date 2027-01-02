@@ -29,6 +29,16 @@ test "an address range gets no more than its share of sessions" {
     assert d.next(1) is .None
 }
 
+test "shared addresses have the dialler's limits" {
+    for ip in [SHARED[0], SHARED[1], NOT_SHARED[0], NOT_SHARED[1]] {
+        let d = Dialer.new([], KEY)
+        for n in 0..20u64 { d.offer(prospect(n, ip), 1) }
+        assert d.tally().known == PROSPECTS_PER_SUBNET
+        for _ in 0..OPEN_PER_24 { assert d.next(1) is .Some(_) }
+        assert d.next(1) is .None
+    }
+}
+
 test "a node that fails waits longer each time" {
     let d = Dialer.new([], KEY)
     let n = prospect(1, 0x08080801)

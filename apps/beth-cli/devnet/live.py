@@ -482,8 +482,8 @@ def full():
     wait(lambda: f"at 127.0.0.1:{hub.p2p} " in n.log.read_text(), 150 + 0.5 + 15, "it asks again and gets a session")
     waited = time.time() - told
     check(True, f"it has its session {time.time() - left:.0f} s after the guests left")
-    # The log is up to 10 s behind, and the wait starts when the node is told.
-    check(waited >= 110, f"it did not ask again sooner than it should: {waited:.0f} s after the log said that the other is full")
+    # It waits at least 120 s from when it is told. The log may be 10 + 0.2 s behind that: 120 - 10.2 = 109.8 s, less some slack.
+    check(waited >= 105, f"it did not ask again sooner than it should: {waited:.0f} s after the log said that the other is full")
     for x in (hub, n):
         x.stop()
 

@@ -29,7 +29,7 @@ pub struct NodeArgs {
     discovery: str,
     @cli.Command(help: "Where else to look for peers with --discovery on: off or enrtree://KEY@DOMAIN; empty for the chain's public list", default: "")
     node_list: str,
-    @cli.Command(help: "DNS resolver to ask for the node list, as IP:PORT; empty for the first one in /etc/resolv.conf", default: "")
+    @cli.Command(help: "DNS resolver to ask for the node list, as IP:PORT; empty for the first one in /etc/resolv.conf that Beth can read", default: "")
     dns_server: str,
     @cli.Command(help: "IPv4 address at which others reach this node, to tell them", default: "")
     external_ip: str,
@@ -257,7 +257,11 @@ priv fn copy_chain(mut c: beth.net.Copying, peer: Enode, id: beth.net.Identity, 
             beth.db.Error.Missing(what) => fail .Missing(what)
             beth.db.Error.Corrupt(what) => fail .Corrupt(what)
             beth.net.Error.Store(e) => fail e
-            beth.net.Error.Disconnected(4) if losses == MAX_LOSSES => fail Problem { text: "the peer has no room for another one; try again later" }
+            beth.net.Error.Disconnected(4) => {
+                let full = "the peer has no room for another one"
+                if losses == MAX_LOSSES { fail Problem { text: "$full; try again later" } }
+                full
+            }
             std.sys.IoError { path: _, kind } => "$kind"
             e => "$e"
         }

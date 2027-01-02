@@ -81,7 +81,23 @@ test "addresses are relayed only where they mean something" {
     assert !may_relay(0x0a000001, 0x7f000001) && may_relay(0x08080808, 0xac200001)
 }
 
-test "addresses behind a carrier's NAT are local" {
-    for ip in [0x64400000u32, 0x647fffff] { assert is_local(ip) && !is_loopback(ip) && !may_relay(0x08080808, ip) && may_relay(0x0a000001, ip) }
-    for ip in [0x643fffffu32, 0x64800000] { assert !is_local(ip) && may_relay(0x08080808, ip) }
+// The first and last address a carrier's NAT shares out, and their neighbours outside.
+priv const SHARED: [u32; 2] = [0x64400000, 0x647fffff]
+priv const NOT_SHARED: [u32; 2] = [0x643fffff, 0x64800000]
+
+test "a shared address is believed only from nodes that are local or shared" {
+    for ip in SHARED {
+        assert !may_relay(0x08080808, ip) && may_relay(0x0a000001, ip) && may_relay(0x7f000001, ip) && may_relay(SHARED[0], ip) && may_relay(ip, SHARED[1])
+        for near in [0x7f000001u32, 0x0a000001, 0xac100001, 0xc0a80001, 0xa9fe0001] { assert !may_relay(ip, near) }
+        assert may_relay(ip, 0x08080808)
+    }
+    for ip in NOT_SHARED { assert may_relay(0x08080808, ip) && !may_relay(ip, SHARED[0]) && !may_relay(ip, 0x0a000001) }
+}
+
+test "shared addresses have the table's limits" {
+    for ip in [SHARED[0], SHARED[1], NOT_SHARED[0], NOT_SHARED[1]] {
+        let t = Table.new(beth.primitives.B256.ZERO)
+        for n in 0..BUCKET_PER_SUBNET { assert t.add(node_at(256, n, ip), 1) }
+        assert !t.add(node_at(256, 100, ip), 1)
+    }
 }
