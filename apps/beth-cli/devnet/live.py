@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Runs real nodes on 127.0.0.1 and checks how they behave together. Prints one line per check.
 
-usage: live.py BETH [CHECK...] [--dir DIR] [--ports 19200]     checks: reads guests follow pull discover
+usage: live.py BETH [CHECK...] [--dir DIR] [--ports 19200]     checks: reads guests follow pull discover list full
 """
-import argparse, base64, hashlib, hmac, http.client, json, pathlib, random, re, shutil, socket, subprocess, tempfile, threading, time
+import argparse, base64, hashlib, hmac, http.client, json, pathlib, random, re, select, shutil, socket, subprocess, tempfile, threading, time, zlib
 
-import discv4
+import discv4, nodelist
 
 ap = argparse.ArgumentParser()
 ap.add_argument("beth")
-ap.add_argument("checks", nargs="*", default=["reads", "guests", "follow", "pull", "discover"])
+ap.add_argument("checks", nargs="*", default=["reads", "guests", "follow", "pull", "discover", "list", "full"])
 ap.add_argument("--dir")
 ap.add_argument("--ports", type=int, default=19200)
 args = ap.parse_args()
@@ -321,15 +321,18 @@ def has_udp(port):
     return False
 
 
+def refuses(node, more, why):
+    ran = subprocess.run(node.command + more, capture_output=True, text=True, timeout=30)
+    check(ran.returncode != 0 and why in ran.stdout + ran.stderr, f"it refuses to start: {why}")
+
+
 def discover():
     """Nodes that know one other find the rest, sync from them, shrug off abuse and forget those that vanish."""
     seed = Node("seed", 0)
     check(not has_udp(seed.p2p), "a node that was not told to look for peers opens no UDP port")
     seed.stop()
-    for more, why in ((["--bootnode", seed.enode], "--bootnode needs --discovery on"),
-                      (["--discovery", "on"], "--discovery on needs a --bootnode or a --node-list on this chain")):
-        ran = subprocess.run(seed.command + more, capture_output=True, text=True, timeout=30)
-        check(ran.returncode != 0 and why in ran.stdout + ran.stderr, f"it refuses to start: {why}")
+    refuses(seed, ["--bootnode", seed.enode], "--bootnode needs --discovery on")
+    refuses(seed, ["--discovery", "on"], "--discovery on needs a --bootnode or a --node-list on this chain")
     search = ["--discovery", "on", "--bootnode", seed.enode]
     seed.command += search
     seed.start()
@@ -396,10 +399,90 @@ def discover():
         n.stop()
 
 
+def from_list():
+    """A node finds a peer through a signed list in DNS alone, though answers get lost, and a list signed by another is no use."""
+    listed = Node("listed", 0)
+    want = listed.extend(200)[-1]
+    refuses(listed, ["--node-list", "off"], "--node-list needs --discovery on")
+    refuses(listed, ["--discovery", "on", "--dns-server", "nowhere"], "--dns-server must be IP:PORT")
+    # EIP-2124: every fork of the devnet is active from its genesis on.
+    fork = zlib.crc32(bytes.fromhex(listed.call("eth_getBlockByNumber", "0x0", False)["hash"][2:])).to_bytes(4, "big")
+    key = int((listed.dir / "nodekey").read_text().strip(), 16)
+    other = lambda: nodelist.record(nodelist.new_key(), 9, b"\1\2\3\4")
+    # The third question is for the first branch, so the only way to the node starts with a lost answer.
+    tree = [[nodelist.record(key, listed.p2p, fork), other()], [other(), other()]]
+    search = lambda s: ["--discovery", "on", "--node-list", s.link, "--dns-server", s.address]
+    dns = nodelist.Server(args.ports + 9, tree, lossy=True)
+    began = time.time()
+    n = Node("finder", 1, more=search(dns))
+    wait(lambda: f"at 127.0.0.1:{listed.p2p} " in n.log.read_text(), 30, "a session with the listed node")
+    check(len(dns.lost) > 0, f"a node that knew nobody has a session with the one in its list after {time.time() - began:.1f} s; {len(dns.lost)} of {len(dns.asked)} questions got no answer")
+    n.choose(want)
+    wait(lambda: n.choose(want)["payloadStatus"]["status"] == "VALID", 30, "a chain comes from the listed node")
+    check(n.head()["hash"] == want, "it copied a chain of 200 blocks from there")
+    wait(lambda: "node list: 4 nodes, 1 on this chain\n" in n.log.read_text(), 30, "the walk ends with every entry read")
+    check(all(dns.asked.count(name) > 1 for name in dns.lost), f"it read the whole list, asking again for the {len(dns.lost)} lost answers")
+    n.stop()
+    dns.close()
+
+    dns = nodelist.Server(args.ports + 9, tree, signer=nodelist.new_key())
+    n = Node("misled", 2, more=search(dns))
+    time.sleep(15)
+    log = n.log.read_text()
+    check(log.count("is not signed with the list's key") == 1 and dns.asked == [nodelist.DOMAIN], "a root signed by another key is reported once and not followed")
+    check("connected to" not in log and n.head(), "that node has no session after 15 s and still answers JSON-RPC")
+    n.stop()
+    dns.close()
+    listed.stop()
+
+
+def crowd(port, count, over):
+    """Keeps `count` connections to `port` open until `over` is set, and says nothing on any of them."""
+    held = []
+    try:
+        while not over.is_set():
+            # Half a second apart, so that they are not all dropped at once later.
+            if len(held) < count:
+                held.append(socket.create_connection(("127.0.0.1", port)))
+            for s in select.select(held, [], [], 0.5)[0]:
+                s.close()
+                held[held.index(s)] = socket.create_connection(("127.0.0.1", port))
+    except OSError:
+        pass  # The node is gone, as after a failed check.
+    for s in held:
+        s.close()
+
+
+def full():
+    """A node with every seat taken says so, and whoever was told asks again until there is room."""
+    hub = Node("crowded", 0)
+    hub.stop()
+    hub.command += ["--discovery", "on", "--bootnode", hub.enode]
+    hub.start()
+    over = threading.Event()
+    # As many as Beth has seats. More would fill the queue of those to be told, and the node would be hung up on instead.
+    guests = threading.Thread(target=crowd, args=(hub.p2p, 25, over), daemon=True)
+    guests.start()
+    time.sleep(25 * 0.5 + 0.5)
+    n = Node("late", 1, more=["--discovery", "on", "--bootnode", hub.enode])
+    wait(lambda: "1 of them full, 0 dialled or in session" in n.log.read_text(), 30, "a node is told that another is full")
+    # The full node may still dial this one, since only its seats for guests are taken.
+    check("connected to" not in n.log.read_text(), "a node that dials one with 25 guests is told that it is full and gets no session by that")
+    over.set()
+    guests.join()
+    left = time.time()
+    # A full node is asked again after 2 to 2.5 minutes, by a thread that looks every half second. Beth drops a guest that
+    # says nothing after 15 s at the latest.
+    wait(lambda: f"at 127.0.0.1:{hub.p2p} " in n.log.read_text(), 150 + 0.5 + 15, "it asks again and gets a session")
+    check(True, f"it has its session {time.time() - left:.0f} s after the guests left")
+    for x in (hub, n):
+        x.stop()
+
+
 try:
     for name in args.checks:
         began = time.time()
-        {"reads": reads, "guests": guests, "follow": follow, "pull": pull, "discover": discover}[name]()
+        {"reads": reads, "guests": guests, "follow": follow, "pull": pull, "discover": discover, "list": from_list, "full": full}[name]()
         print(f"{name}: {time.time() - began:.0f} s", flush=True)
 finally:
     for x in list(nodes):

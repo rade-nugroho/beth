@@ -48,7 +48,9 @@ It says how far it is every ten seconds, and dials the peer again when it is los
 
 A running node also fetches missing blocks itself. Start it with `--peer enode://...`, repeated for more peers, and it follows the head its consensus client names.
 
-With `--p2p-port` and `--discovery on`, a node on Hoodi or mainnet looks for peers by itself. This is off by default because it shows your IP address to other nodes. On another network, also name a node to start from with `--bootnode`; the first node names itself.
+With `--p2p-port` and `--discovery on`, a node on Hoodi or mainnet looks for peers by itself: it asks other nodes, and reads the public node list of its network from DNS. This is off by default because it shows your IP address to other nodes, and because your DNS resolver learns that this machine looks for Ethereum nodes, and of which network. `--node-list off` leaves the list alone.
+
+On another network, also name a node to start from with `--bootnode`, where the first node names itself, or a list with `--node-list enrtree://KEY@DOMAIN`. The resolver is the first one in `/etc/resolv.conf`, or the one that `--dns-server IP:PORT` names.
 
 ## Layout
 
@@ -61,7 +63,7 @@ With `--p2p-port` and `--discovery on`, a node on Hoodi or mainnet looks for pee
 | [`beth-trie`](pkg/beth-trie) | Merkle Patricia trie with lazy loading, parallel hashing, proofs of keys and of ranges |
 | [`beth-evm`](pkg/beth-evm) | Journaled state, interpreter, precompiles, block rules and access lists, import, building, state pruning |
 | [`beth-rpc`](pkg/beth-rpc) | Genesis files, transaction pool with blobs, `eth_` methods, Engine API |
-| [`beth-net`](pkg/beth-net) | RLPx, `eth/68` and `eth/69`, serving state over `snap/2`, node discovery, block serving, sync and fetching by hash |
+| [`beth-net`](pkg/beth-net) | RLPx, `eth/68` and `eth/69`, serving state over `snap/2`, node discovery, node lists in DNS, block serving, sync and fetching by hash |
 | [`beth-cli`](apps/beth-cli) | The `beth` program: HTTP, sockets, files, JWT |
 | [`execution-spec-tests`](tests/execution-spec-tests) | Runners for the official fixtures, and the official KZG vectors |
 | [`bench`](tests/bench) | Interpreter loops and whole blocks, in-process and against other nodes |
@@ -87,7 +89,7 @@ The unit tests pass under AddressSanitizer, UBSan and Blood's guard pages, a liv
 
 ```sh
 blood test                                       # unit tests, also with --asan, --guard or --ubsan
-python3 apps/beth-cli/devnet/live.py ./beth      # several nodes on this machine, about two minutes
+python3 apps/beth-cli/devnet/live.py ./beth      # several nodes on this machine, about six minutes
 python3 apps/beth-cli/devnet/lighthouse.py ./beth lighthouse   # under Lighthouse, about eight minutes
 tests/execution-spec-tests/fetch.sh              # official fixtures: 945 MB, 12 GB unpacked
 blood build beth.eest.main -o beth-eest
@@ -138,13 +140,13 @@ python3 tests/bench/blocks.py http://127.0.0.1:8545/ beth-data/jwt.hex http://12
 ## Limits
 
 - **No mainnet sync.** There is no snap sync, and blocks before the merge are not supported. Beth follows a chain from a post-merge genesis, with peers you name or that it finds.
-- **Discovery is version 4, over IPv4.** There is no discv5, DNS node list or NAT traversal: behind a router, forward the port and pass `--external-ip`. In a two-minute run on Hoodi, Beth met 137 nodes and opened sessions with three. It downloads only from peers it dialled itself.
+- **Discovery is version 4, over IPv4.** There is no discv5 or NAT traversal: behind a router, forward the port and pass `--external-ip`. In a two-minute run on Hoodi, without a node list, Beth met 137 nodes and opened sessions with three. Reading a node list has only been tried with one on the same machine, not yet with the public ones. It downloads only from peers it dialled itself.
 - **Run with one consensus client, on private chains only.** Under Lighthouse 9.0.0, Beth builds and follows a chain from Prague through Osaka to Amsterdam, with blobs from Osaka on and with finality, and an empty node catches up from its peer. No other consensus client has been tried.
 - **On a public network, only old blocks.** `beth sync --head` has copied and checked Hoodi's first 100,000 blocks, from Cancun into Prague, out of more than four million. Beth has not followed a public network at its head.
 - **`beth sync` without `--head` trusts its peer to pick the chain.** It ends at the newest block the peer had when they connected, and checks that every block is valid, not that it is the canonical one. With `--head HASH`, or under `beth node --peer`, a peer can only withhold blocks.
 - **Old states go, blocks stay.** The states of the last 1,024 blocks are kept, or as many as `--keep-states` says; 0 keeps all of them. Blocks and receipts are never deleted, nor is state that only a reorged-out block wrote.
 - **Blobs are kept in memory only.** The pool holds up to 128 MiB of blobs waiting for a block and 64 MiB from recent blocks, and a restart loses them. Transactions arrive by `eth_sendRawTransaction` alone, since Beth does not gossip them.
-- **Bounded concurrency.** Beth answers four public requests at once, queues 60 more and refuses the rest with HTTP 503. It serves 25 peers, three per address, and opens up to 16 sessions itself.
+- **Bounded concurrency.** Beth answers four public requests at once, queues 60 more and refuses the rest with HTTP 503. It serves 25 peers, three per address, tells the next one that there is no room, and opens up to 16 sessions itself. A node that is full is asked again every 2 to 2.5 minutes.
 - **One state answer at a time.** Beth computes one answer about state at a time, for all peers together, and tells a peer that cannot get a turn within two seconds that there is nothing. Nothing limits what else peers ask for, so do not open the p2p port to strangers on a node that matters.
 - **Constant-time signing stops at software.** The node's devp2p key is used without secret-dependent branches or memory accesses, but Blood cannot set the CPU's data-independent timing mode, and RLPx's AES uses table lookups. Beth holds no account keys.
 

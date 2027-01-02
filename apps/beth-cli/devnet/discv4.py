@@ -91,6 +91,18 @@ def unrlp(b):
     return out, rest
 
 
+def sign(secret, data):
+    """The signature over the hash of `data`, in 65 bytes."""
+    z = int.from_bytes(keccak(data), "big")
+    k = secrets.randbelow(N - 1) + 1
+    r = times(k, G)
+    s = pow(k, -1, N) * (z + r[0] * secret) % N
+    odd = r[1] & 1
+    if s > N // 2:
+        s, odd = N - s, odd ^ 1
+    return r[0].to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([odd])
+
+
 class Speaker:
     """One node identity on a UDP socket of its own."""
 
@@ -104,14 +116,7 @@ class Speaker:
 
     def seal(self, kind, fields):
         signed = bytes([kind]) + rlp(fields)
-        z = int.from_bytes(keccak(signed), "big")
-        k = secrets.randbelow(N - 1) + 1
-        r = times(k, G)
-        s = pow(k, -1, N) * (z + r[0] * self.secret) % N
-        odd = r[1] & 1
-        if s > N // 2:
-            s, odd = N - s, odd ^ 1
-        rest = r[0].to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([odd]) + signed
+        rest = sign(self.secret, signed) + signed
         return keccak(rest) + rest
 
     def soon(self):
