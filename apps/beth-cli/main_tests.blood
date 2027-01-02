@@ -2,6 +2,8 @@ namespace beth.cli
 
 priv const KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([5; 16])
 priv const GENESIS: str = "{\"config\":{\"chainId\":7,\"terminalTotalDifficulty\":0,\"shanghaiTime\":0,\"cancunTime\":0},\"gasLimit\":\"0x1c9c380\",\"alloc\":{\"0x0000000000000000000000000000000000001234\":{\"balance\":\"1\"}}}"
+/// Amsterdam from the first block, with the four contracts every block calls at its end and one contract with storage.
+priv const AMSTERDAM_GENESIS: str = "{\"config\":{\"chainId\":7,\"terminalTotalDifficulty\":0,\"shanghaiTime\":0,\"cancunTime\":0,\"pragueTime\":0,\"osakaTime\":0,\"amsterdamTime\":0},\"gasLimit\":\"0x1c9c380\",\"alloc\":{\"0x0000000000000000000000000000000000001234\":{\"balance\":\"1\"},\"0x00000961ef480eb55e80d19ad83579a64c007002\":{\"nonce\":\"1\",\"code\":\"0x00\"},\"0x0000bbddc7ce488642fb579f8b00f3a590007251\":{\"nonce\":\"1\",\"code\":\"0x00\"},\"0x0000bff46984e3725691fa540a8c7589300d8282\":{\"nonce\":\"1\",\"code\":\"0x00\"},\"0x000064d678505ad48f8ccb093bc65613800e8282\":{\"nonce\":\"1\",\"code\":\"0x00\"},\"0x0000000000000000000000000000000000005678\":{\"nonce\":\"1\",\"code\":\"0x6001\",\"storage\":{\"0x0\":\"0x7\",\"0x1\":\"0x80\",\"0x2\":\"0x1234\"}}}}"
 
 priv fn identity(secret: u64, config: beth.primitives.ChainConfig) -> beth.net.Identity {
     beth.net.Identity { secret: uint.U256.from_u64(secret), client: "beth-test", config: config.clone() }
@@ -17,6 +19,7 @@ priv fn grow(config: beth.primitives.ChainConfig, count: u64, step: u64) -> beth
             timestamp: h.timestamp + step, prev_randao: beth.primitives.B256.ZERO, beneficiary: beth.primitives.Address.ZERO
             withdrawals: .Some([beth.primitives.Withdrawal { index: h.number, validator: 1, address: beth.primitives.Address.ZERO, gwei: 3 }])
             parent_beacon_root: .Some(beth.primitives.B256.ZERO)
+            slot: if config.amsterdam is .Some(_) { .Some(h.number + 1) } else { .None }
         }
         let .Ok(b) = beth.evm.build_block(head, a, [], config, 30_000_000, KEY, mut recent)? else { fail .Missing(.Block) }
         let .Ok(hash) = beth.evm.import_block(b.block, beth.evm.Known {}, config, KEY, mut recent)? else { fail .Missing(.Block) }
@@ -26,13 +29,14 @@ priv fn grow(config: beth.primitives.ChainConfig, count: u64, step: u64) -> beth
     head
 }
 
-priv fn serve_one(listener: view std.os.Fd, id: beth.net.Identity) -> beth.primitives.B256
+/// Serves one connection from a chain of `count` blocks on `genesis`, and returns its head.
+priv fn serve_one(listener: view std.os.Fd, id: beth.net.Identity, genesis: str, count: u64) -> beth.primitives.B256
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Problem, beth.db.Error, std.sys.IoError }
 {
     provide { beth.db.Store.Memory } {
-        let bytes = std.bytes.of_str(GENESIS)
+        let bytes = std.bytes.of_str(genesis)
         let _ = open_chain(bytes, parse_genesis(bytes)?, KEY)?
-        let head = grow(id.config, 130, 12)?
+        let head = grow(id.config, count, 12)?
         let fd = std.sys.Net.accept(listener)?
         defer { std.sys.Net.close(move fd) ?? () }
         greet(id, fd)
@@ -76,8 +80,104 @@ test "one node copies another's chain over a real socket" {
         let port = std.sys.Net.local_port(listener)?
         let server = identity(11, g.config)
         let remote = beth.crypto.public_key(server.secret)?
-        let (theirs, ours) = all { serve_one(listener, server)?, follow(port, identity(12, g.config), remote)? }
+        let (theirs, ours) = all { serve_one(listener, server, GENESIS, 130)?, follow(port, identity(12, g.config), remote)? }
         assert theirs == ours
+    }
+}
+
+/// The accounts of `AMSTERDAM_GENESIS` after `count` blocks of `grow`, and the slots of its contract, both by hash.
+priv fn amsterdam_state(count: u64) -> (Vec<(beth.primitives.B256, beth.trie.Account)>, Vec<beth.trie.Leaf>) fails { std.Malformed } {
+    let slots: Vec<beth.trie.Leaf> = []
+    let values = [b"\x07".to_vec(), b"\x81\x80".to_vec(), b"\x82\x12\x34".to_vec()]
+    for i in 0..3 { slots.push(beth.trie.Leaf { key: beth.primitives.keccak(uint.U256.from_u64(i).to_be_bytes()), value: values[i].clone() }) }
+    slots.sort_by({ a, b => a.key.cmp(b.key) })
+    let none = beth.trie.Account.EMPTY
+    let accounts: Vec<(beth.primitives.Address, beth.trie.Account)> = [
+        (beth.primitives.Address.ZERO, beth.trie.Account { balance: uint.U256.from_u64(count * 3_000_000_000), ..none })
+        (beth.primitives.Address.from_low_u64(0x1234), beth.trie.Account { balance: uint.U256.ONE, ..none })
+        (beth.primitives.Address.from_low_u64(0x5678), beth.trie.Account { nonce: 1, storage_root: root_of(slots), code_hash: beth.primitives.keccak(b"\x60\x01"), ..none })
+    ]
+    for a in [
+        "0x00000961ef480eb55e80d19ad83579a64c007002", "0x0000bbddc7ce488642fb579f8b00f3a590007251"
+        "0x0000bff46984e3725691fa540a8c7589300d8282", "0x000064d678505ad48f8ccb093bc65613800e8282"
+    ] { accounts.push((beth.primitives.address_from_hex(a)?, beth.trie.Account { nonce: 1, code_hash: beth.primitives.keccak([0]), ..none })) }
+    let hashed = accounts.map({ a => (beth.primitives.keccak(a.0.bytes), a.1) })
+    hashed.sort_by({ a, b => a.0.cmp(b.0) })
+    (hashed, slots)
+}
+
+/// The root of a trie with these leaves and no others.
+priv fn root_of(leaves: Vec<beth.trie.Leaf>) -> beth.primitives.B256 {
+    let fresh: Vec<beth.trie.Encoded> = []
+    beth.trie.build(.None, [], leaves, mut fresh).root(.None, mut fresh)
+}
+
+/// Asks for all of the head's state and for every access list, with nothing stored but the genesis.
+priv fn ask_state(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKey) -> beth.primitives.B256
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem, beth.db.Error, beth.net.Error, std.sys.IoError, std.Malformed }
+{
+    let e = entropy()?
+    let fd = open_socket(std.sys.SocketAddr.localhost(port))?
+    defer std.sys.Net.close_quiet(move fd)
+    provide { beth.db.Store.Memory, Tcp(fd, std.sys.Clock.now() + 60 * SECOND) } {
+        let bytes = std.bytes.of_str(AMSTERDAM_GENESIS)
+        let genesis = open_chain(bytes, parse_genesis(bytes)?, KEY)?
+        let p = beth.net.dial(id, remote, e)?
+        assert p.has_snap()
+        let d = beth.net.Download.to(p.head)
+        assert d.fetch(mut p)? is .Closer
+        let .Blocks(blocks) = d.fetch(mut p)? else { fail beth.db.Error.Missing(.Block) }
+        assert blocks.len() == 20 && blocks[0].header.parent_hash == genesis
+        let root = blocks[19].header.state_root
+
+        let (accounts, slots) = amsterdam_state(20)?
+        let got: Vec<(beth.primitives.B256, beth.trie.Account)> = []
+        let from = beth.primitives.B256.ZERO
+        let pieces: u64 = 0
+        while true {
+            let .Some(r) = p.accounts(root, from, beth.primitives.B256 { bytes: [0xff; 32] }, 300)? else { fail beth.db.Error.Missing(.Node) }
+            for a in r.accounts { got.push(a) }
+            pieces += 1
+            if !r.more { break }
+            from = beth.primitives.B256.from_word(got[got.len() - 1].0.to_word().wrapping_add(uint.U256.ONE))
+        }
+        assert got == accounts && pieces > 1
+        assert root_of(got.map({ a => beth.trie.Leaf { key: a.0, value: a.1.encode() } })) == root
+
+        let stored = got.filter({ a => a.1.storage_root != beth.trie.EMPTY_ROOT }).map({ a => (a.0, a.1.storage_root) })
+        let .Some(ranges) = p.slots(root, stored, beth.primitives.B256.ZERO, std.u64.MAX)? else { fail beth.db.Error.Missing(.Node) }
+        assert ranges.len() == 1 && !ranges[0].more && root_of(ranges[0].slots) == stored[0].1
+        assert ranges[0].slots.map({ l => (l.key, l.value.clone()) }) == slots.map({ l => (l.key, l.value.clone()) })
+
+        let codes = [b"\0".to_vec(), b"\x60\x01".to_vec()].map({ c => (beth.primitives.keccak(c), c.clone()) })
+        assert p.codes(codes.map({ c => c.0 }), std.u64.MAX)? == codes
+
+        // Each block names the hash of the one before it, and the peer's head is that of the last.
+        let named: Vec<(beth.primitives.B256, beth.primitives.B256)> = []
+        for i in 0..20 {
+            let hash = if i == 19 { p.head } else { blocks[i + 1].header.parent_hash }
+            named.push((hash, blocks[i].header.access_list_hash ?? beth.primitives.B256.ZERO))
+        }
+        let lists = p.access_lists(named, std.u64.MAX)?
+        assert lists.len() == 20
+        for i in 0..20 { assert lists[i] is .Some(l) && l.len() > 1 && beth.primitives.keccak(l) == named[i].1 }
+
+        assert p.accounts(beth.primitives.keccak(b"unknown"), beth.primitives.B256.ZERO, beth.primitives.B256 { bytes: [0xff; 32] }, 300)? is .None
+        assert p.codes([codes[0].0], 1)? == [codes[0].clone()]
+        p.head
+    }
+}
+
+test "one node reads another's state, code and access lists over a real socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = parse_genesis(std.bytes.of_str(AMSTERDAM_GENESIS))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let server = identity(11, g.config)
+        let remote = beth.crypto.public_key(server.secret)?
+        let (theirs, asked) = all { serve_one(listener, server, AMSTERDAM_GENESIS, 20)?, ask_state(port, identity(12, g.config), remote)? }
+        assert theirs == asked
     }
 }
 

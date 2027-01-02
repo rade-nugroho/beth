@@ -58,10 +58,10 @@ With `--p2p-port` and `--discovery on`, a node on Hoodi or mainnet looks for pee
 | [`beth-rlp`](pkg/beth-rlp) | Strict RLP and the wire form of transactions, blocks and receipts |
 | [`beth-crypto`](pkg/beth-crypto) | secp256k1, P-256, BN254, BLS12-381, KZG blob and cell proofs, modexp, RIPEMD-160, BLAKE2f |
 | [`beth-db`](pkg/beth-db) | The `Store` effect and its in-memory layer; [`disk`](pkg/beth-db/disk) is the persistent one |
-| [`beth-trie`](pkg/beth-trie) | Merkle Patricia trie with lazy loading, parallel hashing and proofs |
+| [`beth-trie`](pkg/beth-trie) | Merkle Patricia trie with lazy loading, parallel hashing, proofs of keys and of ranges |
 | [`beth-evm`](pkg/beth-evm) | Journaled state, interpreter, precompiles, block rules and access lists, import, building, state pruning |
 | [`beth-rpc`](pkg/beth-rpc) | Genesis files, transaction pool with blobs, `eth_` methods, Engine API |
-| [`beth-net`](pkg/beth-net) | RLPx, `eth/68` and `eth/69`, node discovery, block serving, sync and fetching by hash |
+| [`beth-net`](pkg/beth-net) | RLPx, `eth/68` and `eth/69`, serving state over `snap/2`, node discovery, block serving, sync and fetching by hash |
 | [`beth-cli`](apps/beth-cli) | The `beth` program: HTTP, sockets, files, JWT |
 | [`execution-spec-tests`](tests/execution-spec-tests) | Runners for the official fixtures, and the official KZG vectors |
 | [`bench`](tests/bench) | Interpreter loops and whole blocks, in-process and against other nodes |
