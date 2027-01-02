@@ -29,5 +29,7 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood check
       - run: blood lint
+      # Neither check nor test notices a test file that only builds beside other tests.
+      - run: blood build beth.cli.main -o "$RUNNER_TEMP/beth"
       # The proof tests can pass the default 30 s when every test runs at once.
       - run: blood test --timeout=120 --slowest 10
