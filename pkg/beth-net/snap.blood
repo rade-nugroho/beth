@@ -203,3 +203,180 @@ priv fn put_hashes(mut out: Vec<u8>, hashes: Vec<beth.primitives.B256>) {
     for h in hashes { beth.rlp.put_bytes(mut out, h.bytes) }
     beth.rlp.wrap_list(mut out, list)
 }
+
+// ---- asking for state ----
+
+/// 65 nodes lead to each end of a range. The rest is room for a peer that sends some twice.
+priv const MAX_PROOF: u64 = 256
+
+pub struct AccountRange { pub accounts: Vec<(beth.primitives.B256, beth.trie.Account)>, pub more: bool }
+
+/// Slots of one account, as leaves of its storage trie.
+pub struct SlotRange { pub slots: Vec<beth.trie.Leaf>, pub more: bool }
+
+/// Sends request `kind`, counted from `snap`'s first. The reply has the next number.
+priv fn ask_snap(mut p: Peer, kind: u64, query: Vec<u8>) -> Vec<Vec<u8>> needs { Wire, beth.db.Store } fails { Error } {
+    let .Some(first) = p.snap else { fail .Incompatible }
+    exchange(mut p, first + kind, first + kind + 1, query)?
+}
+
+/// All accounts from `from` to the last one returned. `None` when the peer does not have this state.
+/// `more` is about what lies at or below `limit`: when false there is nothing else up to there, also when no account came back.
+/// When true, go on after the last account; there may turn out to be none before `limit`.
+pub fn Peer.accounts(mut p: Peer, root: beth.primitives.B256, from: beth.primitives.B256, limit: beth.primitives.B256, max_bytes: u64) -> Option<AccountRange>
+    needs { Wire, beth.db.Store } fails { Error }
+{
+    read_accounts(ask_snap(mut p, GET_ACCOUNTS, account_query(root, from, limit, max_bytes))?, root, from, limit)?
+}
+
+/// Slots of accounts given by hash and storage root, none of them empty. The first starts at `from`, the others at zero.
+/// Answers for the first few accounts only, at least one, and the last of these perhaps in part: then its `more` is true.
+/// A range without slots means that the first account has none from `from` on. `None` when the peer does not have this state.
+pub fn Peer.slots(mut p: Peer, root: beth.primitives.B256, accounts: Vec<(beth.primitives.B256, beth.primitives.B256)>, from: beth.primitives.B256, max_bytes: u64) -> Option<Vec<SlotRange>>
+    needs { Wire, beth.db.Store } fails { Error } requires !accounts.is_empty()
+{
+    read_slots(ask_snap(mut p, GET_SLOTS, slot_query(root, accounts.map({ a => a.0 }), from, max_bytes))?, accounts, from)?
+}
+
+/// The codes the peer has, each with the hash it was asked by and in the order asked. One that is missing was left out
+/// for its size or is not there, and the peer does not say which. None at all: this peer has none of them.
+pub fn Peer.codes(mut p: Peer, hashes: Vec<beth.primitives.B256>, max_bytes: u64) -> Vec<(beth.primitives.B256, Vec<u8>)> needs { Wire, beth.db.Store } fails { Error } {
+    read_codes(ask_snap(mut p, GET_CODES, hash_list_query(hashes, max_bytes))?, hashes)?
+}
+
+/// Access lists of blocks given by hash and by the list hash in their header, in the order asked. `None` where the peer has
+/// none; fewer than asked when it stopped early. An empty answer says nothing about any block: ask another peer.
+pub fn Peer.access_lists(mut p: Peer, blocks: Vec<(beth.primitives.B256, beth.primitives.B256)>, max_bytes: u64) -> Vec<Option<Vec<u8>>> needs { Wire, beth.db.Store } fails { Error } {
+    read_access_lists(ask_snap(mut p, GET_ACCESS_LISTS, hash_list_query(blocks.map({ b => b.0 }), max_bytes))?, blocks)?
+}
+
+// ---- checking answers, as `exchange` returns them ----
+
+/// Refuses the list `part` if it has more than `most` items, before anything in it is copied or hashed.
+priv fn check_count(part: [u8], most: u64) fails { beth.rlp.Error } {
+    let top = beth.rlp.Reader.new(part)
+    let r = top.list()?
+    let n: u64 = 0
+    while !r.is_done() {
+        if n == most { fail .TooLarge }
+        let _ = r.raw()?
+        n += 1
+    }
+}
+
+/// The byte strings of the list `part`, which may have at most `most`.
+priv fn strings_up_to(part: [u8], most: u64) -> Vec<Vec<u8>> fails { beth.rlp.Error } {
+    check_count(part, most)?
+    let top = beth.rlp.Reader.new(part)
+    let r = top.list()?
+    let out: Vec<Vec<u8>> = []
+    while !r.is_done() { out.push(r.bytes()?.to_vec()) }
+    out
+}
+
+priv fn read_accounts(parts: Vec<Vec<u8>>, root: beth.primitives.B256, from: beth.primitives.B256, limit: beth.primitives.B256) -> Option<AccountRange> fails { Error } {
+    if parts.len() != 2 { fail .Malformed }
+    let accounts: Vec<(beth.primitives.B256, beth.trie.Account)> = []
+    let leaves: Vec<beth.trie.Leaf> = []
+    let more = false
+    try {
+        let top = beth.rlp.Reader.new(parts[0])
+        let list = top.list()?
+        while !list.is_done() {
+            let r = list.list()?
+            let key = r.b256()?
+            let a = read_slim(mut r)?
+            r.finish()?
+            accounts.push((key, a))
+            leaves.push(beth.trie.Leaf { key, value: a.encode() })
+        }
+        let proof = strings_up_to(parts[1], MAX_PROOF)?
+        if leaves.is_empty() && proof.is_empty() { return .None }
+        more = beth.trie.check_range(root, from, leaves, proof)?
+    } catch { _ => fail .Malformed }
+    // The keys ascend now. A peer ends with the first at or above the limit, so only the last may lie past it.
+    let n = accounts.len()
+    if n > 1 && accounts[n - 2].0 > limit { fail .Malformed }
+    if n > 0 && accounts[n - 1].0 >= limit {
+        more = false
+        if accounts[n - 1].0 > limit { accounts.truncate(n - 1) }
+    }
+    .Some(AccountRange { accounts, more })
+}
+
+/// Every range but the last is a whole storage, and so is the last when there is no proof. With `from` above zero the
+/// first range is the last too, and is left out when it has no slots.
+priv fn read_slots(parts: Vec<Vec<u8>>, accounts: Vec<(beth.primitives.B256, beth.primitives.B256)>, from: beth.primitives.B256) -> Option<Vec<SlotRange>> fails { Error } requires !accounts.is_empty() {
+    if parts.len() != 2 { fail .Malformed }
+    let out: Vec<SlotRange> = []
+    try {
+        check_count(parts[0], accounts.len())?
+        let proof = strings_up_to(parts[1], MAX_PROOF)?
+        let top = beth.rlp.Reader.new(parts[0])
+        let ranges = top.list()?
+        if ranges.is_done() {
+            if proof.is_empty() { return .None }
+            return .Some([SlotRange { slots: [], more: beth.trie.check_range(accounts[0].1, from, [], proof)? }])
+        }
+        while !ranges.is_done() {
+            let slots = read_leaves(mut ranges)?
+            let last = ranges.is_done()
+            if !from.is_zero() && (!last || proof.is_empty()) { fail Error.Malformed }
+            let root = accounts[out.len()].1
+            let more = if last { beth.trie.check_range(root, from, slots, proof)? } else { beth.trie.check_range(root, from, slots, [])? }
+            out.push(SlotRange { slots, more })
+        }
+    } catch { _ => fail .Malformed }
+    .Some(out)
+}
+
+/// The slots of the next account. Each value is a number above zero, since zero removes a slot.
+priv fn read_leaves(mut ranges: beth.rlp.Reader) -> Vec<beth.trie.Leaf> fails { beth.rlp.Error } {
+    let out: Vec<beth.trie.Leaf> = []
+    let list = ranges.list()?
+    while !list.is_done() {
+        let r = list.list()?
+        let key = r.b256()?
+        let value = r.bytes()?
+        r.finish()?
+        let number = beth.rlp.Reader.new(value)
+        if number.u256()?.is_zero() { fail .NonCanonical }
+        number.finish()?
+        out.push(beth.trie.Leaf { key, value: value.to_vec() })
+    }
+    out
+}
+
+priv fn read_codes(parts: Vec<Vec<u8>>, hashes: Vec<beth.primitives.B256>) -> Vec<(beth.primitives.B256, Vec<u8>)> fails { Error } {
+    if parts.len() != 1 { fail .Malformed }
+    let out: Vec<(beth.primitives.B256, Vec<u8>)> = []
+    let at = 0
+    for code in move strings_up_to(parts[0], hashes.len()) catch { e => fail from_rlp(e) } {
+        let hash = beth.primitives.keccak(code)
+        while at < hashes.len() && hashes[at] != hash { at += 1 }
+        if at == hashes.len() { fail .Malformed }
+        at += 1
+        out.push((hash, code))
+    }
+    out
+}
+
+priv fn read_access_lists(parts: Vec<Vec<u8>>, blocks: Vec<(beth.primitives.B256, beth.primitives.B256)>) -> Vec<Option<Vec<u8>>> fails { Error } {
+    if parts.len() != 1 { fail .Malformed }
+    let out: Vec<Option<Vec<u8>>> = []
+    try {
+        check_count(parts[0], blocks.len())?
+        let top = beth.rlp.Reader.new(parts[0])
+        let lists = top.list()?
+        while !lists.is_done() {
+            let list = lists.raw()?
+            if std.slice.eq(list, [0x80]) {
+                out.push(.None)
+                continue
+            }
+            if beth.primitives.keccak(list) != blocks[out.len()].1 || !beth.rlp.is_access_list(list) { fail Error.Malformed }
+            out.push(.Some(list.to_vec()))
+        }
+    } catch { _ => fail .Malformed }
+    out
+}

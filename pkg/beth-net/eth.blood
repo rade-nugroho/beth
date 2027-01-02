@@ -458,7 +458,7 @@ priv fn put_receipts(mut out: Vec<u8>, rs: Vec<beth.primitives.Receipt>, version
 // ---- asking for blocks ----
 
 /// Sends a request and returns what follows the id in the reply that carries it, item by item, up to the first
-/// that is not valid RLP. What the peer asks meanwhile is answered.
+/// that is not valid RLP and never more than four. What the peer asks meanwhile is answered.
 priv fn exchange(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>) -> Vec<Vec<u8>> needs { Wire, beth.db.Store } fails { Error } {
     let id = p.next_request
     p.next_request += 1
@@ -473,22 +473,27 @@ priv fn exchange(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>) -> Vec<Vec<
             answer(mut p, got, body)?
             continue
         }
-        let out: Vec<Vec<u8>> = []
-        let matches = false
-        try {
-            let top = beth.rlp.Reader.new(body)
-            let r = top.list()?
-            matches = r.u64()? == id
-            while matches && !r.is_done() {
-                out.push((r.raw() catch {
-                    beth.rlp.Error.Truncated | beth.rlp.Error.NonCanonical => break
-                    e => fail e
-                }).to_vec())
-            }
-        } catch { e => fail from_rlp(e) }
-        if matches { return out }
+        if read_reply(body, id)? is .Some(parts) { return parts }
     }
     fail .Closed
+}
+
+/// The items after the id in a reply to request `id`, as `exchange` returns them. `None` for a reply to another request.
+priv fn read_reply(body: [u8], id: u64) -> Option<Vec<Vec<u8>>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    try {
+        let top = beth.rlp.Reader.new(body)
+        let r = top.list()?
+        if r.u64()? != id { return .None }
+        // No reply has more than two items. A third must still be seen to be refused.
+        while !r.is_done() && out.len() < 4 {
+            out.push((r.raw() catch {
+                beth.rlp.Error.Truncated | beth.rlp.Error.NonCanonical => break
+                e => fail e
+            }).to_vec())
+        }
+    } catch { e => fail from_rlp(e) }
+    .Some(out)
 }
 
 /// Sends an `eth` request and returns the items of the list in its reply. Anything after the list is ignored.
