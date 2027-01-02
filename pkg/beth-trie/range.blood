@@ -1,0 +1,141 @@
+namespace beth.trie
+
+/// The leaves are not exactly what the trie holds there, or the proof does not show that they are.
+@derive(Copy)
+pub struct BadRange {}
+
+/// A claim about the keys from `from` to `end`, and the proof nodes by hash.
+priv struct Claim { from: beth.primitives.B256, end: beth.primitives.B256, nodes: std.BTreeMap<beth.primitives.B256, [u8]> }
+
+/// A node as the proof shows it. Children are what the node holds for them: RLP of a hash, a short node itself, or `0x80`.
+priv enum Shown {
+    Leaf { path: Vec<u8>, value: Vec<u8> }
+    Extension { path: Vec<u8>, child: Vec<u8> }
+    Branch { kids: Vec<Vec<u8>> }
+}
+
+/// Checks that `leaves` are all a trie with this root holds from `from` to the last of them, or from `from` to its end when there are none.
+/// `proof` has the nodes on the way to both, in any order. Without a proof the leaves must be the whole trie.
+/// Returns whether the trie holds more after them.
+pub fn check_range(root: beth.primitives.B256, from: beth.primitives.B256, leaves: Vec<Leaf>, proof: Vec<Vec<u8>>) -> bool fails { BadRange } {
+    for i in 0..leaves.len() {
+        if leaves[i].value.is_empty() || leaves[i].key < from { fail BadRange {} }
+        if i > 0 && leaves[i].key <= leaves[i - 1].key { fail BadRange {} }
+    }
+    let end = if leaves.is_empty() { bound([], 15) } else { leaves[leaves.len() - 1].key }
+    // The root is a hash even when its node is short, so the whole trie is compared here and not in `check_part`.
+    if proof.is_empty() || from.is_zero() && end == bound([], 15) {
+        let unused: Vec<Encoded> = []
+        if build(.None, [], leaves, mut unused).root(.None, mut unused) != root { fail BadRange {} }
+        return false
+    }
+    let nodes: std.BTreeMap<beth.primitives.B256, [u8]> = std.BTreeMap.new()
+    for n in proof { nodes.insert(beth.primitives.keccak(n), n.view_of()) }
+    let top: Vec<u8> = []
+    beth.rlp.put_bytes(mut top, root.bytes[0..if root == EMPTY_ROOT { 0 } else { 32 }])
+    let place: Vec<u8> = []
+    check_part(Claim { from, end, nodes }, mut place, top, leaves, 0, leaves.len())?
+}
+
+/// The lowest key below the nibbles `place` when `fill` is 0, the highest when it is 15.
+priv fn bound(place: [u8], fill: u8) -> beth.primitives.B256 {
+    let out: [u8; 32] = [fill << 4 | fill; 32]
+    for i in 0..place.len() {
+        out[i / 2] = if i % 2 == 0 { place[i] << 4 | fill } else { out[i / 2] & 0xf0 | place[i] }
+    }
+    beth.primitives.B256 { bytes: out }
+}
+
+/// Checks the part of the trie below `place`, which its parent refers to as `ref`, against the leaves `a..b`, all those that start with `place`.
+/// Returns whether it holds more after the end. `place` comes back as it was. Only the two edges of the claim are
+/// followed, and no edge is left once `place` is a whole key.
+priv fn check_part(c: Claim, mut place: Vec<u8>, ref: [u8], leaves: Vec<Leaf>, a: u64, b: u64) -> bool fails { BadRange } {
+    let low = bound(place, 0)
+    let high = bound(place, 15)
+    if high < c.from { return false }
+    let empty = std.slice.eq(ref, [0x80])
+    if low > c.end { return !empty }
+    if low >= c.from && high <= c.end {
+        let unused: Vec<Encoded> = []
+        let made = build_range(.None, mut place, leaves, a, b, mut unused).seal(.None, place, mut unused)
+        if !std.slice.eq(made, ref) { fail BadRange {} }
+        return false
+    }
+    if empty {
+        if a != b { fail BadRange {} }
+        return false
+    }
+    let at = place.len()
+    match show_node(c, ref) catch { _ => fail BadRange {} } {
+        .Leaf { path, value } => {
+            if at + path.len() != 64 { fail BadRange {} }
+            place.push_bytes(path)
+            let key = bound(place, 0)
+            place.truncate(at)
+            if key < c.from {
+                if a != b { fail BadRange {} }
+                return false
+            }
+            // A key after the end fails here too: on an edge that holds the end there are leaves, and none has this key.
+            if b - a != 1 || leaves[a].key != key || leaves[a].value != value { fail BadRange {} }
+            false
+        }
+        .Extension { path, child } => {
+            if path.is_empty() || at + path.len() > 64 { fail BadRange {} }
+            place.push_bytes(path)
+            // Keys ascend, so the first and the last speak for all.
+            if a != b && (leaves[a].key < bound(place, 0) || leaves[b - 1].key > bound(place, 15)) { fail BadRange {} }
+            let more = check_part(c, mut place, child, leaves, a, b)?
+            place.truncate(at)
+            more
+        }
+        .Branch { kids } => {
+            let more = false
+            let start = a
+            for i in 0..16 {
+                let stop = start
+                while stop < b && nibble(leaves[stop].key, at) == i.to_u8() { stop += 1 }
+                place.push(i.to_u8())
+                if check_part(c, mut place, kids[i], leaves, start, stop)? { more = true }
+                place.truncate(at)
+                start = stop
+            }
+            more
+        }
+    }
+}
+
+/// Reads the node behind `ref`: `ref` itself when it is a list, or the proof node with that hash.
+priv fn show_node(c: Claim, ref: [u8]) -> Shown fails { beth.rlp.Error } {
+    let rlp = ref
+    let r = beth.rlp.Reader.new(ref)
+    if !r.is_list()? {
+        let .Some(n) = c.nodes.get_view(r.b256()?) else { fail .WrongLength }
+        rlp = n
+    }
+    let outer = beth.rlp.Reader.new(rlp)
+    let items = outer.list()?
+    outer.finish()?
+    let raw: Vec<Vec<u8>> = []
+    while !items.is_done() {
+        // No node has more items, so a long list costs no memory.
+        if raw.len() == 17 { fail .WrongLength }
+        raw.push(items.raw()?.to_vec())
+    }
+    if raw.len() == 17 {
+        // Every key has 32 bytes, so none ends at a branch.
+        if !std.slice.eq(raw[16], [0x80]) { fail .WrongLength }
+        return .Branch { kids: raw }
+    }
+    if raw.len() != 2 { fail .WrongLength }
+    let first = beth.rlp.Reader.new(raw[0])
+    let packed = first.bytes()?
+    // The high nibble is 2 for a leaf plus 1 for an odd path, whose first nibble is then the low one.
+    if packed.is_empty() || packed[0] >= 0x40 { fail .NonCanonical }
+    let odd = packed[0] & 0x10 != 0
+    if !odd && packed[0] & 15 != 0 { fail .NonCanonical }
+    let path = to_nibbles(packed)[if odd { 1 } else { 2 }..].to_vec()
+    if packed[0] & 0x20 == 0 { return .Extension { path, child: raw[1].clone() } }
+    let second = beth.rlp.Reader.new(raw[1])
+    .Leaf { path, value: second.bytes()?.to_vec() }
+}

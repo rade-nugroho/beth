@@ -1,0 +1,305 @@
+namespace beth.trie
+
+/// A committed trie with these leaves and its root.
+priv fn filled(leaves: Vec<Leaf>) -> (Trie, beth.primitives.B256) needs { beth.db.Store } fails { beth.db.Error } {
+    let t = Trie.empty()
+    for l in leaves { t.insert(l.key.bytes, l.value)? }
+    let root = t.commit()?
+    (t, root)
+}
+
+/// The proof a server sends: the nodes towards `from` and towards the last leaf, each once.
+priv fn edges(mut t: Trie, from: beth.primitives.B256, leaves: Vec<Leaf>) -> Vec<Vec<u8>> needs { beth.db.Store } fails { beth.db.Error } {
+    let out = t.prove(from.bytes)?
+    if !leaves.is_empty() {
+        for n in t.prove(leaves[leaves.len() - 1].key.bytes)? { if !out.contains(n) { out.push(n.clone()) } }
+    }
+    out
+}
+
+/// `k` plus or minus one.
+priv fn next_to(k: beth.primitives.B256, up: bool) -> beth.primitives.B256 {
+    let n = k.to_word()
+    beth.primitives.B256.from_word(if up { n.wrapping_add(uint.U256.ONE) } else { n.wrapping_sub(uint.U256.ONE) })
+}
+
+/// What `check_range` says about more leaves, or `None` when it refuses.
+priv fn checked(root: beth.primitives.B256, from: beth.primitives.B256, leaves: Vec<Leaf>, proof: Vec<Vec<u8>>) -> Option<bool> {
+    match try { check_range(root, from, leaves, proof)? } {
+        .Ok(more) => .Some(more)
+        .Err(_) => .None
+    }
+}
+
+test "every honest range is accepted, and says whether more follows" {
+    let sets = awkward()
+    for n in [1u64, 2, 17, 300] { for size in [1u64, 33, 100] { sets.push(sorted_leaves(n, size)) } }
+    let zero = beth.primitives.B256.ZERO
+    for all in sets {
+        provide { beth.db.Store.Memory } {
+            let (t, root) = filled(all)?
+            let n = all.len()
+            for p in 0..40 {
+                let i = p * 7 % n
+                let j = i + p * 13 % (n - i)
+                let own = all.slice(i, j + 1)
+                let starts = [all[i].key, if i == 0 { zero } else { next_to(all[i - 1].key, true) }]
+                for from in starts { assert checked(root, from, own, edges(mut t, from, own)?) == .Some(j + 1 < n) }
+                if all[i].key == zero { continue }
+                let before = next_to(all[i].key, false)
+                assert checked(root, before, own, edges(mut t, before, own)?) == .Some(j + 1 < n)
+            }
+            assert checked(root, zero, all, edges(mut t, zero, all)?) == .Some(false)
+            assert checked(root, zero, all, []) == .Some(false)
+            if all[n - 1].key.to_word() == uint.U256.MAX { continue }
+            let after = next_to(all[n - 1].key, true)
+            assert checked(root, after, [], edges(mut t, after, [])?) == .Some(false)
+        }
+    }
+    for from in [zero, next_to(zero, true)] {
+        for proof in [Vec<Vec<u8>>.new(), [b"junk".to_vec()]] { assert checked(EMPTY_ROOT, from, [], proof) == .Some(false) }
+    }
+}
+
+test "every changed range is refused" {
+    let all = sorted_leaves(300, 33)
+    provide { beth.db.Store.Memory, std.tasks.PoolTasks } {
+        let (t, root) = filled(all)?
+        for p in 0..40 {
+            let i = 1 + p * 7
+            let j = i + p % 12
+            let own = all.slice(i, j + 1)
+            let from = next_to(all[i - 1].key, true)
+            let proof = edges(mut t, from, own)?
+            assert checked(root, from, own, proof) == .Some(true)
+            for k in 0..own.len() {
+                let missing = own.clone()
+                let _ = missing.remove(k)?
+                assert checked(root, from, missing, proof) is .None
+                for up in [false, true] {
+                    let added = own.clone()
+                    added.insert(if up { k + 1 } else { k }, Leaf { key: next_to(own[k].key, up), value: own[k].value.clone() })?
+                    assert checked(root, from, added, proof) is .None
+                    let moved = own.clone()
+                    moved[k].key = next_to(own[k].key, up)
+                    assert checked(root, from, moved, proof) is .None
+                }
+                let other = own.clone()
+                other[k].value[32] ^= 1
+                assert checked(root, from, other, proof) is .None
+                let repeated = own.clone()
+                repeated.insert(k, own[k].clone())?
+                assert checked(root, from, repeated, proof) is .None
+                let blank = own.clone()
+                blank[k].value = []
+                assert checked(root, from, blank, proof) is .None
+                if k == 0 { continue }
+                let swapped = own.clone()
+                swapped.swap(k - 1, k)
+                assert checked(root, from, swapped, proof) is .None
+            }
+            assert checked(root, next_to(own[0].key, true), own, proof) is .None
+            // A key where the proof shows a leaf that lies before `from`.
+            let first = own.clone()
+            first.insert(0, Leaf { key: from, value: own[0].value.clone() })?
+            assert checked(root, from, first, proof) is .None
+            for k in 0..proof.len() {
+                let fewer = proof.clone()
+                let _ = fewer.remove(k)?
+                assert checked(root, from, own, fewer) is .None
+            }
+            let caught = std.tasks.par_map_dynamic(Vec.from_fn(proof.len()) { k => k }, 1) { k =>
+                let bad = proof.clone()
+                let refused: u64 = 0
+                for b in 0..proof[k].len() {
+                    bad[k][b] ^= 1
+                    if checked(root, from, own, bad) is .None { refused += 1 }
+                    bad[k][b] ^= 1
+                }
+                refused
+            }
+            assert caught == proof.map({ n => n.len() })
+            assert checked(root, from, own, []) is .None
+            assert checked(beth.primitives.keccak(b"other"), from, own, proof) is .None
+            assert checked(EMPTY_ROOT, from, own, proof) is .None
+        }
+    }
+}
+
+// `build` trusts its input, so a root made from bad leaves must not make them good.
+test "leaves `build` cannot take are refused even when they give the root" {
+    let blank = sorted_leaves(5, 40)
+    blank[2].value = []
+    let swapped = sorted_leaves(5, 40)
+    swapped.swap(1, 2)
+    for bad in [blank, swapped] {
+        let unused: Vec<Encoded> = []
+        let root = build(.None, [], bad, mut unused).root(.None, mut unused)
+        assert checked(root, beth.primitives.B256.ZERO, bad, []) is .None
+    }
+    let good = sorted_leaves(5, 40)
+    let unused: Vec<Encoded> = []
+    let root = build(.None, [], good, mut unused).root(.None, mut unused)
+    assert checked(root, beth.primitives.B256.ZERO, good, []) == .Some(false)
+    assert checked(root, next_to(good[0].key, true), good, []) is .None
+    good.insert(3, good[3].clone())?
+    assert checked(root, beth.primitives.B256.ZERO, good, []) is .None
+}
+
+test "proof nodes the check does not need are ignored" {
+    let all = sorted_leaves(300, 33)
+    let zero = beth.primitives.B256.ZERO
+    provide { beth.db.Store.Memory } {
+        let (t, root) = filled(all)?
+        for j in [0u64, 1, 40, 298, 299] {
+            let own = all.slice(0, j + 1)
+            let proof = edges(mut t, zero, own)?
+            assert checked(root, zero, own, proof) == .Some(j < 299)
+            proof.push(b"junk".to_vec())
+            assert checked(root, zero, own, proof) == .Some(j < 299)
+            let needed = t.prove(own[j].key.bytes)?
+            for k in 0..proof.len() {
+                if needed.contains(proof[k]) { continue }
+                let bad = proof.clone()
+                bad[k][0] ^= 1
+                assert checked(root, zero, own, bad) == .Some(j < 299)
+            }
+        }
+    }
+}
+
+test "no leaves with a proof means nothing is left, and nothing else" {
+    let sets = awkward()
+    for n in [1u64, 2, 17, 300] { sets.push(sorted_leaves(n, 33)) }
+    for all in sets {
+        provide { beth.db.Store.Memory } {
+            let (t, root) = filled(all)?
+            for i in 0..all.len() {
+                let from = if i == 0 { beth.primitives.B256.ZERO } else { next_to(all[i - 1].key, true) }
+                for start in [from, all[i].key] { assert checked(root, start, [], edges(mut t, start, [])?) is .None }
+            }
+        }
+    }
+}
+
+/// What a range claims about `all`: whether more follows, or `None` when it is false.
+priv fn truth(all: Vec<Leaf>, from: beth.primitives.B256, leaves: Vec<Leaf>) -> Option<bool> {
+    let n = leaves.len()
+    let held = all.filter({ l => l.key >= from && (n == 0 || l.key <= leaves[n - 1].key) })
+    if held.len() != n { return .None }
+    for i in 0..n { if held[i].key != leaves[i].key { return .None } }
+    .Some(n > 0 && all[all.len() - 1].key > leaves[n - 1].key)
+}
+
+test "with every node at hand a range is accepted exactly when it is true" {
+    let sets = awkward().filter({ s => s.len() < 4 })
+    for size in [1u64, 40] { sets.push(sorted_leaves(6, size)) }
+    for all in sets {
+        let nodes: Vec<Encoded> = []
+        let root = build(.None, [], all, mut nodes).root(.None, mut nodes)
+        let proof = nodes.map({ n => n.rlp.clone() })
+        let starts: Vec<beth.primitives.B256> = [beth.primitives.B256.ZERO, beth.primitives.B256.from_word(uint.U256.MAX)]
+        for l in all { for from in [next_to(l.key, false), l.key, next_to(l.key, true)] { starts.push(from) } }
+        for chosen in 0..1u64 << all.len() {
+            let own: Vec<Leaf> = []
+            for i in 0..all.len() { if chosen >> i & 1 == 1 { own.push(all[i].clone()) } }
+            for from in starts { assert checked(root, from, own, proof) == truth(all, from, own) }
+        }
+    }
+}
+
+/// RLP of a list of items that are RLP already.
+priv fn listed(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in items { out.push_bytes(i) }
+    beth.rlp.wrap_list(mut out, 0)
+    out
+}
+
+priv fn quoted(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    beth.rlp.put_bytes(mut out, b)
+    out
+}
+
+/// A node with a path of `n` zeros above `below`.
+priv fn zeros(n: u64, leaf: bool, below: [u8]) -> Vec<u8> {
+    let path: Vec<u8> = []
+    put_compact(mut path, Vec.filled(n, 0u8), leaf)
+    listed([path, below.to_vec()])
+}
+
+/// Checks that nothing lies above key zero in a trie whose root node is `node`.
+priv fn opened(node: Vec<u8>) -> Option<bool> {
+    checked(beth.primitives.keccak(node), next_to(beth.primitives.B256.ZERO, true), [], [node.clone()])
+}
+
+test "nodes that are not trie nodes are refused" {
+    assert opened(zeros(64, true, b"v")) == .Some(false)
+    let bad: Vec<Vec<u8>> = [
+        [], [0xc0], [0xf8], b"junk".to_vec()
+        zeros(63, true, b"v"), zeros(65, true, b"v"), zeros(64, true, [0xc0])
+        zeros(0, false, quoted([7; 32])), zeros(65, false, quoted([7; 32]))
+        zeros(1, false, quoted([7; 32])), zeros(1, false, quoted([7; 31]))
+        listed([[0x80], b"v".to_vec()]), listed([[0xc0], b"v".to_vec()])
+    ]
+    for n in [1u64, 3, 16, 18] { bad.push(listed(Vec.filled(n, b"\x80".to_vec()))) }
+    let trailing = zeros(64, true, b"v")
+    trailing.push(0x80)
+    bad.push(trailing)
+    let path = Vec.filled(33, 0u8)
+    for flag in 1..256 {
+        // 0x20 begins the good path above.
+        if flag == 0x20 { continue }
+        path[0] = flag.to_u8()
+        bad.push(listed([quoted(path), b"v".to_vec()]))
+    }
+    let branch: Vec<Vec<u8>> = Vec.filled(17, b"\x80".to_vec())
+    assert opened(listed(branch)) == .Some(false)
+    branch[16] = b"v".to_vec()
+    bad.push(listed(branch))
+    for node in bad { assert opened(node) is .None }
+
+    // An extension without a path would let a proof lead nowhere for as long as it likes.
+    let start = next_to(beth.primitives.B256.ZERO, true)
+    for n in [0u64, 1] {
+        let below = zeros(64 - n, true, b"v")
+        let top = zeros(n, false, quoted(beth.primitives.keccak(below).bytes))
+        assert checked(beth.primitives.keccak(top), start, [], [top, below]) == if n == 0 { .None } else { .Some(false) }
+    }
+}
+
+test "leaves beside the path of an extension are refused" {
+    let all = forty({ _ => 0xab })
+    let nodes: Vec<Encoded> = []
+    let root = build(.None, [], all, mut nodes).root(.None, mut nodes)
+    let proof = nodes.map({ n => n.rlp.clone() })
+    let start = next_to(beth.primitives.B256.ZERO, true)
+    assert checked(root, start, all, proof) == .Some(false)
+    let early = all.clone()
+    early[0].key.bytes[0] = 1
+    let late = all.clone()
+    late[39].key.bytes[0] = 0xff
+    for bad in [early, late] { assert checked(root, start, bad, proof) is .None }
+}
+
+// A trap would stop the whole node. A changed root node makes another trie, so here only returning counts.
+test "no byte of a root node can trap" {
+    let sets = awkward()
+    sets.push(sorted_leaves(17, 1))
+    for all in sets {
+        let nodes: Vec<Encoded> = []
+        let _ = build(.None, [], all, mut nodes).root(.None, mut nodes)
+        let proof = nodes.map({ n => n.rlp.clone() })
+        let top = proof.len() - 1
+        for i in 0..proof[top].len() {
+            let bad = proof.clone()
+            for v in [0u8, 0x11, 0x20, 0x7f, 0x80, 0xa0, 0xb8, 0xc0, 0xf8, 0xff] {
+                bad[top][i] = v
+                let root = beth.primitives.keccak(bad[top])
+                let _ = checked(root, all[0].key, all, bad)
+                let _ = checked(root, next_to(all[0].key, true), [], bad)
+            }
+        }
+    }
+}
