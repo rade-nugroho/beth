@@ -7,6 +7,10 @@ pub service Wire {
     /// Exactly `n` bytes; fails when the peer closes or stops answering first.
     fn read(n: u64) -> Vec<u8> fails { Error };
     fn write(bytes: [u8]) fails { Error };
+    /// Waits for this session's turn to compute a costly answer. False when none came soon enough.
+    fn take_turn() -> bool;
+    /// Gives back a turn that `take_turn` granted.
+    fn end_turn();
 }
 
 /// What this node tells peers about itself.
@@ -319,7 +323,7 @@ pub fn Peer.ping(mut p: Peer) needs { Wire } fails { Error } { send(mut p.sessio
 
 priv fn answer(mut p: Peer, kind: u64, body: [u8]) needs { Wire, beth.db.Store } fails { Error } {
     if p.snap is .Some(first) && kind >= first && kind <= first + ACCESS_LISTS {
-        if answer_snap(kind - first, body)? is .Some((id, reply)) { send(mut p.session, first + id, reply)? }
+        if answer_in_turn(kind - first, body)? is .Some((id, reply)) { send(mut p.session, first + id, reply)? }
         return
     }
     let reply = match kind {

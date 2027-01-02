@@ -41,7 +41,8 @@ test "no other capability passes for snap/2" {
 priv struct Pipe { bytes: Vec<u8> }
 
 /// The side that reads `inbound` and writes `outbound`. A read past what was written finds the other side gone.
-priv layer Pipes(inbound: view Shared<Mutex<Pipe>>, outbound: view Shared<Mutex<Pipe>>): Wire {
+/// Turns come at once or never, as `granted` says, and `out` counts those not given back. None may be out during a write.
+priv layer Pipes(inbound: view Shared<Mutex<Pipe>>, outbound: view Shared<Mutex<Pipe>>, granted: bool, out: view Shared<Atomic<u64>>): Wire {
     fn read(n: u64) -> Vec<u8> fails { Error } {
         Shared.with_mutex(inbound) { mut p =>
             if p.bytes.len() < n { fail Error.Closed }
@@ -50,8 +51,18 @@ priv layer Pipes(inbound: view Shared<Mutex<Pipe>>, outbound: view Shared<Mutex<
             out
         }
     }
-    fn write(bytes: [u8]) fails { Error } { Shared.with_mutex(outbound) { mut p => p.bytes.push_bytes(bytes) } }
+    fn write(bytes: [u8]) fails { Error } {
+        assert turns_out(out) == 0
+        Shared.with_mutex(outbound) { mut p => p.bytes.push_bytes(bytes) }
+    }
+    fn take_turn() -> bool {
+        if granted { let _ = Shared.with(out) { n => n.fetch_add(1, .SeqCst) } }
+        granted
+    }
+    fn end_turn() { let _ = Shared.with(out) { n => n.fetch_sub(1, .SeqCst) } }
 }
+
+priv fn turns_out(out: view Shared<Atomic<u64>>) -> u64 { Shared.with(out) { n => n.load(.SeqCst) } }
 
 /// Both ends of a fresh session, secret 5 calling secret 6, and the key of 6.
 priv fn shake_hands() -> (Session, Session, beth.crypto.PublicKey) fails { Error, beth.crypto.KeyError } {
@@ -80,7 +91,9 @@ test "an exchange passes over other ids, answers meanwhile and returns every ite
         defer Shared.release_mutex(move to_me)
         let to_them = Shared.new_mutex(Pipe { bytes: [] })
         defer Shared.release_mutex(move to_them)
-        provide { Pipes(to_them, to_me) } {
+        let out = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move out)
+        provide { Pipes(to_them, to_me, true, out) } {
             Wire.write(theirs.seal(HELLO, hello_with([("eth", 69), ("snap", 2)]))?)?
             send(mut theirs, STATUS, status(rules(), chain_tip()?, 69))?
             // Request 1: a reply to another request and a question come first.
@@ -99,7 +112,7 @@ test "an exchange passes over other ids, answers meanwhile and returns every ite
             // A late reply, a number past `snap`'s last, one `snap/2` no longer has, and `snap` to a side that does not speak it.
             for kind in [43u64, 44, 40, 34] { send(mut theirs, kind, ranges)? }
         }
-        provide { Pipes(to_me, to_them) } {
+        provide { Pipes(to_me, to_them, true, out) } {
             let p = introduce(Identity { secret: uint.U256.from_u64(5), client: "x", config: rules() }, mine, key)?
             assert p.has_snap() && p.snap == .Some(34)
             assert exchange(mut p, 34, 35, [0xc0])? == [b"\xc1\x01".to_vec(), b"\x02".to_vec(), b"\xc0".to_vec()]
@@ -113,7 +126,7 @@ test "an exchange passes over other ids, answers meanwhile and returns every ite
             p.snap = .None
             p.turn()?
         }
-        provide { Pipes(to_them, to_me) } {
+        provide { Pipes(to_them, to_me, true, out) } {
             let (kind, _) = receive_raw(mut theirs)?
             assert kind == HELLO && receive(mut theirs)?.0 == STATUS
             assert receive(mut theirs)? == (34, reply_of(1, [0xc0]))
@@ -135,20 +148,22 @@ priv fn meet_without_snap(version: u64) needs { std.tasks.Tasks } fails { Error,
         defer Shared.release_mutex(move to_me)
         let to_them = Shared.new_mutex(Pipe { bytes: [] })
         defer Shared.release_mutex(move to_them)
+        let out = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move out)
         let zero = beth.primitives.B256.ZERO
-        provide { Pipes(to_them, to_me) } {
+        provide { Pipes(to_them, to_me, true, out) } {
             Wire.write(theirs.seal(HELLO, hello_with([("eth", version)]))?)?
             send(mut theirs, STATUS, status(rules(), chain_tip()?, version))?
             send(mut theirs, snap_offset(version), reply_of(7, account_query(zero, zero, LAST_KEY, 1)))?
             send(mut theirs, GET_HEADERS, header_query(.Err(1), 1, 0, 0))?
         }
-        provide { Pipes(to_me, to_them) } {
+        provide { Pipes(to_me, to_them, true, out) } {
             let p = introduce(Identity { secret: uint.U256.from_u64(5), client: "x", config: rules() }, mine, key)?
             assert p.version == version && !p.has_snap()
             for _ in 0..2 { p.turn()? }
             assert (try { p.accounts(zero, zero, LAST_KEY, 1)? }) is .Err(.Incompatible)
         }
-        provide { Pipes(to_them, to_me) } {
+        provide { Pipes(to_them, to_me, true, out) } {
             assert receive_raw(mut theirs)?.0 == HELLO && receive(mut theirs)?.0 == STATUS
             let (kind, body) = receive(mut theirs)?
             assert kind == HEADERS && items_of(body)?.len() == 1
@@ -1022,13 +1037,15 @@ test "the four questions over a session, and none without snap/2" {
         defer Shared.release_mutex(move to_me)
         let to_them = Shared.new_mutex(Pipe { bytes: [] })
         defer Shared.release_mutex(move to_them)
-        provide { Pipes(to_them, to_me) } {
+        let out = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move out)
+        provide { Pipes(to_them, to_me, true, out) } {
             for i in 0..4 {
                 let .Some((kind, reply)) = answer_snap(questions[i].0, reply_of(i + 1, questions[i].1))? else { fail std.NotFound {} }
                 send(mut theirs, 33 + kind, reply)?
             }
         }
-        provide { Pipes(to_me, to_them) } {
+        provide { Pipes(to_me, to_them, true, out) } {
             let p = Peer { session: mine, version: 68, key, client: "x", head: zero, next_request: 1, snap: .Some(33) }
             let .Some(r) = p.accounts(root, zero, all[3].0, 9000)? else { fail std.NotFound {} }
             assert r.accounts == all.slice(0, 4) && !r.more
@@ -1042,9 +1059,98 @@ test "the four questions over a session, and none without snap/2" {
             assert (try { p.codes([code], 1)? }) is .Err(.Incompatible)
             assert (try { p.access_lists([(who(0), hash)], 1)? }) is .Err(.Incompatible)
         }
-        provide { Pipes(to_them, to_me) } {
+        provide { Pipes(to_them, to_me, true, out) } {
             for i in 0..4 { assert receive(mut theirs)? == (33 + questions[i].0, reply_of(i + 1, questions[i].1)) }
             assert (try { receive(mut theirs)? }) is .Err(.Closed)
         }
+    }
+}
+
+/// What one session replies to these messages in turn, or how it fails. No turn is out after any of them.
+priv fn replies(granted: bool, messages: Vec<(u64, Vec<u8>)>) -> Vec<Result<(u64, Vec<u8>), Error>> needs { beth.db.Store } fails { Error, beth.crypto.KeyError } {
+    let (mine, theirs, key) = shake_hands()?
+    let to_me = Shared.new_mutex(Pipe { bytes: [] })
+    defer Shared.release_mutex(move to_me)
+    let to_them = Shared.new_mutex(Pipe { bytes: [] })
+    defer Shared.release_mutex(move to_them)
+    let out = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move out)
+    let p = Peer { session: mine, version: 69, key, client: "x", head: beth.primitives.B256.ZERO, next_request: 1, snap: .Some(34) }
+    let got: Vec<Result<(u64, Vec<u8>), Error>> = []
+    for (kind, body) in messages {
+        provide { Pipes(to_them, to_me, granted, out) } { send(mut theirs, kind, body)? }
+        let ended = provide { Pipes(to_me, to_them, granted, out) } { try { p.turn()? } }
+        assert turns_out(out) == 0
+        match ended {
+            .Ok(_) => got.push(.Ok(provide { Pipes(to_them, to_me, granted, out) } { receive(mut theirs)? }))
+            .Err(e) => got.push(.Err(e))
+        }
+    }
+    got
+}
+
+/// What a node that has nothing says to the four questions, in version 69.
+priv fn nothing_to_say() -> Vec<Result<(u64, Vec<u8>), Error>> {
+    let two = reply_of(5, b"\xc0\xc0")
+    let one = reply_of(5, b"\xc0")
+    [.Ok((35, two.clone())), .Ok((37, two)), .Ok((39, one.clone())), .Ok((43, one))]
+}
+
+test "a state question without a turn gets an empty answer" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let zero = beth.primitives.B256.ZERO
+        let unknown = beth.primitives.keccak(b"unknown")
+        let messages = [
+            (34u64, reply_of(5, account_query(unknown, zero, LAST_KEY, 1))), (36, reply_of(5, slot_query(unknown, [who(0)], zero, 1)))
+            (38, reply_of(5, hash_list_query([unknown], 1))), (42, reply_of(5, hash_list_query([unknown], 1)))
+        ].to_vec()
+        for i in 0..4 {
+            let (kind, body) = messages[i].clone()
+            messages.push((kind, body.slice(0, body.len() - 1)))
+            messages.push((kind, reply_of(5, b"\xc0")))
+        }
+        let _ = make_chain(0)?
+        messages.push((GET_HEADERS, header_query(.Err(0), 1, 0, 0)))
+        messages.push(messages[0].clone())
+        // All in one session, which goes on after each.
+        let got = replies(false, messages)?
+        assert got.slice(0, 4) == nothing_to_say()
+        for i in 4..12 { assert got[i] == .Err(.Malformed) }
+        assert got[12] is .Ok((kind, body)) && kind == HEADERS && items_of(body)?.len() == 1
+        assert got[13] == got[0]
+    }
+}
+
+test "without a turn even what is stored is not told" {
+    provide { beth.db.Store.Memory } {
+        let zero = beth.primitives.B256.ZERO
+        let (root, _) = make_state()?
+        beth.db.Store.put(.AccessList, who(0).bytes, one_list().0)?
+        let questions = [
+            (34u64, reply_of(5, account_query(root, zero, LAST_KEY, 1))), (36, reply_of(5, slot_query(root, [who(0)], zero, 1)))
+            (38, reply_of(5, hash_list_query([beth.primitives.keccak(code_of(3))], 1))), (42, reply_of(5, hash_list_query([who(0)], 1)))
+        ].to_vec()
+        let empty = nothing_to_say()
+        assert replies(false, questions)? == empty
+        let full = replies(true, questions)?
+        for i in 0..4 { assert full[i] is .Ok(_) && full[i] != empty[i] }
+    }
+}
+
+test "a turn is given back whatever becomes of the answer" {
+    provide { beth.db.Store.Memory } {
+        let zero = beth.primitives.B256.ZERO
+        let (root, _) = make_state()?
+        let odd = beth.trie.Trie.empty()
+        odd.insert(who(0).bytes, b"no account")?
+        let damaged = odd.commit()?
+        let got = replies(true, [
+            (34, reply_of(5, account_query(root, zero, LAST_KEY, 1))), (34, reply_of(5, account_query(beth.primitives.keccak(b"unknown"), zero, LAST_KEY, 1)))
+            (34, b"\xc0"), (34, reply_of(5, account_query(damaged, zero, LAST_KEY, 1))), (34, reply_of(5, account_query(root, zero, LAST_KEY, 1)))
+        ])?
+        assert got[0] is .Ok((kind, body)) && kind == 35 && body.len() > 100
+        assert got[1] == .Ok((35, reply_of(5, b"\xc0\xc0")))
+        assert got[2] == .Err(.Malformed) && got[3] == .Err(.Store(.Corrupt(.Node)))
+        assert got[4] == got[0]
     }
 }

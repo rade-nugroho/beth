@@ -266,7 +266,9 @@ priv fn copy_from(mut c: beth.net.Copying, peer: Enode, id: beth.net.Identity, k
     let e = entropy()?
     let fd = open_socket(peer.addr)?
     defer std.sys.Net.close_quiet(move fd)
-    let p = provide { Tcp(fd, std.sys.Clock.now() + PATIENCE) } { beth.net.dial(id, peer.key, e)? }
+    let turns = Shared.new(std.sync.Semaphore.new(1))
+    defer Shared.release(move turns)
+    let p = provide { Tcp(fd, turns, std.sys.Clock.now() + PATIENCE) } { beth.net.dial(id, peer.key, e)? }
     say("connected to ${p.client} (eth/${p.version})")
     if trusting && c.job.target != p.head {
         // A peer behind this node must not take its head back.
@@ -276,7 +278,7 @@ priv fn copy_from(mut c: beth.net.Copying, peer: Enode, id: beth.net.Identity, k
     let said = std.sys.Clock.now()
     let before = c.imported
     loop {
-        let ended = provide { Tcp(fd, std.sys.Clock.now() + PATIENCE) } { c.step(mut p, id.config, key)? }
+        let ended = provide { Tcp(fd, turns, std.sys.Clock.now() + PATIENCE) } { c.step(mut p, id.config, key)? }
         if ended is .Some(how) { return how }
         losses = 0
         let now = std.sys.Clock.now()

@@ -30,7 +30,7 @@ priv fn grow(config: beth.primitives.ChainConfig, count: u64, step: u64) -> beth
 }
 
 /// Serves one connection from a chain of `count` blocks on `genesis`, and returns its head.
-priv fn serve_one(listener: view std.os.Fd, id: beth.net.Identity, genesis: str, count: u64) -> beth.primitives.B256
+priv fn serve_one(listener: view std.os.Fd, id: beth.net.Identity, genesis: str, count: u64, turns: view Shared<std.sync.Semaphore>) -> beth.primitives.B256
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Problem, beth.db.Error, std.sys.IoError }
 {
     provide { beth.db.Store.Memory } {
@@ -39,7 +39,7 @@ priv fn serve_one(listener: view std.os.Fd, id: beth.net.Identity, genesis: str,
         let head = grow(id.config, count, 12)?
         let fd = std.sys.Net.accept(listener)?
         defer { std.sys.Net.close(move fd) ?? () }
-        greet(id, fd)
+        greet(id, fd, turns)
         head
     }
 }
@@ -59,7 +59,9 @@ priv fn follow(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKey) 
     let e = entropy()?
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer { std.sys.Net.close(move fd) ?? () }
-    provide { beth.db.Store.Memory, Tcp(fd, std.u64.MAX) } {
+    let turns = Shared.new(std.sync.Semaphore.new(1))
+    defer Shared.release(move turns)
+    provide { beth.db.Store.Memory, Tcp(fd, turns, std.u64.MAX) } {
         let bytes = std.bytes.of_str(GENESIS)
         let _ = open_chain(bytes, parse_genesis(bytes)?, KEY)?
         let own = grow(id.config, 2, 13)?
@@ -80,7 +82,9 @@ test "one node copies another's chain over a real socket" {
         let port = std.sys.Net.local_port(listener)?
         let server = identity(11, g.config)
         let remote = beth.crypto.public_key(server.secret)?
-        let (theirs, ours) = all { serve_one(listener, server, GENESIS, 130)?, follow(port, identity(12, g.config), remote)? }
+        let turns = Shared.new(std.sync.Semaphore.new(1))
+        defer Shared.release(move turns)
+        let (theirs, ours) = all { serve_one(listener, server, GENESIS, 130, turns)?, follow(port, identity(12, g.config), remote)? }
         assert theirs == ours
     }
 }
@@ -119,7 +123,9 @@ priv fn ask_state(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKe
     let e = entropy()?
     let fd = open_socket(std.sys.SocketAddr.localhost(port))?
     defer std.sys.Net.close_quiet(move fd)
-    provide { beth.db.Store.Memory, Tcp(fd, std.sys.Clock.now() + 60 * SECOND) } {
+    let turns = Shared.new(std.sync.Semaphore.new(1))
+    defer Shared.release(move turns)
+    provide { beth.db.Store.Memory, Tcp(fd, turns, std.sys.Clock.now() + 60 * SECOND) } {
         let bytes = std.bytes.of_str(AMSTERDAM_GENESIS)
         let genesis = open_chain(bytes, parse_genesis(bytes)?, KEY)?
         let p = beth.net.dial(id, remote, e)?
@@ -176,8 +182,54 @@ test "one node reads another's state, code and access lists over a real socket" 
         let port = std.sys.Net.local_port(listener)?
         let server = identity(11, g.config)
         let remote = beth.crypto.public_key(server.secret)?
-        let (theirs, asked) = all { serve_one(listener, server, AMSTERDAM_GENESIS, 20)?, ask_state(port, identity(12, g.config), remote)? }
+        let turns = Shared.new(std.sync.Semaphore.new(1))
+        defer Shared.release(move turns)
+        let (theirs, asked) = all { serve_one(listener, server, AMSTERDAM_GENESIS, 20, turns)?, ask_state(port, identity(12, g.config), remote)? }
         assert theirs == asked
+    }
+}
+
+/// Asks for state while the peer's only turn is held by `turns`, then again once it is given back.
+priv fn ask_in_turn(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKey, turns: view Shared<std.sync.Semaphore>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem, beth.db.Error, beth.net.Error, std.sys.IoError }
+{
+    let e = entropy()?
+    let fd = open_socket(std.sys.SocketAddr.localhost(port))?
+    defer std.sys.Net.close_quiet(move fd)
+    let own = Shared.new(std.sync.Semaphore.new(1))
+    defer Shared.release(move own)
+    provide { beth.db.Store.Memory, Tcp(fd, own, std.sys.Clock.now() + 60 * SECOND) } {
+        let bytes = std.bytes.of_str(AMSTERDAM_GENESIS)
+        let _ = open_chain(bytes, parse_genesis(bytes)?, KEY)?
+        let p = beth.net.dial(id, remote, e)?
+        let d = beth.net.Download.to(p.head)
+        assert d.fetch(mut p)? is .Closer
+        let .Blocks(blocks) = d.fetch(mut p)? else { fail beth.db.Error.Missing(.Block) }
+        let root = blocks[blocks.len() - 1].header.state_root
+        let (zero, last) = (beth.primitives.B256.ZERO, beth.primitives.B256 { bytes: [0xff; 32] })
+        let asked = std.sys.Clock.now()
+        assert p.accounts(root, zero, last, 300)? is .None
+        let waited = std.sys.Clock.now() - asked
+        assert waited >= 2 * SECOND && waited < 4 * SECOND
+        let again = beth.net.Download.to(p.head)
+        assert again.fetch(mut p)? is .Closer
+        Shared.with(turns) { s => s.release(1) }
+        assert p.accounts(root, zero, last, 300)? is .Some(r) && !r.accounts.is_empty()
+    }
+}
+
+test "a peer waits for its turn to be told about state" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = parse_genesis(std.bytes.of_str(AMSTERDAM_GENESIS))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let server = identity(11, g.config)
+        let remote = beth.crypto.public_key(server.secret)?
+        let turns = Shared.new(std.sync.Semaphore.new(1))
+        defer Shared.release(move turns)
+        Shared.with(turns) { s => s.acquire(1) }
+        let _ = all { serve_one(listener, server, AMSTERDAM_GENESIS, 20, turns)?, ask_in_turn(port, identity(12, g.config), remote, turns)? }
     }
 }
 
@@ -218,7 +270,9 @@ priv fn host(listener: view std.os.Fd, id: beth.net.Identity, damaged: bool)
         }
         let fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move fd)
-        greet(id, fd)
+        let turns = Shared.new(std.sync.Semaphore.new(1))
+        defer Shared.release(move turns)
+        greet(id, fd, turns)
     }
 }
 
@@ -230,7 +284,9 @@ priv fn drain(mut d: beth.net.Download, id: beth.net.Identity, remote: beth.cryp
     let fd = open_socket(std.sys.SocketAddr.localhost(port))?
     defer std.sys.Net.close_quiet(move fd)
     let imported: u64 = 0
-    provide { Tcp(fd, std.sys.Clock.now() + 60 * SECOND) } {
+    let turns = Shared.new(std.sync.Semaphore.new(1))
+    defer Shared.release(move turns)
+    provide { Tcp(fd, turns, std.sys.Clock.now() + 60 * SECOND) } {
         let p = match move try { beth.net.dial(id, remote, e)? } {
             .Ok(p) => p
             .Err(why) => return .Err(why)
@@ -309,14 +365,16 @@ test "a silent or trickling peer runs out of time" {
         defer std.sys.Net.close_quiet(move here)
         std.sys.Net.set_nonblocking(here, true)?
         std.sys.Net.send(there, b"abc")?
+        let turns = Shared.new(std.sync.Semaphore.new(1))
+        defer Shared.release(move turns)
         let until = std.sys.Clock.now() + SECOND / 5
-        provide { Tcp(here, until) } {
+        provide { Tcp(here, turns, until) } {
             assert beth.net.Wire.read(2)? == b"ab"
             assert (try { beth.net.Wire.read(2)? }) is .Err(.Closed) && std.sys.Clock.now() >= until
         }
         // Nor may a peer that never reads hold a sender.
         let later = std.sys.Clock.now() + SECOND / 5
-        provide { Tcp(here, later) } { assert (try { beth.net.Wire.write(std.bytes.of_str("x".repeat(16 * 1024 * 1024)))? }) is .Err(.Closed) }
+        provide { Tcp(here, turns, later) } { assert (try { beth.net.Wire.write(std.bytes.of_str("x".repeat(16 * 1024 * 1024)))? }) is .Err(.Closed) }
     }
 }
 

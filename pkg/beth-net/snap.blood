@@ -55,17 +55,38 @@ priv fn hash_or(mut r: beth.rlp.Reader, other: beth.primitives.B256) -> beth.pri
     beth.primitives.B256.from_slice(b)
 }
 
+/// What `answer_snap` says, but questions are answered in turn, since one can take many reads of the store.
+/// The turn is over before the reply is sent, so that a slow reader holds nobody up.
+priv fn answer_in_turn(kind: u64, body: [u8]) -> Option<(u64, Vec<u8>)> needs { Wire, beth.db.Store } fails { Error } {
+    if !is_question(kind) { return answer_snap(kind, body)? }
+    if !Wire.take_turn() { return empty_answer(kind, body)? }
+    defer Wire.end_turn()
+    answer_snap(kind, body)?
+}
+
+priv fn is_question(kind: u64) -> bool { kind == GET_ACCOUNTS || kind == GET_SLOTS || kind == GET_CODES || kind == GET_ACCESS_LISTS }
+
+/// The answer of a node that has nothing of what was asked for.
+priv fn empty_answer(kind: u64, body: [u8]) -> Option<(u64, Vec<u8>)> fails { Error } {
+    let q = read_query(kind, body) catch { e => fail from_rlp(e) }
+    let out: Vec<u8> = []
+    beth.rlp.put_u64(mut out, q.id)
+    // Accounts and slots come with a proof.
+    if kind == GET_ACCOUNTS || kind == GET_SLOTS { out.push_bytes(b"\xc0\xc0") } else { out.push_bytes(b"\xc0") }
+    beth.rlp.wrap_list(mut out, 0)
+    .Some((kind + 1, out))
+}
+
 /// Answers message `kind`, counted from `snap`'s first. `None` for a reply nobody waits for any more.
 priv fn answer_snap(kind: u64, body: [u8]) -> Option<(u64, Vec<u8>)> needs { beth.db.Store } fails { Error } {
     match kind {
         k if k == ACCOUNTS || k == SLOTS || k == CODES || k == ACCESS_LISTS => return .None
-        k if k == GET_ACCOUNTS || k == GET_SLOTS || k == GET_CODES || k == GET_ACCESS_LISTS => {}
+        k if is_question(k) => {}
         _ => fail .Malformed
     }
     let q = read_query(kind, body) catch { e => fail from_rlp(e) }
     let out: Vec<u8> = []
     beth.rlp.put_u64(mut out, q.id)
-    let parts = out.len()
     try {
         match kind {
             k if k == GET_ACCOUNTS => put_accounts(mut out, q)?
@@ -74,10 +95,7 @@ priv fn answer_snap(kind: u64, body: [u8]) -> Option<(u64, Vec<u8>)> needs { bet
         }
     } catch {
         // The state is not kept, or was pruned while it was read.
-        beth.db.Error.Missing(.Node) => {
-            out.truncate(parts)
-            out.push_bytes(b"\xc0\xc0")
-        }
+        beth.db.Error.Missing(.Node) => return empty_answer(kind, body)?
         e => fail .Store(e)
     }
     beth.rlp.wrap_list(mut out, 0)
