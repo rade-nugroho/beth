@@ -50,6 +50,14 @@ test "TXT answers of every allowed shape are read" {
         ("123481800001000000000000$ASKED", [])
         ("123481830001000000000000$ASKED", [])
         ("123481830001000100000000${ASKED}c00c001000010000000000020178", [])
+        // No such name and no TXT record, each with the zone's SOA record, which says how long that holds.
+        ("123481830001000000010000${ASKED}c00e000600010000003c001d026e73c00e0161c00e0000000100000e1000000258000151800000003c", [])
+        ("123481800001000000010000${ASKED}c00e000600010000003c001d026e73c00e0161c00e0000000100000e1000000258000151800000003c", [])
+        // A record without data, which no server should send, and one with an empty string.
+        ("123481800001000100000000${ASKED}c00c00100001000000000000", [""])
+        ("123481800001000100000000${ASKED}c00c0010000100000000000100", [""])
+        // The flags AD and CD, which belong to DNSSEC.
+        ("123481b00001000100000000${ASKED}c00c001000010000000000020178", ["x"])
         // A text outside the answer section is not an answer.
         ("123481800001000000000001${ASKED}c00c001000010000000000020178", [])
     ]

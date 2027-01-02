@@ -73,7 +73,7 @@ priv fn join_strings(data: [u8]) -> str fails { Error } {
     std.text.from_utf8(text) catch { _ => fail .Malformed }
 }
 
-/// The texts in the answer to that question, each joined from its pieces. Empty when the name has none or does not exist. Fails for anything else, an answer cut off included.
+/// The texts in the answer to that question, each joined from its pieces. Records past the 64th are not looked at. Empty when the name has none or does not exist. Fails for anything else, an answer cut off included.
 pub fn read_texts(answer: [u8], id: u16, name: str) -> Vec<str> fails { Error } {
     if answer.len() > MAX_ANSWER { fail .Malformed }
     let asked = question_of(name)?

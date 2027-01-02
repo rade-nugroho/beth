@@ -436,9 +436,9 @@ def from_list():
     listed.stop()
 
 
-def crowd(port, count, over):
-    """Keeps `count` connections to `port` open until `over` is set, and says nothing on any of them."""
-    held = []
+def crowd(node, count, over):
+    """Keeps `count` connections to `node` open until `over` is set, and says nothing on any of them."""
+    held, port = [], node.p2p
     try:
         while not over.is_set():
             # Half a second apart, so that they are not all dropped at once later.
@@ -447,8 +447,13 @@ def crowd(port, count, over):
             for s in select.select(held, [], [], 0.5)[0]:
                 s.close()
                 held[held.index(s)] = socket.create_connection(("127.0.0.1", port))
-    except OSError:
-        pass  # The node is gone, as after a failed check.
+    except OSError as e:
+        try:
+            # A node that was killed, as after a failed check, may take a moment to end.
+            node.process.wait(0 if over.is_set() else 1)
+        except subprocess.TimeoutExpired:
+            if not over.is_set():
+                print(f"   a guest of the full node failed: {e}", flush=True)
     for s in held:
         s.close()
 
@@ -461,11 +466,12 @@ def full():
     hub.start()
     over = threading.Event()
     # As many as Beth has seats. More would fill the queue of those to be told, and the node would be hung up on instead.
-    guests = threading.Thread(target=crowd, args=(hub.p2p, 25, over), daemon=True)
+    guests = threading.Thread(target=crowd, args=(hub, 25, over), daemon=True)
     guests.start()
     time.sleep(25 * 0.5 + 0.5)
     n = Node("late", 1, more=["--discovery", "on", "--bootnode", hub.enode])
     wait(lambda: "1 of them full, 0 dialled or in session" in n.log.read_text(), 30, "a node is told that another is full")
+    told = time.time()
     # The full node may still dial this one, since only its seats for guests are taken.
     check("connected to" not in n.log.read_text(), "a node that dials one with 25 guests is told that it is full and gets no session by that")
     over.set()
@@ -474,7 +480,10 @@ def full():
     # A full node is asked again after 2 to 2.5 minutes, by a thread that looks every half second. Beth drops a guest that
     # says nothing after 15 s at the latest.
     wait(lambda: f"at 127.0.0.1:{hub.p2p} " in n.log.read_text(), 150 + 0.5 + 15, "it asks again and gets a session")
+    waited = time.time() - told
     check(True, f"it has its session {time.time() - left:.0f} s after the guests left")
+    # The log is up to 10 s behind, and the wait starts when the node is told.
+    check(waited >= 110, f"it did not ask again sooner than it should: {waited:.0f} s after the log said that the other is full")
     for x in (hub, n):
         x.stop()
 
