@@ -21,7 +21,8 @@ priv const RETRY_AFTER: u64 = 5 * SECOND
 priv const WORTH_KEEPING: u64 = 60 * SECOND
 /// Times in a row that a discovered peer may lack what is needed before another gets its place.
 priv const MAX_LACKS: u64 = 12
-/// Longest wait for a turn. Well below `PATIENCE`, since the answer to a question of our own may be waiting behind it.
+/// Longest wait for a turn: for each question of a guest, but for all of them together while a request of our own is
+/// open, since its reply may be waiting behind them.
 priv const TURN_WAIT: u64 = 2 * SECOND
 
 /// Waits until the socket can be read or written; false once `until` has passed or the scope is cancelled.
@@ -64,7 +65,12 @@ priv fn write_all(fd: view std.os.Fd, bytes: [u8], until: u64) needs { std.sys.N
 priv layer Tcp(fd: view std.os.Fd, turns: view Shared<std.sync.Semaphore>, limit: u64): beth.net.Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn read(n: u64) -> Vec<u8> fails { beth.net.Error } { read_exact(fd, n, deadline(limit)) catch { _ => fail .Closed } }
     fn write(bytes: [u8]) fails { beth.net.Error } { write_all(fd, bytes, deadline(limit)) catch { _ => fail .Closed } }
-    fn take_turn() -> bool { Shared.with(turns) { s => s.acquire_timeout(1, std.time.nanos(TURN_WAIT)) } }
+    fn take_turn() -> bool {
+        let now = std.sys.Clock.now()
+        // Where `limit` is `PATIENCE` after the start, all waits end `TURN_WAIT` after it.
+        let until = std.num.min(now + TURN_WAIT, limit.saturating_sub(PATIENCE - TURN_WAIT))
+        Shared.with(turns) { s => s.acquire_timeout(1, std.time.nanos(until.saturating_sub(now))) }
+    }
     fn end_turn() { Shared.with(turns) { s => s.release(1) } }
 }
 

@@ -233,6 +233,104 @@ test "a peer waits for its turn to be told about state" {
     }
 }
 
+/// One message from the other end, unpacked unless it is a Hello.
+priv fn hear(mut s: beth.net.Session, fd: view std.os.Fd) -> (u64, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { beth.net.Error, std.sys.IoError, snappy.Error }
+{
+    let until = std.sys.Clock.now() + 30 * SECOND
+    let size = s.open_header(read_exact(fd, beth.net.HEADER_LEN, until)?)?
+    let (kind, body) = s.open_body(read_exact(fd, beth.net.body_len(size), until)?, size)?
+    if kind == 0 { return (kind, body) }
+    (kind, snappy.decompress(body, beth.net.MAX_MESSAGE)?)
+}
+
+priv fn tell(mut s: beth.net.Session, fd: view std.os.Fd, kind: u64, body: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { beth.net.Error, std.sys.IoError, snappy.Error }
+{
+    let packed = if kind == 0 { body.to_vec() } else { snappy.compress(body)? }
+    write_all(fd, s.seal(kind, packed)?, std.sys.Clock.now() + 30 * SECOND)?
+}
+
+/// A peer that answers the first request, which is for headers, only after eight questions about state. Returns the replies to those.
+priv fn ask_first(listener: view std.os.Fd, secret: uint.U256, header: [u8]) -> Vec<(u64, Vec<u8>)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Problem, beth.net.Error, std.sys.IoError, beth.crypto.KeyError, snappy.Error }
+{
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let until = std.sys.Clock.now() + 30 * SECOND
+    let packet = read_exact(fd, 2, until)?
+    packet.push_bytes(read_exact(fd, packet[0].to_u64() << 8 | packet[1].to_u64(), until)?)
+    let (ack, s) = beth.net.make_ack(beth.net.read_auth(secret, packet)?, packet, entropy()?)?
+    write_all(fd, ack, until)?
+    // The other end's own Hello and Status suit it: the same protocols and the same chain.
+    for _ in 0..2 {
+        let (kind, body) = hear(mut s, fd)?
+        tell(mut s, fd, kind, body)?
+    }
+    assert hear(mut s, fd)?.0 == 19
+    for i in 0..8 {
+        let question: Vec<u8> = []
+        beth.rlp.put_u64(mut question, i + 1)
+        for _ in 0..3 { beth.rlp.put_bytes(mut question, [0xff; 32]) }
+        beth.rlp.put_u64(mut question, 1)
+        beth.rlp.wrap_list(mut question, 0)
+        tell(mut s, fd, 34, question)?
+    }
+    let reply: Vec<u8> = []
+    beth.rlp.put_u64(mut reply, 1)
+    let list = reply.len()
+    reply.push_bytes(header)
+    beth.rlp.wrap_list(mut reply, list)
+    beth.rlp.wrap_list(mut reply, 0)
+    tell(mut s, fd, 20, reply)?
+    let got: Vec<(u64, Vec<u8>)> = []
+    for _ in 0..8 { got.push(hear(mut s, fd)?) }
+    got
+}
+
+/// Asks for the header of block 1 with no turn to be had, and returns how long that took.
+priv fn fetch_without_turn(port: u16, id: beth.net.Identity, remote: beth.crypto.PublicKey, target: beth.primitives.B256) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem, beth.net.Error, std.sys.IoError }
+{
+    let e = entropy()?
+    let fd = open_socket(std.sys.SocketAddr.localhost(port))?
+    defer std.sys.Net.close_quiet(move fd)
+    let turns = Shared.new(std.sync.Semaphore.new(1))
+    defer Shared.release(move turns)
+    Shared.with(turns) { s => s.acquire(1) }
+    provide { beth.db.Store.Memory } {
+        let bytes = std.bytes.of_str(GENESIS)
+        let _ = open_chain(bytes, parse_genesis(bytes)?, KEY)?
+        let p = provide { Tcp(fd, turns, std.sys.Clock.now() + PATIENCE) } { beth.net.dial(id, remote, e)? }
+        let d = beth.net.Download.to(target)
+        let began = std.sys.Clock.now()
+        let got = provide { Tcp(fd, turns, began + PATIENCE) } { d.fetch(mut p)? }
+        assert got is .Closer && d.top == 1
+        std.sys.Clock.now() - began
+    }
+}
+
+test "questions ahead of a reply cost one wait for a turn in all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bytes = std.bytes.of_str(GENESIS)
+        let g = parse_genesis(bytes)?
+        let (target, header) = provide { beth.db.Store.Memory } {
+            let _ = open_chain(bytes, g, KEY)?
+            let head = grow(g.config, 1, 12)?
+            (head, beth.rlp.encode_header(beth.evm.header(head)? ?? fail beth.db.Error.Missing(.Header)))
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let server = identity(11, g.config)
+        let remote = beth.crypto.public_key(server.secret)?
+        let (replies, took) = all { ask_first(listener, server.secret, header)?, fetch_without_turn(port, identity(12, g.config), remote, target)? }
+        for i in 0..8 { assert replies[i] == (35, [0xc3u8, (i + 1).to_u8(), 0xc0, 0xc0].to_vec()) }
+        assert took >= TURN_WAIT && took < 4 * SECOND
+    }
+}
+
 test "a new head reaches the disk even when the payload attributes with it are refused" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("beth-cli")?

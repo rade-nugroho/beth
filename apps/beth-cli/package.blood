@@ -17,5 +17,9 @@ Package {
         Dep { name: "uint", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
-    test_deps: [Dep { name: "beth-trie" }]
+    test_deps: [
+        Dep { name: "beth-rlp" }
+        Dep { name: "beth-trie" }
+        Dep { name: "snappy", source: .Blood }
+    ]
 }
