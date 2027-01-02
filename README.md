@@ -4,7 +4,7 @@
 
 Beth (Blood + eth) is a modular, high-performance Ethereum execution client written in Blood. Built with zero-GC memory safety and algebraic typed effects.
 
-Beth runs post-merge Ethereum, from Paris to Amsterdam and the blob-parameter forks between. It executes and builds blocks, is driven by a consensus client through the Engine API, answers `eth_` JSON-RPC, and exchanges blocks with peers over devp2p. All of it is Blood, including the elliptic curves, pairings and KZG proofs. There is no C code; the program makes one libc call, `getpeername`, through Blood's standard library.
+Beth runs post-merge Ethereum, from Paris to Amsterdam and the blob-parameter forks between. It executes and builds blocks, is driven by a consensus client through the Engine API, answers `eth_` JSON-RPC, exchanges blocks with peers over devp2p, and serves them state. All of it is Blood, including the elliptic curves, pairings and KZG proofs. There is no C code; the program makes one libc call, `getpeername`, through Blood's standard library.
 
 > **Do not put real funds behind Beth.** Blood is pre-alpha, and neither Beth's cryptography nor Blood's own has been audited.
 
@@ -88,7 +88,7 @@ The unit tests pass under AddressSanitizer, UBSan and Blood's guard pages, a liv
 ## Tests
 
 ```sh
-blood test                                       # unit tests, also with --asan, --guard or --ubsan
+blood test --timeout=120                         # unit tests, also with --asan, --guard or --ubsan
 python3 apps/beth-cli/devnet/live.py ./beth      # several nodes on this machine, about six minutes
 python3 apps/beth-cli/devnet/lighthouse.py ./beth lighthouse   # under Lighthouse, about eight minutes
 tests/execution-spec-tests/fetch.sh              # official fixtures: 945 MB, 12 GB unpacked
@@ -139,7 +139,7 @@ python3 tests/bench/blocks.py http://127.0.0.1:8545/ beth-data/jwt.hex http://12
 
 ## Limits
 
-- **No mainnet sync.** There is no snap sync, and blocks before the merge are not supported. Beth follows a chain from a post-merge genesis, with peers you name or that it finds.
+- **No mainnet sync.** Blocks before the merge are not supported, and Beth follows a chain only from a post-merge genesis, with peers you name or that it finds. Snap sync is being built, by [this design](docs/superpowers/specs/2027-01-01-snap-sync-design.md): Beth already serves state over `snap/2` and can check what others send, but does not download a state yet.
 - **Discovery is version 4, over IPv4.** There is no discv5 or NAT traversal: behind a router, forward the port and pass `--external-ip`. In a two-minute run on Hoodi, without a node list, Beth met 137 nodes and opened sessions with three. Reading a node list has only been tried with one on the same machine, not yet with the public ones. It downloads only from peers it dialled itself.
 - **Run with one consensus client, on private chains only.** Under Lighthouse 9.0.0, Beth builds and follows a chain from Prague through Osaka to Amsterdam, with blobs from Osaka on and with finality, and an empty node catches up from its peer. No other consensus client has been tried.
 - **On a public network, only old blocks.** `beth sync --head` has copied and checked Hoodi's first 100,000 blocks, from Cancun into Prague, out of more than four million. Beth has not followed a public network at its head.
@@ -164,14 +164,14 @@ Beth is public and open to contributions: code, tests, bug reports and reviews. 
 
 - For a bug, [open an issue](https://github.com/rade-nugroho/beth/issues) with the smallest input that shows it. For a security problem, follow [SECURITY.md](SECURITY.md) instead.
 - Branch from `main`, keep one change per pull request, and sign off every commit with `git commit -s`.
-- Before you open it, run `blood check`, `blood test` and `blood lint`. If you touched execution, run the official fixtures too.
+- Before you open it, run `blood check`, `blood lint`, `blood test --timeout=120` and the build, as CI does. If you touched execution, run the official fixtures too.
 - A bug fix comes with a test that fails without it. No mocks or stubs.
 
 ## Security
 
 Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
 
-Nobody independent has audited Beth. [AUDIT.md](AUDIT.md) is an internal, AI-assisted review of an earlier state, and says what it does not cover.
+Nobody independent has audited Beth. [AUDIT.md](AUDIT.md) and, for node discovery, [AUDIT-3.md](AUDIT-3.md) are internal, AI-assisted reviews of earlier states, and say what they do not cover.
 
 ## License
 
