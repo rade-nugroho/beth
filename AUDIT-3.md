@@ -41,7 +41,7 @@ sound:
   `prune_states`, which **always** advances `pruned` (`last > done`). So `done` unchanged since
   the last import ⟹ nothing was deleted ⟹ the parent's state is still whole. The shortcut
   cannot fire for a parent whose nodes were pruned.
-- Confirmed by `pkg/beth-evm/review3_f1_fix.blood` (passes, committed): after pruning leaves a
+- Confirmed by `pkg/beth-evm/review3_f1_fix_tests.blood` (passes, committed): after pruning leaves a
   sibling non-whole, `import_block` refuses a child on it with `.Err(.UnknownParent)`
   (`keeps_state` false); a child on the whole canonical head still imports.
 - Residual (not a defect, same envelope as F1's original precondition): on a **non-finalizing**
@@ -122,7 +122,7 @@ Swept by a delegated agent; I settled its one open item by test rather than by a
 - Full unit suite (incl. both new regressions, 158 tests): **158 passed / 0 failed**.
 - `beth-crypto`: **39 passed / 0 failed**; `beth-net`: **38 passed / 0 failed**; the `-k fork`
   subset: **10 passed / 0 failed**.
-- F1-fix regression `review3_f1_fix.blood`: passes.
+- F1-fix regression `review3_f1_fix_tests.blood`: passes.
 - RLP Reader trap-safety `review3_reader_fuzz.blood`: passes — the no-trap assumption is now
   verified, not assumed (see below).
 
