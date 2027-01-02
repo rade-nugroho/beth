@@ -233,7 +233,7 @@ Peers with room are rare and come one at a time, so Beth looks in more places, a
 - A walk fetches at most 4,096 entries, one at a time, and starts again after 30 minutes. A list that cannot be read is reported once and does not
   stop anything.
 - The lookups go to the resolver the system is set to use, which then knows that this machine looks for Ethereum nodes. The help text says so. Blood's library resolves
-  addresses only, so Beth needs a small client for TXT records.
+  addresses only, so Beth needs a small client for TXT records. Resolvers lose some of these lookups: here about one in three. Lost ones are asked again.
 - Nodes from the list get no special trust. They pass through the same limits for each address range as discovered ones.
 
 **Asking again.** Today a node that refuses waits twice as long each time, up to an hour. That is right for a node that does not answer and wrong for
@@ -248,6 +248,9 @@ Two minutes is about seven times as often as the overnight test. Whether that fi
 
 **Holding on.** During a snap sync a session with a `snap/2` peer is kept until the peer ends it, even while there is nothing to ask. A peer that refuses the
 current pivot is kept for the next one. Of the 16 outgoing sessions at most 4 go to peers without `snap/2`, which still give headers and, later, blocks.
+
+**What stage 4 has to add.** Node records, discovered nodes and the dialler's list do not carry the `snap` entry yet, and Beth's own record does not announce it. A busy Beth answers a question about state with
+nothing when no turn comes within two seconds, so an empty answer from another Beth is not proof that it lacks the state: ask again after a pause. Turns go to whoever wakes first, not in order.
 
 **Going on with few.** One peer is enough to make progress. With none, Beth waits without a time limit and the progress line says so: how many nodes it knows, how many
 were full, and when a peer was last connected. Nothing downloaded is dropped while it waits.
@@ -270,7 +273,7 @@ Each ends with something that runs, and is worth merging alone.
 | 1 | Range proofs and partial builds | Done on 2 January 2027. Both agree with ordinary tries on random and adversarial leaves; every altered proof is refused |
 | 2 | Messages and serving | Done on 2 January 2027. One Beth node serves a range another verifies; then the go-ethereum bootnodes accept our requests and we accept a few of their answers |
 | 3 | Finding and keeping peers | On one machine: a signed list is read, damaged ones are refused, and a node that was full at first becomes a peer once it has room |
-| 4 | Staging and download, with pivot moves | A node copies the state of a busy private chain while that chain moves on |
+| 4 | Staging and download, with pivot moves. Also what peers are chosen and kept for during a snap sync, which has no use before | A node copies the state of a busy private chain while that chain moves on |
 | 5 | Build and switch to following | That node then follows the head and its states equal the source's |
 | 6 | Command line, limits, RPC, documents | The behaviour under "What the user sees" |
 | 7 | A small download from Hoodi | The trial below |
