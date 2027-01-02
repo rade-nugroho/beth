@@ -209,6 +209,9 @@ priv fn put_hashes(mut out: Vec<u8>, hashes: Vec<beth.primitives.B256>) {
 /// 65 nodes lead to each end of a range. The rest is room for a peer that sends some twice.
 priv const MAX_PROOF: u64 = 256
 
+/// Twice what a peer may send, since the headers of small items come on top. Keeps made-up items from filling the memory.
+priv const MAX_RANGE: u64 = 2 * SOFT_REPLY
+
 pub struct AccountRange { pub accounts: Vec<(beth.primitives.B256, beth.trie.Account)>, pub more: bool }
 
 /// Slots of one account, as leaves of its storage trie.
@@ -275,7 +278,7 @@ priv fn strings_up_to(part: [u8], most: u64) -> Vec<Vec<u8>> fails { beth.rlp.Er
 }
 
 priv fn read_accounts(parts: Vec<Vec<u8>>, root: beth.primitives.B256, from: beth.primitives.B256, limit: beth.primitives.B256) -> Option<AccountRange> fails { Error } {
-    if parts.len() != 2 { fail .Malformed }
+    if parts.len() != 2 || parts[0].len() > MAX_RANGE { fail .Malformed }
     let accounts: Vec<(beth.primitives.B256, beth.trie.Account)> = []
     let leaves: Vec<beth.trie.Leaf> = []
     let more = false
@@ -307,7 +310,7 @@ priv fn read_accounts(parts: Vec<Vec<u8>>, root: beth.primitives.B256, from: bet
 /// Every range but the last is a whole storage, and so is the last when there is no proof. With `from` above zero the
 /// first range is the last too, and is left out when it has no slots.
 priv fn read_slots(parts: Vec<Vec<u8>>, accounts: Vec<(beth.primitives.B256, beth.primitives.B256)>, from: beth.primitives.B256) -> Option<Vec<SlotRange>> fails { Error } requires !accounts.is_empty() {
-    if parts.len() != 2 { fail .Malformed }
+    if parts.len() != 2 || parts[0].len() > MAX_RANGE { fail .Malformed }
     let out: Vec<SlotRange> = []
     try {
         check_count(parts[0], accounts.len())?

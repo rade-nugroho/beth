@@ -53,6 +53,16 @@ priv layer Pipes(inbound: view Shared<Mutex<Pipe>>, outbound: view Shared<Mutex<
     fn write(bytes: [u8]) fails { Error } { Shared.with_mutex(outbound) { mut p => p.bytes.push_bytes(bytes) } }
 }
 
+/// Both ends of a fresh session, secret 5 calling secret 6, and the key of 6.
+priv fn shake_hands() -> (Session, Session, beth.crypto.PublicKey) fails { Error, beth.crypto.KeyError } {
+    let secrets = [uint.U256.from_u64(5), uint.U256.from_u64(6)]
+    let key = beth.crypto.public_key(secrets[1])?
+    let ea = entropy(EPH_A, NONCE_A, 3)
+    let auth = make_auth(secrets[0], key, ea)?
+    let (ack, theirs) = make_ack(read_auth(secrets[1], auth)?, auth, entropy(EPH_B, NONCE_B, 5))?
+    (read_ack(secrets[0], ack, auth, ea)?, theirs, key)
+}
+
 /// `id` and then `rest`, in a list.
 priv fn reply_of(id: u64, rest: [u8]) -> Vec<u8> {
     let b: Vec<u8> = []
@@ -65,12 +75,7 @@ priv fn reply_of(id: u64, rest: [u8]) -> Vec<u8> {
 test "an exchange passes over other ids, answers meanwhile and returns every item" {
     provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
         let _ = make_chain(1)?
-        let secrets = [uint.U256.from_u64(5), uint.U256.from_u64(6)]
-        let keys = [beth.crypto.public_key(secrets[0])?, beth.crypto.public_key(secrets[1])?]
-        let ea = entropy(EPH_A, NONCE_A, 3)
-        let auth = make_auth(secrets[0], keys[1], ea)?
-        let (ack, theirs) = make_ack(read_auth(secrets[1], auth)?, auth, entropy(EPH_B, NONCE_B, 5))?
-        let mine = read_ack(secrets[0], ack, auth, ea)?
+        let (mine, theirs, key) = shake_hands()?
         let to_me = Shared.new_mutex(Pipe { bytes: [] })
         defer Shared.release_mutex(move to_me)
         let to_them = Shared.new_mutex(Pipe { bytes: [] })
@@ -84,23 +89,25 @@ test "an exchange passes over other ids, answers meanwhile and returns every ite
             let ranges = reply_of(7, account_query(beth.primitives.B256.ZERO, beth.primitives.B256.ZERO, LAST_KEY, 1))
             send(mut theirs, 34, ranges)?
             send(mut theirs, 35, reply_of(1, b"\xc1\x01\x02\xc0"))?
-            // Requests 2 to 6, for `eth`: a good list, what may follow it, and replies without one.
+            // Requests 2 to 7, for `eth`: a good list, what may follow it, replies without one, and an item too many.
             send(mut theirs, HEADERS, reply_of(2, b"\xc2\x01\x02"))?
             send(mut theirs, HEADERS, reply_of(3, b"\xc1\x01\x05\xc5"))?
             send(mut theirs, HEADERS, reply_of(4, b"\xc0"))?
             send(mut theirs, HEADERS, reply_of(5, b""))?
             send(mut theirs, HEADERS, reply_of(6, b"\x01"))?
+            send(mut theirs, HEADERS, reply_of(7, b"\xc2\x01\x02"))?
             // A late reply, a number past `snap`'s last, one `snap/2` no longer has, and `snap` to a side that does not speak it.
             for kind in [43u64, 44, 40, 34] { send(mut theirs, kind, ranges)? }
         }
         provide { Pipes(to_me, to_them) } {
-            let p = introduce(Identity { secret: secrets[0], client: "x", config: rules() }, mine, keys[1])?
+            let p = introduce(Identity { secret: uint.U256.from_u64(5), client: "x", config: rules() }, mine, key)?
             assert p.has_snap() && p.snap == .Some(34)
             assert exchange(mut p, 34, 35, [0xc0])? == [b"\xc1\x01".to_vec(), b"\x02".to_vec(), b"\xc0".to_vec()]
-            assert request(mut p, GET_HEADERS, HEADERS, [0xc0])? == [b"\x01".to_vec(), b"\x02".to_vec()]
-            assert request(mut p, GET_HEADERS, HEADERS, [0xc0])? == [b"\x01".to_vec()]
-            assert request(mut p, GET_HEADERS, HEADERS, [0xc0])?.is_empty()
-            for _ in 0..2 { assert (try { request(mut p, GET_HEADERS, HEADERS, [0xc0])? }) is .Err(.Malformed) }
+            assert request(mut p, GET_HEADERS, HEADERS, [0xc0], 2)? == [b"\x01".to_vec(), b"\x02".to_vec()]
+            assert request(mut p, GET_HEADERS, HEADERS, [0xc0], 2)? == [b"\x01".to_vec()]
+            assert request(mut p, GET_HEADERS, HEADERS, [0xc0], 2)?.is_empty()
+            for _ in 0..2 { assert (try { request(mut p, GET_HEADERS, HEADERS, [0xc0], 2)? }) is .Err(.Malformed) }
+            assert (try { request(mut p, GET_HEADERS, HEADERS, [0xc0], 1)? }) is .Err(.Malformed)
             for _ in 0..2 { p.turn()? }
             assert (try { p.turn()? }) is .Err(.Malformed)
             p.snap = .None
@@ -113,11 +120,46 @@ test "an exchange passes over other ids, answers meanwhile and returns every ite
             let (kind, body) = receive(mut theirs)?
             assert kind == HEADERS && items_of(body)?.len() == 1
             assert receive(mut theirs)? == (35, reply_of(7, b"\xc0\xc0"))
-            for _ in 2..7 { assert receive(mut theirs)?.0 == GET_HEADERS }
+            for _ in 2..8 { assert receive(mut theirs)?.0 == GET_HEADERS }
             assert (try { receive(mut theirs)? }) is .Err(.Closed)
         }
     }
 }
+
+/// A session with a peer that speaks only this version of `eth`. Its message with `snap`'s number is not for us.
+priv fn meet_without_snap(version: u64) needs { std.tasks.Tasks } fails { Error, beth.db.Error, beth.crypto.KeyError, beth.rlp.Error } {
+    provide { beth.db.Store.Memory } {
+        let _ = make_chain(1)?
+        let (mine, theirs, key) = shake_hands()?
+        let to_me = Shared.new_mutex(Pipe { bytes: [] })
+        defer Shared.release_mutex(move to_me)
+        let to_them = Shared.new_mutex(Pipe { bytes: [] })
+        defer Shared.release_mutex(move to_them)
+        let zero = beth.primitives.B256.ZERO
+        provide { Pipes(to_them, to_me) } {
+            Wire.write(theirs.seal(HELLO, hello_with([("eth", version)]))?)?
+            send(mut theirs, STATUS, status(rules(), chain_tip()?, version))?
+            send(mut theirs, snap_offset(version), reply_of(7, account_query(zero, zero, LAST_KEY, 1)))?
+            send(mut theirs, GET_HEADERS, header_query(.Err(1), 1, 0, 0))?
+        }
+        provide { Pipes(to_me, to_them) } {
+            let p = introduce(Identity { secret: uint.U256.from_u64(5), client: "x", config: rules() }, mine, key)?
+            assert p.version == version && !p.has_snap()
+            for _ in 0..2 { p.turn()? }
+            assert (try { p.accounts(zero, zero, LAST_KEY, 1)? }) is .Err(.Incompatible)
+        }
+        provide { Pipes(to_them, to_me) } {
+            assert receive_raw(mut theirs)?.0 == HELLO && receive(mut theirs)?.0 == STATUS
+            let (kind, body) = receive(mut theirs)?
+            assert kind == HEADERS && items_of(body)?.len() == 1
+            assert (try { receive(mut theirs)? }) is .Err(.Closed)
+        }
+    }
+}
+
+test "a peer with only eth/68 is served without snap" { provide { std.tasks.Tasks.Deterministic } { meet_without_snap(68)? } }
+
+test "a peer with only eth/69 is served without snap" { provide { std.tasks.Tasks.Deterministic } { meet_without_snap(69)? } }
 
 /// The hashed address of account `i` in `make_state`.
 priv fn who(i: u64) -> beth.primitives.B256 { beth.primitives.keccak(beth.primitives.Address.from_low_u64(i).bytes) }
@@ -805,6 +847,42 @@ test "slots that do not hold up are refused" {
     }
 }
 
+test "accounts and slots longer than any honest answer are refused unread" {
+    let zero = beth.primitives.B256.ZERO
+    provide { beth.db.Store.Memory } {
+        let (root, all) = make_state()?
+        let accounts = stored(all)
+        // Bytes after the list are not looked at, so that only the length can matter.
+        for (extra, good) in [(0u64, true), (1, false)] {
+            let parts = query_parts(0, account_query(root, zero, LAST_KEY, 500))?
+            parts[0].resize_u8(2 * SOFT_REPLY + extra, 0)
+            let got = try { read_accounts(parts, root, zero, LAST_KEY)? }
+            assert if good { got is .Ok(.Some(_)) } else { got is .Err(.Malformed) }
+            let parts = query_parts(2, slot_query(root, [who(1)], zero, 500))?
+            parts[0].resize_u8(2 * SOFT_REPLY + extra, 0)
+            let got = try { read_slots(parts, [accounts[1]], zero)? }
+            assert if good { got is .Ok(.Some(_)) } else { got is .Err(.Malformed) }
+        }
+    }
+}
+
+test "a full answer of the smallest slots is accepted" {
+    let zero = beth.primitives.B256.ZERO
+    provide { beth.db.Store.Memory } {
+        let t = beth.trie.Trie.storage_at(who(0), beth.trie.EMPTY_ROOT)
+        for slot in 0..64_000 { t.set_slot(uint.U256.from_u64(slot), uint.U256.ONE)? }
+        let a = beth.trie.Account.EMPTY
+        a.storage_root = t.commit()?
+        let state = beth.trie.Trie.empty()
+        state.insert(who(0).bytes, a.encode())?
+        let parts = query_parts(2, slot_query(state.commit()?, [who(0)], zero, std.u64.MAX))?
+        // Each slot counts as 33 bytes and takes 35.
+        assert parts[0].len() > SOFT_REPLY + SOFT_REPLY / 20
+        let .Some(r) = read_slots(parts, [(who(0), a.storage_root)], zero)? else { fail std.NotFound {} }
+        assert r.len() == 1 && r[0].more && r[0].slots.len() == SOFT_REPLY / 33 + 1
+    }
+}
+
 test "codes and access lists that do not hold up are refused" {
     let (a, b) = (code_of(3), code_of(4))
     let hashes: Vec<beth.primitives.B256> = [beth.primitives.keccak(a), who(0), beth.primitives.keccak(b)]
@@ -939,12 +1017,7 @@ test "the four questions over a session, and none without snap/2" {
             (0u64, account_query(root, zero, all[3].0, 9000)), (2, slot_query(root, accounts.map({ a => a.0 }), zero, 2000))
             (4, hash_list_query([code], 1)), (8, hash_list_query([who(0)], 1))
         ]
-        let secrets = [uint.U256.from_u64(5), uint.U256.from_u64(6)]
-        let keys = [beth.crypto.public_key(secrets[0])?, beth.crypto.public_key(secrets[1])?]
-        let ea = entropy(EPH_A, NONCE_A, 3)
-        let auth = make_auth(secrets[0], keys[1], ea)?
-        let (ack, theirs) = make_ack(read_auth(secrets[1], auth)?, auth, entropy(EPH_B, NONCE_B, 5))?
-        let mine = read_ack(secrets[0], ack, auth, ea)?
+        let (mine, theirs, key) = shake_hands()?
         let to_me = Shared.new_mutex(Pipe { bytes: [] })
         defer Shared.release_mutex(move to_me)
         let to_them = Shared.new_mutex(Pipe { bytes: [] })
@@ -956,7 +1029,7 @@ test "the four questions over a session, and none without snap/2" {
             }
         }
         provide { Pipes(to_me, to_them) } {
-            let p = Peer { session: mine, version: 68, key: keys[1], client: "x", head: zero, next_request: 1, snap: .Some(33) }
+            let p = Peer { session: mine, version: 68, key, client: "x", head: zero, next_request: 1, snap: .Some(33) }
             let .Some(r) = p.accounts(root, zero, all[3].0, 9000)? else { fail std.NotFound {} }
             assert r.accounts == all.slice(0, 4) && !r.more
             let .Some(r) = p.slots(root, accounts, zero, 2000)? else { fail std.NotFound {} }

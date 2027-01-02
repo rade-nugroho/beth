@@ -496,12 +496,13 @@ priv fn read_reply(body: [u8], id: u64) -> Option<Vec<Vec<u8>>> fails { Error } 
     .Some(out)
 }
 
-/// Sends an `eth` request and returns the items of the list in its reply. Anything after the list is ignored.
-priv fn request(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>) -> Vec<Vec<u8>> needs { Wire, beth.db.Store } fails { Error } {
+/// Sends an `eth` request and returns the items of the list in its reply, `most` at most. Anything after the list is ignored.
+priv fn request(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>, most: u64) -> Vec<Vec<u8>> needs { Wire, beth.db.Store } fails { Error } {
     let content = exchange(mut p, kind, reply, query)?
     if content.is_empty() { fail .Malformed }
     let out: Vec<Vec<u8>> = []
     try {
+        check_count(content[0], most)?
         let top = beth.rlp.Reader.new(content[0])
         let items = top.list()?
         while !items.is_done() { out.push(items.raw()?.to_vec()) }
@@ -520,9 +521,9 @@ priv fn ancestors(mut p: Peer, from: beth.primitives.B256, amount: u64) -> Vec<b
     beth.rlp.wrap_list(mut q, 0)
     let out: Vec<beth.primitives.Header> = []
     let want = from
-    for raw in request(mut p, GET_HEADERS, HEADERS, q)? {
+    for raw in request(mut p, GET_HEADERS, HEADERS, q, amount)? {
         let h = beth.rlp.decode_header(raw) catch { e => fail from_rlp(e) }
-        if out.len() == amount || beth.rlp.header_hash(h) != want { fail .Malformed }
+        if beth.rlp.header_hash(h) != want { fail .Malformed }
         want = h.parent_hash
         out.push(h)
     }
@@ -534,8 +535,7 @@ priv fn bodies(mut p: Peer, headers: Vec<beth.primitives.Header>) -> Vec<beth.pr
     let q: Vec<u8> = []
     for h in headers { beth.rlp.put_bytes(mut q, beth.rlp.header_hash(h).bytes) }
     beth.rlp.wrap_list(mut q, 0)
-    let raw = request(mut p, GET_BODIES, BODIES, q)?
-    if raw.len() > headers.len() { fail .Malformed }
+    let raw = request(mut p, GET_BODIES, BODIES, q, headers.len())?
     let out: Vec<beth.primitives.Block> = []
     for i in 0..raw.len() { out.push(beth.rlp.decode_body(headers[i], raw[i]) catch { e => fail from_rlp(e) }) }
     out
