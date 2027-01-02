@@ -1,0 +1,109 @@
+namespace beth.net
+
+/// A Hello body with these capabilities.
+priv fn hello_with(caps: Vec<(str, u64)>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_u64(mut b, 5)
+    beth.rlp.put_bytes(mut b, b"x")
+    let list = b.len()
+    for c in caps {
+        let at = b.len()
+        beth.rlp.put_bytes(mut b, std.bytes.of_str(c.0))
+        beth.rlp.put_u64(mut b, c.1)
+        beth.rlp.wrap_list(mut b, at)
+    }
+    beth.rlp.wrap_list(mut b, list)
+    beth.rlp.put_u64(mut b, 0)
+    beth.rlp.put_bytes(mut b, [0; 64])
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+test "snap/2 is offered and recognised beside eth" {
+    let mine = hello(Identity { secret: uint.U256.from_u64(5), client: "x", config: rules() })?
+    assert read_hello(mine)? == ("x", 69, true)
+    assert read_hello(hello_with([("eth", 68), ("snap", 1)]))? == ("x", 68, false)
+    assert read_hello(hello_with([("eth", 69), ("snap", 1), ("snap", 2)]))? == ("x", 69, true)
+    assert read_hello(hello_with([("snap", 2), ("eth", 68)]))? == ("x", 68, true)
+    assert (try { read_hello(hello_with([("snap", 2)]))? }) is .Err(.Incompatible)
+    assert snap_offset(68) == 33 && snap_offset(69) == 34
+}
+
+test "no other capability passes for snap/2" {
+    for v in [0u64, 1, 3, 258, 1 << 32 | 2, std.u64.MAX] { assert read_hello(hello_with([("eth", 69), ("snap", v)]))? == ("x", 69, false) }
+    for name in ["", "sna", "snap2", "SNAP", "snap".repeat(10_000)] { assert read_hello(hello_with([("eth", 69), (name.clone(), 2)]))? == ("x", 69, false) }
+    // A version of 2^64 + 2 does not fit and is not cut down to 2.
+    let huge = b"\xdb\x05x\xd6\xc5\x83eth\x45\xcf\x84snap\x89\x01\0\0\0\0\0\0\0\x02\x80\x80"
+    assert (try { read_hello(huge)? }) is .Err(.Malformed)
+}
+
+/// One direction of a connection, kept in memory.
+priv struct Pipe { bytes: Vec<u8> }
+
+/// The side that reads `inbound` and writes `outbound`. A read past what was written finds the other side gone.
+priv layer Pipes(inbound: view Shared<Mutex<Pipe>>, outbound: view Shared<Mutex<Pipe>>): Wire {
+    fn read(n: u64) -> Vec<u8> fails { Error } {
+        Shared.with_mutex(inbound) { mut p =>
+            if p.bytes.len() < n { fail Error.Closed }
+            let out = p.bytes.slice(0, n)
+            p.bytes = p.bytes.slice(n, p.bytes.len())
+            out
+        }
+    }
+    fn write(bytes: [u8]) fails { Error } { Shared.with_mutex(outbound) { mut p => p.bytes.push_bytes(bytes) } }
+}
+
+/// `id` and then `rest`, in a list.
+priv fn reply_of(id: u64, rest: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_u64(mut b, id)
+    b.push_bytes(rest)
+    beth.rlp.wrap_list(mut b, 0)
+    b
+}
+
+test "an exchange passes over other ids, answers meanwhile and returns every item" {
+    provide { beth.db.Store.Memory, std.tasks.Tasks.Deterministic } {
+        let _ = make_chain(1)?
+        let secrets = [uint.U256.from_u64(5), uint.U256.from_u64(6)]
+        let keys = [beth.crypto.public_key(secrets[0])?, beth.crypto.public_key(secrets[1])?]
+        let ea = entropy(EPH_A, NONCE_A, 3)
+        let auth = make_auth(secrets[0], keys[1], ea)?
+        let (ack, theirs) = make_ack(read_auth(secrets[1], auth)?, auth, entropy(EPH_B, NONCE_B, 5))?
+        let mine = read_ack(secrets[0], ack, auth, ea)?
+        let to_me = Shared.new_mutex(Pipe { bytes: [] })
+        defer Shared.release_mutex(move to_me)
+        let to_them = Shared.new_mutex(Pipe { bytes: [] })
+        defer Shared.release_mutex(move to_them)
+        provide { Pipes(to_them, to_me) } {
+            Wire.write(theirs.seal(HELLO, hello_with([("eth", 69), ("snap", 2)]))?)?
+            send(mut theirs, STATUS, status(rules(), chain_tip()?, 69))?
+            // Request 1: a reply to another request and a question come first.
+            send(mut theirs, 35, reply_of(9, b"\xc1\x07"))?
+            send(mut theirs, GET_HEADERS, header_query(.Err(1), 1, 0, 0))?
+            send(mut theirs, 35, reply_of(1, b"\xc1\x01\x02\xc0"))?
+            // Requests 2 to 6, for `eth`: a good list, what may follow it, and replies without one.
+            send(mut theirs, HEADERS, reply_of(2, b"\xc2\x01\x02"))?
+            send(mut theirs, HEADERS, reply_of(3, b"\xc1\x01\x05\xc5"))?
+            send(mut theirs, HEADERS, reply_of(4, b"\xc0"))?
+            send(mut theirs, HEADERS, reply_of(5, b""))?
+            send(mut theirs, HEADERS, reply_of(6, b"\x01"))?
+        }
+        provide { Pipes(to_me, to_them) } {
+            let p = introduce(Identity { secret: secrets[0], client: "x", config: rules() }, mine, keys[1])?
+            assert p.has_snap() && p.snap == .Some(34)
+            assert exchange(mut p, 34, 35, [0xc0])? == [b"\xc1\x01".to_vec(), b"\x02".to_vec(), b"\xc0".to_vec()]
+            assert request(mut p, GET_HEADERS, HEADERS, [0xc0])? == [b"\x01".to_vec(), b"\x02".to_vec()]
+            assert request(mut p, GET_HEADERS, HEADERS, [0xc0])? == [b"\x01".to_vec()]
+            assert request(mut p, GET_HEADERS, HEADERS, [0xc0])?.is_empty()
+            for _ in 0..2 { assert (try { request(mut p, GET_HEADERS, HEADERS, [0xc0])? }) is .Err(.Malformed) }
+        }
+        provide { Pipes(to_them, to_me) } {
+            let (kind, _) = receive_raw(mut theirs)?
+            assert kind == HELLO && receive(mut theirs)?.0 == STATUS
+            assert receive(mut theirs)? == (34, reply_of(1, [0xc0]))
+            let (kind, body) = receive(mut theirs)?
+            assert kind == HEADERS && items_of(body)?.len() == 1
+        }
+    }
+}

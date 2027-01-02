@@ -24,13 +24,17 @@ pub struct Peer {
     pub client: str
     pub head: beth.primitives.B256
     priv next_request: u64
+    /// The number of `snap`'s first message, or `None` when the peer does not speak `snap/2`.
+    priv snap: Option<u64>
 }
+
+pub fn Peer.has_snap(p: Peer) -> bool { p.snap is .Some(_) }
 
 priv const HELLO: u64 = 0
 priv const DISCONNECT: u64 = 1
 priv const PING: u64 = 2
 priv const PONG: u64 = 3
-/// `eth` is the only shared capability, so it starts right after devp2p's own 16 ids.
+/// Shared capabilities are numbered in alphabetical order, so `eth` starts right after devp2p's own 16 ids.
 priv const ETH: u64 = 16
 priv const STATUS: u64 = ETH
 priv const GET_HEADERS: u64 = ETH + 3
@@ -160,9 +164,9 @@ priv fn hello(id: Identity) -> Vec<u8> fails { beth.crypto.KeyError } {
     beth.rlp.put_u64(mut b, 5)
     beth.rlp.put_bytes(mut b, std.bytes.of_str(id.client))
     let caps = b.len()
-    for v in [68u64, 69] {
+    for (name, v) in [("eth", 68u64), ("eth", 69), ("snap", 2)] {
         let at = b.len()
-        beth.rlp.put_bytes(mut b, b"eth")
+        beth.rlp.put_bytes(mut b, std.bytes.of_str(name))
         beth.rlp.put_u64(mut b, v)
         beth.rlp.wrap_list(mut b, at)
     }
@@ -173,9 +177,10 @@ priv fn hello(id: Identity) -> Vec<u8> fails { beth.crypto.KeyError } {
     b
 }
 
-/// The peer's name and the best `eth` version both sides have.
-priv fn read_hello(body: [u8]) -> (str, u64) fails { Error } {
+/// The peer's name, the best `eth` version both sides have, and whether the peer speaks `snap/2`.
+priv fn read_hello(body: [u8]) -> (str, u64, bool) fails { Error } {
     let best: u64 = 0
+    let snap = false
     let name: Vec<u8> = []
     try {
         let top = beth.rlp.Reader.new(body)
@@ -188,11 +193,15 @@ priv fn read_hello(body: [u8]) -> (str, u64) fails { Error } {
             let cap = c.bytes()?.to_vec()
             let v = c.u64()?
             if cap == b"eth" && (v == 68 || v == 69) { best = std.num.max(best, v) }
+            if cap == b"snap" && v == 2 { snap = true }
         }
     } catch { e => fail from_rlp(e) }
     if best == 0 { fail .Incompatible }
-    (std.text.from_utf8_lossy(name), best)
+    (std.text.from_utf8_lossy(name), best, snap)
 }
+
+/// `snap` comes after `eth`, which takes 17 numbers in version 68 and 18 in version 69.
+priv fn snap_offset(version: u64) -> u64 { ETH + if version == 68 { 17 } else { 18 } }
 
 /// Where our chain starts and how far it goes.
 pub struct ChainTip { pub genesis: beth.primitives.B256, pub genesis_time: u64, pub head: beth.primitives.B256, pub number: u64, pub time: u64 }
@@ -260,13 +269,13 @@ priv fn introduce(id: Identity, move s: Session, key: beth.crypto.PublicKey) -> 
     let (kind, body) = receive_raw(mut session)?
     if kind == DISCONNECT { fail .Disconnected(reason(body)) }
     if kind != HELLO { fail .Malformed }
-    let (client, version) = read_hello(body)?
+    let (client, version, snap) = read_hello(body)?
     let tip = chain_tip() catch { e => fail .Store(e) }
     send(mut session, STATUS, status(id.config, tip, version))?
     let (kind, body) = receive(mut session)?
     if kind != STATUS { fail .Malformed }
     let head = read_status(id.config, tip, version, body)?
-    Peer { session, version, key, client, head, next_request: 1 }
+    Peer { session, version, key, client, head, next_request: 1, snap: if snap { .Some(snap_offset(version)) } else { .None } }
 }
 
 priv fn read_packet() -> Vec<u8> needs { Wire } fails { Error } {
@@ -444,8 +453,9 @@ priv fn put_receipts(mut out: Vec<u8>, rs: Vec<beth.primitives.Receipt>, version
 
 // ---- asking for blocks ----
 
-/// Sends a request and returns the items of the reply that carries its id. What the peer asks meanwhile is answered.
-priv fn request(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>) -> Vec<Vec<u8>> needs { Wire, beth.db.Store } fails { Error } {
+/// Sends a request and returns what follows the id in the reply that carries it, item by item, up to the first
+/// that is not valid RLP. What the peer asks meanwhile is answered.
+priv fn exchange(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>) -> Vec<Vec<u8>> needs { Wire, beth.db.Store } fails { Error } {
     let id = p.next_request
     p.next_request += 1
     let b: Vec<u8> = []
@@ -465,12 +475,29 @@ priv fn request(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>) -> Vec<Vec<u
             let top = beth.rlp.Reader.new(body)
             let r = top.list()?
             matches = r.u64()? == id
-            let items = r.list()?
-            while matches && !items.is_done() { out.push(items.raw()?.to_vec()) }
+            while matches && !r.is_done() {
+                out.push((r.raw() catch {
+                    beth.rlp.Error.Truncated | beth.rlp.Error.NonCanonical => break
+                    e => fail e
+                }).to_vec())
+            }
         } catch { e => fail from_rlp(e) }
         if matches { return out }
     }
     fail .Closed
+}
+
+/// Sends an `eth` request and returns the items of the list in its reply. Anything after the list is ignored.
+priv fn request(mut p: Peer, kind: u64, reply: u64, query: Vec<u8>) -> Vec<Vec<u8>> needs { Wire, beth.db.Store } fails { Error } {
+    let content = exchange(mut p, kind, reply, query)?
+    if content.is_empty() { fail .Malformed }
+    let out: Vec<Vec<u8>> = []
+    try {
+        let top = beth.rlp.Reader.new(content[0])
+        let items = top.list()?
+        while !items.is_done() { out.push(items.raw()?.to_vec()) }
+    } catch { e => fail from_rlp(e) }
+    out
 }
 
 /// Up to `amount` headers from the block `from` back towards genesis, newest first. Each one hashes to what
