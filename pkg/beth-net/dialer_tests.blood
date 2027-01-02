@@ -53,6 +53,72 @@ test "a node that fails waits longer each time" {
     assert d.next(now + 600 * MINUTES) is .Some(p) && p.ip == 0x08080901
 }
 
+test "a full node is asked again every two minutes or so" {
+    let d = Dialer.new([], KEY)
+    let n = prospect(1, 0x08080801)
+    d.offer(n, 0)
+    let now: u64 = 0
+    let waits: std.Set<u64> = .new()
+    for _ in 0..500 {
+        assert d.next(now) is .Some(_)
+        assert d.tally() == Tally { known: 1, open: 1, full: 0 }
+        d.done(n.id, .Full, now)
+        assert d.tally() == Tally { known: 1, open: 0, full: 1 }
+        let .Some(p) = d.prospects.get_cloned(n.id) else { fail std.NotFound {} }
+        assert d.next(p.not_before - 1) is .None
+        let wait = p.not_before - now
+        assert wait >= 2 * MINUTES && wait <= 2 * MINUTES + 30_000
+        waits.insert(wait)
+        now = p.not_before
+    }
+    assert waits.len() >= 100
+    // It never failed, so its first failure costs a minute, and being full later forgives none.
+    for wait in [1u64, 2, 4] {
+        assert d.next(now) is .Some(_)
+        d.done(n.id, .Failed, now)
+        assert d.tally() == Tally { known: 1, open: 0, full: 0 }
+        assert d.next(now + wait * MINUTES - 1) is .None
+        now += wait * MINUTES
+    }
+    assert d.next(now) is .Some(_)
+    d.done(n.id, .Full, now)
+    let .Some(p) = d.prospects.get_cloned(n.id) else { fail std.NotFound {} }
+    assert p.failures == 3 && p.not_before >= now + 2 * MINUTES && p.not_before <= now + 2 * MINUTES + 30_000
+    assert d.next(p.not_before) is .Some(_)
+    d.done(n.id, .Served, p.not_before)
+    assert d.tally() == Tally { known: 1, open: 0, full: 0 }
+}
+
+test "a full node makes way for one that was never tried" {
+    let d = Dialer.new([], KEY)
+    let full = prospect(1, 0x08080801)
+    d.offer(full, 1)
+    assert d.next(1) is .Some(_)
+    d.done(full.id, .Full, 1)
+    d.offer(prospect(2, 0x08080901), 10 * MINUTES)
+    assert d.next(10 * MINUTES) is .Some(p) && p.ip == 0x08080901
+    assert d.next(10 * MINUTES) is .Some(p) && p.id == full.id
+}
+
+test "full nodes do not keep others out of the list" {
+    let d = Dialer.new([], KEY)
+    for n in 0..MAX_PROSPECTS { d.offer(prospect(n, 0x7f000001), 1) }
+    for _ in 0..MAX_PROSPECTS / 2 {
+        let n = d.next(2) ?? fail std.NotFound {}
+        d.done(n.id, .Full, 2)
+    }
+    let failed = d.next(2) ?? fail std.NotFound {}
+    d.done(failed.id, .Failed, 2)
+    assert d.tally() == Tally { known: MAX_PROSPECTS, open: 0, full: MAX_PROSPECTS / 2 }
+    // The one that failed goes first, then full ones rather than those never tried.
+    d.offer(prospect(5000, 0x7f000001), 3)
+    assert !d.prospects.contains(failed.id)
+    assert d.tally() == Tally { known: MAX_PROSPECTS, open: 0, full: MAX_PROSPECTS / 2 }
+    for n in 5001..5011u64 { d.offer(prospect(n, 0x7f000001), 3) }
+    for n in 5000..5011u64 { assert d.prospects.contains(prospect(n, 0).id) }
+    assert d.tally() == Tally { known: MAX_PROSPECTS, open: 0, full: MAX_PROSPECTS / 2 - 10 }
+}
+
 test "the list of prospects is bounded, and those that failed make way" {
     let d = Dialer.new([], KEY)
     for n in 0..MAX_PROSPECTS { d.offer(prospect(n, 0x0a000000 + n.to_u32()), n) }
@@ -74,6 +140,12 @@ test "more nodes are wanted until the sessions are filled" {
     assert !d.is_short(2, 1)
     d.done(a.id, .Failed, 1)
     assert d.is_short(2, 1)
+    // A node that waits because it is full fills no session either.
+    let f = Dialer.new([], KEY)
+    for n in 0..4u64 { f.offer(prospect(n, 0x7f000001), 1) }
+    let b = f.next(1) ?? fail std.NotFound {}
+    f.done(b.id, .Full, 1)
+    assert f.is_short(2, 1) && !f.is_short(2, 3 * MINUTES)
 }
 
 test "the built-in nodes to start from are sound" {

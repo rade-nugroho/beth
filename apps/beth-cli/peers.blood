@@ -357,18 +357,19 @@ priv fn seek(id: beth.net.Identity, dialer: view Shared<Mutex<beth.net.Dialer>>,
         let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: n.ip }, port: n.tcp }
         let began = std.sys.Clock.now()
         // Most nodes have no room for one more, so a visit that never became a session is not reported.
-        let useless = try {
+        let refused: Option<beth.net.Visit> = try {
             visit(id, n.key, addr, me, turns, node, urgent, crew, MAX_LACKS)?
-            false
+            .None
         } catch {
             Problem { text } => {
                 say("peer $addr: $text")
-                false
+                .None
             }
-            std.sys.IoError { .. } => false
-            why => is_useless(why)
+            std.sys.IoError { .. } => .None
+            beth.net.Error.Disconnected(4) => .Some(.Full)
+            why => if is_useless(why) { .Some(.Useless) } else { .None }
         }
-        let ended: beth.net.Visit = if useless { .Useless } else if std.sys.Clock.now() > began + WORTH_KEEPING { .Served } else { .Failed }
+        let ended: beth.net.Visit = refused ?? if std.sys.Clock.now() > began + WORTH_KEEPING { .Served } else { .Failed }
         Shared.with_mutex(dialer) { mut d => d.done(n.id, ended, millis_now()) }
     }
 }

@@ -12,6 +12,9 @@ priv const OPEN_PER_16: u64 = 4
 /// Wait before a node is dialled again. It doubles with each failure, up to the longest.
 priv const REDIAL_AFTER: u64 = 1 * MINUTES
 priv const REDIAL_AT_LATEST: u64 = 60 * MINUTES
+/// Wait before a full node is asked again, and the most added to it at random.
+priv const REDIAL_FULL: u64 = 2 * MINUTES
+priv const REDIAL_SPREAD: u64 = 30_000
 /// Wait for a node on another chain or without a protocol in common.
 priv const REDIAL_USELESS: u64 = 12 * 60 * MINUTES
 
@@ -20,21 +23,34 @@ priv const REDIAL_USELESS: u64 = 12 * 60 * MINUTES
 pub enum Visit {
     /// It was a peer for a while.
     Served
-    /// It did not answer, had no room or left soon.
+    /// It is a peer, but had no room (devp2p reason 4).
+    Full
+    /// It did not answer or left soon.
     Failed
     /// It cannot be a peer of ours.
     Useless
 }
 
-priv struct Prospect { node: Node, open: bool, failures: u64, tried: u64, not_before: u64 }
+/// How the nodes stand that could be dialled.
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    pub known: u64
+    /// Nodes being dialled or in session.
+    pub open: u64
+    /// Nodes that had no room when last asked.
+    pub full: u64
+}
+
+priv struct Prospect { node: Node, open: bool, full: bool, failures: u64, tried: u64, not_before: u64 }
 
 pub struct Dialer {
     /// Ourselves and the nodes that are dialled anyway.
     priv named: Vec<Node>
     priv prospects: std.SecureMap<beth.primitives.B256, Prospect>
+    priv key: std.crypto.SipKey
 }
 
-pub fn Dialer.new(move named: Vec<Node>, key: std.crypto.SipKey) -> Dialer { Dialer { named, prospects: std.SecureMap.with_key(key) } }
+pub fn Dialer.new(move named: Vec<Node>, key: std.crypto.SipKey) -> Dialer { Dialer { named, prospects: std.SecureMap.with_key(key), key } }
 
 /// Takes note of a node. Times are in milliseconds and never go back.
 pub fn Dialer.offer(mut d: Dialer, node: Node, now: u64) {
@@ -48,15 +64,15 @@ pub fn Dialer.offer(mut d: Dialer, node: Node, now: u64) {
     let worst: Option<Prospect> = .None
     for p in d.prospects.values_view() {
         if p.node.ip >> 8 == node.ip >> 8 { near += 1 }
-        // Those that failed most go first, and among them those that have waited longest.
-        if !p.open && (worst is .None || (worst is .Some(w) && (p.failures > w.failures || p.failures == w.failures && p.not_before < w.not_before))) { worst = .Some(p) }
+        // Those that failed most go first, then full ones, and among them those that have waited longest.
+        if !p.open && (worst is .None || (worst is .Some(w) && (p.failures > w.failures || p.failures == w.failures && (p.full && !w.full || p.full == w.full && p.not_before < w.not_before)))) { worst = .Some(p) }
     }
     if near >= PROSPECTS_PER_SUBNET && !is_local(node.ip) { return }
     if d.prospects.len() >= MAX_PROSPECTS {
         let .Some(w) = worst else { return }
         let _ = d.prospects.remove(w.node.id)
     }
-    d.prospects.insert(node.id, Prospect { node: node.clone(), open: false, failures: 0, tried: 0, not_before: now })
+    d.prospects.insert(node.id, Prospect { node: node.clone(), open: false, full: false, failures: 0, tried: 0, not_before: now })
 }
 
 /// Whether the address ranges of `ip` have room for one more session.
@@ -83,7 +99,7 @@ pub fn Dialer.next(mut d: Dialer, now: u64) -> Option<Node> {
     }
     let .Some(p) = best else { return .None }
     let node = p.node.clone()
-    d.prospects.insert(node.id, Prospect { open: true, tried: now, ..p })
+    d.prospects.insert(node.id, Prospect { open: true, full: false, tried: now, ..p })
     .Some(node)
 }
 
@@ -91,10 +107,26 @@ pub fn Dialer.done(mut d: Dialer, id: beth.primitives.B256, visit: Visit, now: u
     let .Some(p) = d.prospects.get_cloned(id) else { return }
     let wait = match visit {
         .Served => REDIAL_AFTER
+        // Spread out, so that nodes found together are not all asked at once.
+        .Full => REDIAL_FULL + d.key.hash13_le(d.key.hash13(id.bytes) ^ now, 8) % (REDIAL_SPREAD + 1)
         .Failed => std.num.min(REDIAL_AFTER << std.num.min(p.failures, 6), REDIAL_AT_LATEST)
         .Useless => REDIAL_USELESS
     }
-    d.prospects.insert(id, Prospect { open: false, failures: if visit == .Served { 0 } else { p.failures + 1 }, not_before: now + wait, ..p })
+    let failures = match visit {
+        .Served => 0
+        .Full => p.failures
+        .Failed | .Useless => p.failures + 1
+    }
+    d.prospects.insert(id, Prospect { open: false, full: visit == .Full, failures, not_before: now + wait, ..p })
+}
+
+pub fn Dialer.tally(d: Dialer) -> Tally {
+    let t = Tally { known: d.prospects.len(), open: 0, full: 0 }
+    for p in d.prospects.values_view() {
+        if p.open { t.open += 1 }
+        if p.full { t.full += 1 }
+    }
+    t
 }
 
 /// Whether fewer than `slots` sessions are open and there are too few nodes to fill the rest with.

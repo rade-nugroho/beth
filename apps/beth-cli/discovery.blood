@@ -41,7 +41,7 @@ priv fn discover(settings: beth.net.Settings, fd: view std.os.Fd, dialer: view S
         let buf = std.bytes.Bytes.new()
         let follow_at: u64 = 0
         let report_at: u64 = 0
-        let reported: Option<beth.net.Census> = .None
+        let reported: Option<(beth.net.Census, beth.net.Tally)> = .None
         while !std.tasks.scope_cancelled() {
             let now = std.sys.Clock.now()
             if now >= follow_at {
@@ -64,14 +64,15 @@ priv fn discover(settings: beth.net.Settings, fd: view std.os.Fd, dialer: view S
             }
             d.tick()
             let found = d.take_found()
-            d.hungry = Shared.with_mutex(dialer) { mut x =>
+            let (hungry, tally) = Shared.with_mutex(dialer) { mut x =>
                 for n in found { x.offer(n, millis_now()) }
-                x.is_short(slots, millis_now())
+                (x.is_short(slots, millis_now()), x.tally())
             }
+            d.hungry = hungry
             let census = d.census()
-            if now >= report_at && reported != .Some(census) {
-                say("discovery: ${census.table} nodes in the table; of ${census.answered} that answered, ${census.fitting} are on this chain")
-                reported = .Some(census)
+            if now >= report_at && reported != .Some((census, tally)) {
+                say("discovery: ${census.table} nodes in the table; of ${census.answered} that answered, ${census.fitting} are on this chain; ${tally.known} nodes to dial, ${tally.full} of them full, ${tally.open} in session")
+                reported = .Some((census, tally))
                 report_at = now + REPORT_EVERY
             }
         }
