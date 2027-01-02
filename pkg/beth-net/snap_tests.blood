@@ -81,6 +81,8 @@ test "an exchange passes over other ids, answers meanwhile and returns every ite
             // Request 1: a reply to another request and a question come first.
             send(mut theirs, 35, reply_of(9, b"\xc1\x07"))?
             send(mut theirs, GET_HEADERS, header_query(.Err(1), 1, 0, 0))?
+            let ranges = reply_of(7, account_query(beth.primitives.B256.ZERO, beth.primitives.B256.ZERO, LAST_KEY, 1))
+            send(mut theirs, 34, ranges)?
             send(mut theirs, 35, reply_of(1, b"\xc1\x01\x02\xc0"))?
             // Requests 2 to 6, for `eth`: a good list, what may follow it, and replies without one.
             send(mut theirs, HEADERS, reply_of(2, b"\xc2\x01\x02"))?
@@ -88,6 +90,8 @@ test "an exchange passes over other ids, answers meanwhile and returns every ite
             send(mut theirs, HEADERS, reply_of(4, b"\xc0"))?
             send(mut theirs, HEADERS, reply_of(5, b""))?
             send(mut theirs, HEADERS, reply_of(6, b"\x01"))?
+            // A late reply, a number past `snap`'s last, one `snap/2` no longer has, and `snap` to a side that does not speak it.
+            for kind in [43u64, 44, 40, 34] { send(mut theirs, kind, ranges)? }
         }
         provide { Pipes(to_me, to_them) } {
             let p = introduce(Identity { secret: secrets[0], client: "x", config: rules() }, mine, keys[1])?
@@ -97,6 +101,10 @@ test "an exchange passes over other ids, answers meanwhile and returns every ite
             assert request(mut p, GET_HEADERS, HEADERS, [0xc0])? == [b"\x01".to_vec()]
             assert request(mut p, GET_HEADERS, HEADERS, [0xc0])?.is_empty()
             for _ in 0..2 { assert (try { request(mut p, GET_HEADERS, HEADERS, [0xc0])? }) is .Err(.Malformed) }
+            for _ in 0..2 { p.turn()? }
+            assert (try { p.turn()? }) is .Err(.Malformed)
+            p.snap = .None
+            p.turn()?
         }
         provide { Pipes(to_them, to_me) } {
             let (kind, _) = receive_raw(mut theirs)?
@@ -104,6 +112,398 @@ test "an exchange passes over other ids, answers meanwhile and returns every ite
             assert receive(mut theirs)? == (34, reply_of(1, [0xc0]))
             let (kind, body) = receive(mut theirs)?
             assert kind == HEADERS && items_of(body)?.len() == 1
+            assert receive(mut theirs)? == (35, reply_of(7, b"\xc0\xc0"))
+            for _ in 2..7 { assert receive(mut theirs)?.0 == GET_HEADERS }
+            assert (try { receive(mut theirs)? }) is .Err(.Closed)
         }
+    }
+}
+
+/// The hashed address of account `i` in `make_state`.
+priv fn who(i: u64) -> beth.primitives.B256 { beth.primitives.keccak(beth.primitives.Address.from_low_u64(i).bytes) }
+
+/// The code of account `i` in `make_state`, which for 4 and 5 is the same.
+priv fn code_of(i: u64) -> Vec<u8> { if i == 3 { b"three".to_vec() } else { b"four and five".to_vec() } }
+
+/// A state of 300 accounts. Number 0 to 2 have 1, 40 and 3,000 slots, 3 to 5 have code (4 and 5 the same), the rest a balance only.
+/// Returns its root and the accounts sorted by hash.
+priv fn make_state() -> (beth.primitives.B256, Vec<(beth.primitives.B256, beth.trie.Account)>) needs { beth.db.Store } fails { beth.db.Error } {
+    let state = beth.trie.Trie.empty()
+    let out: Vec<(beth.primitives.B256, beth.trie.Account)> = []
+    for i in 0..300 {
+        let a = beth.trie.Account.EMPTY
+        a.balance = uint.U256.from_u64(i + 1)
+        if i < 3 {
+            let t = beth.trie.Trie.storage_at(who(i), beth.trie.EMPTY_ROOT)
+            for slot in 0..[1u64, 40, 3000][i] { t.set_slot(uint.U256.from_u64(slot), uint.U256.from_u64(slot * 1000 + i + 1))? }
+            a.storage_root = t.commit()?
+        } else if i < 6 {
+            let code = code_of(i)
+            a.code_hash = beth.primitives.keccak(code)
+            beth.db.Store.put(.Code, a.code_hash.bytes, code)?
+        }
+        state.insert(who(i).bytes, a.encode())?
+        out.push((who(i), a))
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    (state.commit()?, out)
+}
+
+/// The items of a list, with their headers.
+priv fn items_in(raw: [u8]) -> Vec<Vec<u8>> fails { beth.rlp.Error } {
+    let top = beth.rlp.Reader.new(raw)
+    let r = top.list()?
+    top.finish()?
+    let out: Vec<Vec<u8>> = []
+    while !r.is_done() { out.push(r.raw()?.to_vec()) }
+    out
+}
+
+/// The byte strings of a list.
+priv fn strings_in(raw: [u8]) -> Vec<Vec<u8>> fails { beth.rlp.Error } {
+    let top = beth.rlp.Reader.new(raw)
+    let r = top.list()?
+    let out: Vec<Vec<u8>> = []
+    while !r.is_done() { out.push(r.bytes()?.to_vec()) }
+    out
+}
+
+/// The parts of an answer after the id, which must be 5.
+priv fn parts_of(reply: Option<(u64, Vec<u8>)>, kind: u64) -> Vec<Vec<u8>> fails { Error } {
+    let .Some((got, body)) = reply else { fail .Malformed }
+    let parts = items_in(body) catch { e => fail from_rlp(e) }
+    if got != kind || parts.is_empty() || parts[0] != b"\x05" { fail .Malformed }
+    parts.slice(1, parts.len())
+}
+
+/// The accounts of an answer as the state trie holds them.
+priv fn accounts_in(raw: [u8]) -> Vec<beth.trie.Leaf> fails { beth.rlp.Error } {
+    let out: Vec<beth.trie.Leaf> = []
+    for item in items_in(raw)? {
+        let top = beth.rlp.Reader.new(item)
+        let r = top.list()?
+        let key = r.b256()?
+        out.push(beth.trie.Leaf { key, value: read_slim(mut r)?.encode() })
+        r.finish()?
+    }
+    out
+}
+
+/// The slots of each account of an answer: keys, and values as the storage trie holds them.
+priv fn slots_in(raw: [u8]) -> Vec<Vec<(beth.primitives.B256, Vec<u8>)>> fails { beth.rlp.Error } {
+    let out: Vec<Vec<(beth.primitives.B256, Vec<u8>)>> = []
+    for account in items_in(raw)? {
+        let own: Vec<(beth.primitives.B256, Vec<u8>)> = []
+        for item in items_in(account)? {
+            let top = beth.rlp.Reader.new(item)
+            let r = top.list()?
+            own.push((r.b256()?, r.bytes()?.to_vec()))
+            r.finish()?
+        }
+        out.push(own)
+    }
+    out
+}
+
+/// Whether the storage holds more after these slots, which must be all it has from `from` to the last of them.
+priv fn more_slots(root: beth.primitives.B256, from: beth.primitives.B256, slots: Vec<(beth.primitives.B256, Vec<u8>)>, proof: Vec<Vec<u8>>) -> bool fails { beth.trie.BadRange } {
+    beth.trie.check_range(root, from, slots.map({ s => beth.trie.Leaf { key: s.0, value: s.1.clone() } }), proof)?
+}
+
+/// Asks for slots with `from` and `limit` as they stand in the message.
+priv fn slots_between(root: beth.primitives.B256, accounts: Vec<beth.primitives.B256>, from: [u8], limit: [u8], max_bytes: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_bytes(mut b, root.bytes)
+    let list = b.len()
+    for a in accounts { beth.rlp.put_bytes(mut b, a.bytes) }
+    beth.rlp.wrap_list(mut b, list)
+    beth.rlp.put_bytes(mut b, from)
+    beth.rlp.put_bytes(mut b, limit)
+    beth.rlp.put_u64(mut b, max_bytes)
+    b
+}
+
+/// The parts of this node's answer to a question of this kind.
+priv fn query_parts(kind: u64, query: [u8]) -> Vec<Vec<u8>> needs { beth.db.Store } fails { Error } {
+    parts_of(answer_snap(kind, reply_of(5, query))?, kind + 1)?
+}
+
+/// Whether an answer used up `max_bytes` and then held at most one leaf more, give or take the headers, and two proofs of 65 nodes.
+priv fn fills(parts: Vec<Vec<u8>>, max_bytes: u64) -> bool {
+    parts[0].len() >= max_bytes && parts[0].len() <= max_bytes + max_bytes / 20 + 200 && parts[1].len() <= 130 * 540
+}
+
+test "a slim account is read as it was written" {
+    let some = beth.primitives.keccak(b"some")
+    let empty = beth.trie.Account.EMPTY
+    let stored = beth.trie.Account { nonce: 1, balance: uint.U256.from_u64(300), storage_root: some, code_hash: empty.code_hash }
+    let coded = beth.trie.Account { nonce: std.u64.MAX, balance: uint.U256.MAX, storage_root: empty.storage_root, code_hash: some }
+    let both = beth.trie.Account { nonce: 0, balance: uint.U256.ZERO, storage_root: some, code_hash: beth.primitives.B256.ZERO }
+    for (a, size) in [(empty, 5u64), (stored, 39), (coded, 78), (both, 70)] {
+        let b: Vec<u8> = []
+        put_slim(mut b, a)
+        assert b.len() == size
+        let r = beth.rlp.Reader.new(b)
+        assert read_slim(mut r)? == a && r.is_done()
+        // The account as the trie holds it names both hashes whole.
+        let whole = a.encode()
+        let r = beth.rlp.Reader.new(whole)
+        assert read_slim(mut r)? == a && r.is_done()
+    }
+    let b: Vec<u8> = []
+    put_slim(mut b, empty)
+    assert b == b"\xc4\x80\x80\x80\x80"
+    let broken: Vec<Vec<u8>> = [b"\xc3\x80\x80\x80", b"\xc5\x80\x80\x80\x80\x80", b"\xc4\x80\x80\x01\x80", b"\xc4\x80\x80\x80\xc0", b"\x80"]
+    for bad in broken {
+        let r = beth.rlp.Reader.new(bad)
+        assert (try { read_slim(mut r)? }) is .Err(_)
+    }
+}
+
+test "account ranges are what the state holds, with a proof" {
+    let zero = beth.primitives.B256.ZERO
+    provide { beth.db.Store.Memory } {
+        let (root, all) = make_state()?
+        let n = all.len()
+        let after = beth.primitives.B256.from_word(all[n - 1].0.to_word().wrapping_add(uint.U256.ONE))
+        // Where to start, where to stop, the bytes, and which accounts come back.
+        let cases = [
+            (zero, LAST_KEY, 0u64, 0u64, 1u64), (zero, LAST_KEY, 1, 0, 1), (zero, LAST_KEY, std.u64.MAX, 0, n), (all[7].0, LAST_KEY, 0, 7, 8)
+            (all[7].0, all[9].0, std.u64.MAX, 7, 10), (all[7].0, zero, std.u64.MAX, 7, 8), (after, LAST_KEY, std.u64.MAX, n, n), (LAST_KEY, zero, 0, n, n)
+        ]
+        for c in cases {
+            let parts = query_parts(0, account_query(root, c.0, c.1, c.2))?
+            assert parts.len() == 2
+            let got = accounts_in(parts[0])?
+            assert got.len() == c.4 - c.3
+            for i in 0..got.len() { assert got[i].key == all[c.3 + i].0 && got[i].value == all[c.3 + i].1.encode() }
+            let proof = strings_in(parts[1])?
+            assert !proof.is_empty() && beth.trie.check_range(root, c.0, got, proof)? == (c.4 < n)
+        }
+        let some = accounts_in(query_parts(0, account_query(root, zero, LAST_KEY, 2000))?[0])?
+        assert some.len() > 10 && some.len() < 30
+    }
+}
+
+test "slots come account by account, with a proof where one is cut" {
+    let zero = beth.primitives.B256.ZERO
+    provide { beth.db.Store.Memory } {
+        let (root, all) = make_state()?
+        let roots: Vec<beth.primitives.B256> = []
+        for i in 0..3 { roots.push((all.find({ x => x.0 == who(i) }) ?? fail std.NotFound {}).1.storage_root) }
+
+        let parts = query_parts(2, slot_query(root, [who(0), who(1), who(2)], zero, 2000))?
+        let got = slots_in(parts[0])?
+        let proof = strings_in(parts[1])?
+        assert parts.len() == 2 && got.len() == 3 && got[0].len() == 1 && got[1].len() == 40 && got[2].len() > 1 && !proof.is_empty()
+        for i in 0..2 { assert !more_slots(roots[i], zero, got[i], [])? }
+        assert more_slots(roots[2], zero, got[2], proof)?
+        let first = beth.rlp.Reader.new(got[0][0].1)
+        assert first.u64()? == 1
+
+        // Whole storages need no proof, also when a limit falls on the last slot. It counts for the first account only.
+        let last = got[1][39].0
+        for q in [slot_query(root, [who(0)], zero, 0), slots_between(root, [who(0)], [], [], std.u64.MAX)] {
+            let parts = query_parts(2, q)?
+            assert slots_in(parts[0])? == [got[0].clone()] && parts[1] == b"\xc0"
+        }
+        let parts = query_parts(2, slots_between(root, [who(1), who(2)], [], last.bytes, std.u64.MAX))?
+        let both = slots_in(parts[0])?
+        assert both.len() == 2 && both[0] == got[1] && both[1].len() == 3000 && parts[1] == b"\xc0"
+        assert !more_slots(roots[2], zero, both[1], [])?
+
+        // A start after zero or an early end is proven, and nothing follows.
+        for (from, limit, a, b) in [(got[1][5].0, LAST_KEY, 5u64, 40u64), (zero, zero, 0, 1), (got[1][5].0, got[1][8].0, 5, 9), (LAST_KEY, LAST_KEY, 40, 40)] {
+            let parts = query_parts(2, slots_between(root, [who(1), who(0)], from.bytes, limit.bytes, std.u64.MAX))?
+            let own = got[1].slice(a, b)
+            assert slots_in(parts[0])? == got.slice(1, if a == b { 1 } else { 2 }).map({ _ => own.clone() })
+            let proof = strings_in(parts[1])?
+            assert !proof.is_empty() && more_slots(roots[1], from, own, proof)? == (b < 40)
+        }
+        // The same for the bytes: the first account may fill them to the last slot.
+        for max_bytes in [0u64, 1] {
+            let parts = query_parts(2, slot_query(root, [who(1), who(0)], zero, max_bytes))?
+            let proof = strings_in(parts[1])?
+            assert slots_in(parts[0])? == [got[1].slice(0, 1)] && more_slots(roots[1], zero, got[1].slice(0, 1), proof)?
+            assert slots_in(query_parts(2, slot_query(root, [who(0), who(1)], zero, max_bytes))?[0])?.len() == 1
+        }
+
+        // A storage that takes exactly the bytes allowed is the last, and one byte more lets the next begin.
+        let size = items_in(query_parts(2, slot_query(root, [who(0)], zero, 0))?[0])?[0].len()
+        for more in [0u64, 1] { assert slots_in(query_parts(2, slot_query(root, [who(0), who(1)], zero, size + more))?[0])?.len() == 1 + more }
+
+        // Accounts without slots add nothing and do not use up the bytes. One that does not exist ends the answer.
+        assert slots_in(query_parts(2, slot_query(root, [who(3), who(0), who(6), who(1)], zero, 2000))?[0])? == got.slice(0, 2)
+        assert slots_in(query_parts(2, slot_query(root, [who(3), who(0)], zero, 0))?[0])? == got.slice(0, 1)
+        assert query_parts(2, slot_query(root, [who(0), who(300), who(1)], zero, 2000))? == query_parts(2, slot_query(root, [who(0)], zero, 2000))?
+        let absent: Vec<Vec<beth.primitives.B256>> = [[who(300)], [who(3), who(0)], []]
+        for none in absent { assert query_parts(2, slot_query(root, none, last, 2000))? == [b"\xc0".to_vec(), b"\xc0".to_vec()] }
+    }
+}
+
+test "answers stay within their bounds" {
+    let zero = beth.primitives.B256.ZERO
+    provide { beth.db.Store.Memory } {
+        let (root, _) = make_state()?
+        // One storage asked for again and again, until the bytes of all answers together are used up.
+        for max_bytes in [300_000u64, SOFT_REPLY, std.u64.MAX] {
+            let parts = query_parts(2, slot_query(root, Vec.filled(40, who(2)), zero, max_bytes))?
+            assert fills(parts, std.num.min(max_bytes, SOFT_REPLY))
+        }
+        // An account range that would not fit.
+        let state = beth.trie.Trie.empty()
+        let rich = beth.trie.Account { nonce: std.u64.MAX, balance: uint.U256.MAX, storage_root: zero, code_hash: zero }.encode()
+        for i in 0..16_000 { state.insert(who(i).bytes, rich)? }
+        let parts = query_parts(0, account_query(state.commit()?, zero, LAST_KEY, std.u64.MAX))?
+        assert fills(parts, SOFT_REPLY)
+
+        let large = Vec.filled(50_000, 1u8)
+        let hash = beth.primitives.keccak(large)
+        beth.db.Store.put(.Code, hash.bytes, large)?
+        let list: Vec<u8> = []
+        beth.rlp.put_bytes(mut list, large)
+        beth.rlp.wrap_list(mut list, 0)
+        beth.db.Store.put(.AccessList, hash.bytes, list)?
+        for kind in [4u64, 8] {
+            for (max_bytes, count) in [(0u64, 1u64), (60_000, 2), (std.u64.MAX, 42)] { assert items_in(query_parts(kind, hash_list_query(Vec.filled(200, hash), max_bytes))?[0])?.len() == count }
+        }
+
+        // The first 1,024 of 2,000 hashes are looked at: number 1,023 is found and 1,024 is not.
+        let codes = Vec.filled(2000, who(300))
+        codes[1023] = beth.primitives.keccak(code_of(3))
+        codes[1024] = beth.primitives.keccak(code_of(4))
+        assert strings_in(query_parts(4, hash_list_query(codes, std.u64.MAX))?[0])? == [code_of(3)]
+        assert items_in(query_parts(8, hash_list_query(codes, std.u64.MAX))?[0])? == Vec.filled(1024, b"\x80".to_vec())
+        let accounts = Vec.filled(2000, who(3))
+        accounts[1023] = who(0)
+        accounts[1024] = who(1)
+        let got = slots_in(query_parts(2, slot_query(root, accounts, zero, std.u64.MAX))?[0])?
+        assert got.len() == 1 && got[0].len() == 1
+    }
+}
+
+/// Where a node just below the root of a trie is stored: the nibble on the way, and the node as a proof shows it.
+priv fn place_below(owner: Option<beth.primitives.B256>, key: beth.primitives.B256, node: [u8]) -> Vec<u8> {
+    let k: Vec<u8> = []
+    if owner is .Some(o) {
+        k.push(1)
+        k.push_bytes(o.bytes)
+    } else {
+        k.push(0)
+    }
+    k.push(key.bytes[0] >> 4)
+    k.push_bytes(beth.primitives.keccak(node).bytes)
+    k
+}
+
+test "a state that is not kept gets an empty answer" {
+    let zero = beth.primitives.B256.ZERO
+    let nothing = [b"\xc0".to_vec(), b"\xc0".to_vec()]
+    provide { beth.db.Store.Memory } {
+        let (root, all) = make_state()?
+        let unknown = beth.primitives.keccak(b"unknown")
+        assert query_parts(0, account_query(unknown, zero, LAST_KEY, 2000))? == nothing
+        assert query_parts(2, slot_query(unknown, [who(0)], zero, 2000))? == nothing
+
+        let slots = slot_query(root, [who(0), who(1)], zero, std.u64.MAX)
+        let whole = query_parts(2, slots)?
+        let .Some(one) = all.find({ x => x.0 == who(1) }) else { fail std.NotFound {} }
+        let first = slots_in(whole[0])?[1][0].0
+        let storage = beth.trie.Trie.storage_at(who(1), one.1.storage_root)
+        let state = beth.trie.Trie.at_root(root)
+        let on_slots = place_below(.Some(who(1)), first, storage.prove(first.bytes)?[1])
+        let on_account = place_below(.None, who(1), state.prove(who(1).bytes)?[1])
+        // The same request when the storage and when the state has lost a node on the way.
+        for place in [on_slots, on_account.clone()] {
+            let .Some(node) = beth.db.Store.get(.Node, place)? else { fail std.NotFound {} }
+            let accounts = account_query(root, who(1), who(1), 0)
+            beth.db.Store.remove(.Node, place)?
+            assert query_parts(2, slots)? == nothing
+            assert (query_parts(0, accounts)? == nothing) == (place == on_account)
+            for damaged in [b"short".to_vec(), b"not a node at all".to_vec()] {
+                beth.db.Store.put(.Node, place, damaged)?
+                assert (try { query_parts(2, slots)? }) is .Err(.Store(.Corrupt(.Node)))
+            }
+            if place == on_account { assert (try { query_parts(0, accounts)? }) is .Err(.Store(.Corrupt(.Node))) }
+            beth.db.Store.put(.Node, place, node)?
+            assert query_parts(2, slots)? == whole
+        }
+
+        // A leaf that is no account.
+        let odd = beth.trie.Trie.empty()
+        odd.insert(who(0).bytes, b"no account")?
+        let root = odd.commit()?
+        assert (try { query_parts(0, account_query(root, zero, LAST_KEY, 0))? }) is .Err(.Store(.Corrupt(.Node)))
+        assert (try { query_parts(2, slot_query(root, [who(0)], zero, 0))? }) is .Err(.Store(.Corrupt(.Node)))
+    }
+}
+
+test "lists and code are found by hash" {
+    provide { beth.db.Store.Memory } {
+        let _ = make_state()?
+        let single = b"\xdb\xda\x94".to_vec()
+        single.push_bytes([7; 20])
+        single.push_bytes(b"\xc0\xc0\xc0\xc0\xc0")
+        assert beth.rlp.is_access_list(single) && beth.rlp.is_access_list(b"\xc0")
+        beth.db.Store.put(.AccessList, who(0).bytes, single)?
+        beth.db.Store.put(.AccessList, who(1).bytes, b"\xc0")?
+        let hashes: Vec<beth.primitives.B256> = [who(0), who(2), who(1)]
+        let parts = query_parts(8, hash_list_query(hashes, std.u64.MAX))?
+        assert parts.len() == 1 && items_in(parts[0])? == [single.clone(), b"\x80".to_vec(), b"\xc0".to_vec()]
+        assert items_in(query_parts(8, hash_list_query(hashes, 1))?[0])? == [single.clone()]
+        assert query_parts(8, hash_list_query([], 1))? == [b"\xc0".to_vec()]
+
+        let hashes: Vec<beth.primitives.B256> = [beth.primitives.keccak(code_of(3)), who(2), beth.primitives.keccak(code_of(4))]
+        let parts = query_parts(4, hash_list_query(hashes, std.u64.MAX))?
+        assert parts.len() == 1 && strings_in(parts[0])? == [code_of(3), code_of(4)]
+        assert strings_in(query_parts(4, hash_list_query(hashes, 1))?[0])? == [code_of(3)]
+    }
+}
+
+test "a damaged request is refused and never panics" {
+    let zero = beth.primitives.B256.ZERO
+    provide { beth.db.Store.Memory } {
+        let (root, _) = make_state()?
+        let hashes: Vec<beth.primitives.B256> = [beth.primitives.keccak(code_of(3)), who(0)]
+        let queries = [
+            (0u64, account_query(root, who(9), LAST_KEY, 500)), (2, slot_query(root, [who(1), who(0)], who(7), 500))
+            (4, hash_list_query(hashes, 500)), (8, hash_list_query(hashes, 500))
+        ]
+        for (kind, query) in queries {
+            let body = reply_of(5, query)
+            assert answer_snap(kind, body)? is .Some(_)
+            for i in 0..body.len() {
+                assert (try { answer_snap(kind, body.slice(0, i))? }) is .Err(.Malformed)
+                for change in [1u8, 0x40, 0x80, 0xff] {
+                    let bad = body.clone()
+                    bad[i] ^= change
+                    match try { answer_snap(kind, bad)? } {
+                        .Ok(reply) => assert reply is .Some((got, _)) && got == kind + 1
+                        .Err(e) => assert e is .Malformed
+                    }
+                }
+            }
+            // One item more, one less, and bytes after the message.
+            let more = query.clone()
+            more.push(1)
+            let items = items_in(body)?
+            let fewer = body.slice(0, body.len() - items[items.len() - 1].len())
+            let fewer_items = fewer.slice(if body[0] >= 0xf8 { 2 } else { 1 }, fewer.len())
+            beth.rlp.wrap_list(mut fewer_items, 0)
+            let after = body.clone()
+            after.push(0x80)
+            // A limit of 2^64 bytes.
+            let huge = query.slice(0, query.len() - items[items.len() - 1].len())
+            huge.push_bytes(b"\x89\x01\0\0\0\0\0\0\0\0")
+            for bad in [reply_of(5, more), fewer_items, after, reply_of(5, huge)] { assert (try { answer_snap(kind, bad)? }) is .Err(.Malformed) }
+        }
+        // A start or an end is a whole key or nothing.
+        let cases: [(Vec<u8>, Vec<u8>); 4] = [(b"\x01", []), ([], b"\x01"), (Vec.filled(31, 1), []), (Vec.filled(33, 1), [])]
+        for (from, limit) in cases {
+            assert (try { query_parts(2, slots_between(root, [who(0)], from, limit, 1))? }) is .Err(.Malformed)
+        }
+        let body = reply_of(5, account_query(root, zero, LAST_KEY, 1))
+        for kind in [6u64, 7, 10, std.u64.MAX] { assert (try { answer_snap(kind, body)? }) is .Err(.Malformed) }
+        for kind in [1u64, 3, 5, 9] { for b in [body.clone(), []] { assert answer_snap(kind, b)? is .None } }
     }
 }

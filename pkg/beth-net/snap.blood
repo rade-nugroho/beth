@@ -1,0 +1,205 @@
+namespace beth.net
+
+// The `snap/2` protocol (EIP-8189): ranges of a state with proofs, code and access lists.
+
+priv const GET_ACCOUNTS: u64 = 0
+priv const ACCOUNTS: u64 = 1
+priv const GET_SLOTS: u64 = 2
+priv const SLOTS: u64 = 3
+priv const GET_CODES: u64 = 4
+priv const CODES: u64 = 5
+priv const GET_ACCESS_LISTS: u64 = 8
+priv const ACCESS_LISTS: u64 = 9
+
+priv const LAST_KEY: beth.primitives.B256 = beth.primitives.B256 { bytes: [0xff; 32] }
+
+/// What the four requests can hold.
+priv struct Query {
+    id: u64
+    root: beth.primitives.B256 = beth.primitives.B256.ZERO
+    /// Accounts, code or blocks, never more than `MAX_HEADERS`.
+    hashes: Vec<beth.primitives.B256> = []
+    from: beth.primitives.B256 = beth.primitives.B256.ZERO
+    limit: beth.primitives.B256 = LAST_KEY
+    /// From 1, so that an answer holds something, to `SOFT_REPLY`.
+    max_bytes: u64 = 1
+}
+
+priv fn read_query(kind: u64, body: [u8]) -> Query fails { beth.rlp.Error } {
+    let top = beth.rlp.Reader.new(body)
+    let r = top.list()?
+    top.finish()?
+    let q = Query { id: r.u64()? }
+    if kind == GET_ACCOUNTS || kind == GET_SLOTS { q.root = r.b256()? }
+    if kind == GET_ACCOUNTS {
+        q.from = r.b256()?
+        q.limit = r.b256()?
+    } else {
+        let hs = r.list()?
+        while !hs.is_done() && q.hashes.len() < MAX_HEADERS { q.hashes.push(hs.b256()?) }
+    }
+    if kind == GET_SLOTS {
+        q.from = hash_or(mut r, q.from)?
+        q.limit = hash_or(mut r, q.limit)?
+    }
+    q.max_bytes = std.num.clamp(r.u64()?, 1, SOFT_REPLY)
+    r.finish()?
+    q
+}
+
+/// A hash, or `other` where an empty string stands for it.
+priv fn hash_or(mut r: beth.rlp.Reader, other: beth.primitives.B256) -> beth.primitives.B256 fails { beth.rlp.Error } {
+    let b = r.bytes()?
+    if b.is_empty() { return other }
+    if b.len() != 32 { fail .WrongLength }
+    beth.primitives.B256.from_slice(b)
+}
+
+/// Answers message `kind`, counted from `snap`'s first. `None` for a reply nobody waits for any more.
+priv fn answer_snap(kind: u64, body: [u8]) -> Option<(u64, Vec<u8>)> needs { beth.db.Store } fails { Error } {
+    match kind {
+        k if k == ACCOUNTS || k == SLOTS || k == CODES || k == ACCESS_LISTS => return .None
+        k if k == GET_ACCOUNTS || k == GET_SLOTS || k == GET_CODES || k == GET_ACCESS_LISTS => {}
+        _ => fail .Malformed
+    }
+    let q = read_query(kind, body) catch { e => fail from_rlp(e) }
+    let out: Vec<u8> = []
+    beth.rlp.put_u64(mut out, q.id)
+    let parts = out.len()
+    try {
+        match kind {
+            k if k == GET_ACCOUNTS => put_accounts(mut out, q)?
+            k if k == GET_SLOTS => put_slots(mut out, q)?
+            _ => put_by_hash(mut out, q, kind == GET_CODES)?
+        }
+    } catch {
+        // The state is not kept, or was pruned while it was read.
+        beth.db.Error.Missing(.Node) => {
+            out.truncate(parts)
+            out.push_bytes(b"\xc0\xc0")
+        }
+        e => fail .Store(e)
+    }
+    beth.rlp.wrap_list(mut out, 0)
+    .Some((kind + 1, out))
+}
+
+priv fn put_accounts(mut out: Vec<u8>, q: Query) needs { beth.db.Store } fails { beth.db.Error } {
+    if !beth.evm.has_state(q.root)? { fail .Missing(.Node) }
+    let state = beth.trie.Trie.at_root(q.root)
+    let range = state.range(q.from, q.limit, q.max_bytes)?
+    let list = out.len()
+    for l in range.leaves {
+        let at = out.len()
+        beth.rlp.put_bytes(mut out, l.key.bytes)
+        put_slim(mut out, beth.trie.Account.decode(l.value) catch { _ => fail .Corrupt(.Node) })
+        beth.rlp.wrap_list(mut out, at)
+    }
+    beth.rlp.wrap_list(mut out, list)
+    put_proof(mut out, range.proof)
+}
+
+/// Whole storages one after another. The first that is not whole comes with a proof and is the last.
+priv fn put_slots(mut out: Vec<u8>, q: Query) needs { beth.db.Store } fails { beth.db.Error } {
+    if !beth.evm.has_state(q.root)? { fail .Missing(.Node) }
+    let state = beth.trie.Trie.at_root(q.root)
+    let proof: Vec<Vec<u8>> = []
+    let list = out.len()
+    for i in 0..q.hashes.len() {
+        let used = out.len() - list
+        if used >= q.max_bytes { break }
+        let .Some(a) = state.account_at(q.hashes[i])? else { break }
+        let (from, limit) = if i == 0 { (q.from, q.limit) } else { (beth.primitives.B256.ZERO, LAST_KEY) }
+        let storage = beth.trie.Trie.storage_at(q.hashes[i], a.storage_root)
+        let range = storage.range(from, limit, q.max_bytes - used)?
+        if !range.leaves.is_empty() {
+            let own = out.len()
+            for l in range.leaves {
+                let at = out.len()
+                beth.rlp.put_bytes(mut out, l.key.bytes)
+                beth.rlp.put_bytes(mut out, l.value)
+                beth.rlp.wrap_list(mut out, at)
+            }
+            beth.rlp.wrap_list(mut out, own)
+        }
+        if range.more || !from.is_zero() {
+            proof = range.proof
+            break
+        }
+    }
+    beth.rlp.wrap_list(mut out, list)
+    put_proof(mut out, proof)
+}
+
+/// Code, without what is not stored, or access lists, with an empty string in place of those.
+priv fn put_by_hash(mut out: Vec<u8>, q: Query, code: bool) needs { beth.db.Store } fails { beth.db.Error } {
+    let list = out.len()
+    for h in q.hashes {
+        if code {
+            if beth.db.Store.get(.Code, h.bytes)? is .Some(c) { beth.rlp.put_bytes(mut out, c) }
+        } else {
+            out.push_bytes(beth.evm.access_list(h)? ?? [0x80])
+        }
+        if out.len() - list >= q.max_bytes { break }
+    }
+    beth.rlp.wrap_list(mut out, list)
+}
+
+priv fn put_proof(mut out: Vec<u8>, proof: Vec<Vec<u8>>) {
+    let list = out.len()
+    for n in proof { beth.rlp.put_bytes(mut out, n) }
+    beth.rlp.wrap_list(mut out, list)
+}
+
+/// An account as `snap` sends it: an empty storage root and an empty code hash are empty strings.
+priv fn put_slim(mut out: Vec<u8>, a: beth.trie.Account) {
+    let at = out.len()
+    beth.rlp.put_u64(mut out, a.nonce)
+    beth.rlp.put_u256(mut out, a.balance)
+    beth.rlp.put_bytes(mut out, a.storage_root.bytes[0..if a.storage_root == beth.trie.EMPTY_ROOT { 0 } else { 32 }])
+    beth.rlp.put_bytes(mut out, a.code_hash.bytes[0..if a.code_hash == beth.trie.EMPTY_CODE { 0 } else { 32 }])
+    beth.rlp.wrap_list(mut out, at)
+}
+
+priv fn read_slim(mut r: beth.rlp.Reader) -> beth.trie.Account fails { beth.rlp.Error } {
+    let a = r.list()?
+    let nonce = a.u64()?
+    let balance = a.u256()?
+    let storage_root = hash_or(mut a, beth.trie.EMPTY_ROOT)?
+    let code_hash = hash_or(mut a, beth.trie.EMPTY_CODE)?
+    a.finish()?
+    beth.trie.Account { nonce, balance, storage_root, code_hash }
+}
+
+// ---- requests, as what follows the id ----
+
+priv fn account_query(root: beth.primitives.B256, from: beth.primitives.B256, limit: beth.primitives.B256, max_bytes: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for h in [root, from, limit] { beth.rlp.put_bytes(mut b, h.bytes) }
+    beth.rlp.put_u64(mut b, max_bytes)
+    b
+}
+
+priv fn slot_query(root: beth.primitives.B256, accounts: Vec<beth.primitives.B256>, from: beth.primitives.B256, max_bytes: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    beth.rlp.put_bytes(mut b, root.bytes)
+    put_hashes(mut b, accounts)
+    beth.rlp.put_bytes(mut b, from.bytes)
+    beth.rlp.put_bytes(mut b, [])
+    beth.rlp.put_u64(mut b, max_bytes)
+    b
+}
+
+/// For code and for access lists, which are both asked for by hash.
+priv fn hash_list_query(hashes: Vec<beth.primitives.B256>, max_bytes: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put_hashes(mut b, hashes)
+    beth.rlp.put_u64(mut b, max_bytes)
+    b
+}
+
+priv fn put_hashes(mut out: Vec<u8>, hashes: Vec<beth.primitives.B256>) {
+    let list = out.len()
+    for h in hashes { beth.rlp.put_bytes(mut out, h.bytes) }
+    beth.rlp.wrap_list(mut out, list)
+}

@@ -318,6 +318,10 @@ pub fn Peer.turn(mut p: Peer) needs { Wire, beth.db.Store } fails { Error } {
 pub fn Peer.ping(mut p: Peer) needs { Wire } fails { Error } { send(mut p.session, PING, [0xc0])? }
 
 priv fn answer(mut p: Peer, kind: u64, body: [u8]) needs { Wire, beth.db.Store } fails { Error } {
+    if p.snap is .Some(first) && kind >= first && kind <= first + ACCESS_LISTS {
+        if answer_snap(kind - first, body)? is .Some((id, reply)) { send(mut p.session, first + id, reply)? }
+        return
+    }
     let reply = match kind {
         k if k == GET_HEADERS => (HEADERS, answer_headers(body)?)
         k if k == GET_BODIES => (BODIES, answer_by_hash(body, .Bodies, p.version)?)
