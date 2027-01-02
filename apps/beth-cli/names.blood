@@ -9,8 +9,10 @@ priv const ANSWER_IN: u64 = 5 * SECOND
 priv const LOOKUP_PAUSE: u64 = SECOND / 3
 /// Longest walk. A list full of names that do not exist could keep one going for a day.
 priv const MAX_WALK: u64 = 2 * 3600 * SECOND
-/// Lookups in a row without a usable answer that end a walk: the resolver is likely gone.
+/// Lookups in a row without a usable answer after which a walk asks for the list's own name, and how often. It ends if that brings
+/// nothing either: the resolver is gone.
 priv const MAX_UNANSWERED: u64 = 20
+priv const ROOT_TRIES: u64 = 3
 /// Pause after a walk, and after the first of several that failed. That one doubles up to the other.
 priv const WALK_EVERY: u64 = 30 * 60 * SECOND
 priv const RETRY_WALK: u64 = 60 * SECOND
@@ -57,8 +59,8 @@ priv fn look_up(server: std.sys.SocketAddr, name: str) -> Vec<str>
     let fd = std.sys.bind_udp(if server is .V4 { .. } { .unspecified(0) } else { .V6 { ip: std.sys.Ipv6Addr.UNSPECIFIED, port: 0, scope_id: 0 } })?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
-    let _ = std.sys.Net.send_to(fd, server, question)?
     let until = std.sys.Clock.now() + ANSWER_IN
+    let _ = std.sys.Net.send_to(fd, server, question)?
     let buf = std.bytes.Bytes.new()
     while is_ready(fd, .of(.Readable), until)? {
         buf.clear()
@@ -93,6 +95,15 @@ priv fn rest(time: u64) needs { std.sys.Clock } {
         if now >= until { return }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, SECOND / 2)))
     }
+}
+
+/// Whether an answer comes for the list's own name, which the resolver has served before.
+priv fn still_answers(domain: str) -> bool needs { beth.net.Names, std.sys.Clock } {
+    for _ in 0..ROOT_TRIES {
+        rest(LOOKUP_PAUSE)
+        if (try { beth.net.Names.texts(domain)? }) is .Ok(_) { return true }
+    }
+    false
 }
 
 /// Walks once through the list and hands the nodes that fit to `dialer`. Returns what to say about it, which is `before` if the
@@ -133,7 +144,10 @@ priv fn walk(mut l: beth.net.NodeList, source: ListSource, server: std.sys.Socke
                 .Older => "the DNS server still has an older copy of the list; waiting for the new one"
             } }
         }
-        if Shared.with(unanswered, { a => a.load(.Acquire) }) >= MAX_UNANSWERED { fail Problem { text: "$MAX_UNANSWERED lookups in a row got no answer from the DNS server $server" } }
+        // An answer sets the count back: then only some names do not come, and the walk goes on.
+        if Shared.with(unanswered, { a => a.load(.Acquire) }) >= MAX_UNANSWERED && !(provide { Resolver(server, unanswered) } { still_answers(domain) }) {
+            fail Problem { text: "$MAX_UNANSWERED lookups in a row got no answer from the DNS server $server" }
+        }
         rest(LOOKUP_PAUSE)
     }
     before.clone()

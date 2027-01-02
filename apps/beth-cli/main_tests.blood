@@ -667,6 +667,7 @@ priv fn record_of(n: u64, fork: (u32, u64)) -> str fails { beth.crypto.KeyError 
 
 /// The answer that gives `text`, of at most 255 bytes.
 priv fn reply_to(question: [u8], text: str) -> Vec<u8> {
+    assert text.len() <= 255
     let b = question[0..2].to_vec()
     b.push_bytes([0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0])
     b.push_bytes(question[12..question.len() - 11])
@@ -699,11 +700,14 @@ priv struct Zone {
     entries: Vec<str>
     /// Names that only ever get a damaged answer, when the time for one is over.
     dead: Vec<str>
-    /// A name whose answer takes two hours.
+    /// A name that gets a damaged answer after two hours.
     slow: str
+    /// A name from which on the server is silent until the next walk.
+    last: str
 }
 
-/// Answers until the roots are used up. Returns the whole minutes between one question for the root and the next, and how many questions were for dead names.
+/// Answers until the roots are used up. A question for the root in the middle of a walk is answered the third time. Returns the whole
+/// minutes between the starts of walks, and how many questions got no usable answer.
 priv fn serve_zone(fd: view std.os.Fd, z: Zone) -> (Vec<u64>, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl } fails { std.sys.IoError }
 {
@@ -711,20 +715,35 @@ priv fn serve_zone(fd: view std.os.Fd, z: Zone) -> (Vec<u64>, u64)
     let minutes: Vec<u64> = []
     let wasted: u64 = 0
     let last: Option<u64> = .None
+    let silent = false
+    let checks: u64 = 0
     loop {
         let (question, from) = next_question(fd)?
         let now = std.sys.Clock.now()
         if last is .Some(before) { assert now >= before + SECOND / 3 }
+        // No walk starts sooner than a minute after another.
+        let within = last is .Some(before) && now < before + 30 * SECOND
         last = .Some(now)
         let first = std.text.from_utf8_lossy(question.slice(13, 13 + question[12].to_u64()))
         let reply = reply_to(question, z.entries.find({ e => stored_as(e) == first }) ?? "")
-        if first == "nodes" {
+        if first == z.last { silent = true }
+        let checking = first == "nodes" && within
+        if checking {
+            checks += 1
+            reply = reply_to(question, z.roots[asked.len() - 1])
+        }
+        if first == "nodes" && !checking {
+            silent = false
+            checks = 0
             if !asked.is_empty() { minutes.push((now - asked[asked.len() - 1]) / (60 * SECOND)) }
             if asked.len() == z.roots.len() { return (minutes, wasted) }
             reply = reply_to(question, z.roots[asked.len()])
             asked.push(now)
-        } else if first == z.slow { std.sys.Clock.Test.advance(std.time.nanos(2 * 3600 * SECOND)) }
-        else if z.dead.contains(first) {
+        } else if first == z.slow {
+            std.sys.Clock.Test.advance(std.time.nanos(2 * 3600 * SECOND))
+            reply = reply[0..20].to_vec()
+        }
+        else if silent || z.dead.contains(first) || checking && checks < 3 {
             wasted += 1
             std.sys.Clock.Test.advance(std.time.nanos(6 * SECOND))
             reply = reply[0..20].to_vec()
@@ -780,10 +799,10 @@ test "a node list is walked again and again and each fault is said once" {
         let entries = four_records()?
         let names = entries.map({ e => stored_as(e) })
         entries.push(branch_over(names.slice(0, 3)))
-        entries.push(branch_over([names[0].clone(), names[3].clone(), names[2].clone()]))
+        entries.push(branch_over([names[0].clone(), names[3].clone(), stored_as("slow"), names[2].clone()]))
         let (top, long) = (stored_as(entries[4]), signed_root(stored_as(entries[5]), 5, 77)?)
         let (bad, good, old) = (signed_root(top, 5, 78)?, signed_root(top, 5, 77)?, signed_root(top, 4, 77)?)
-        let z = Zone { roots: [bad.clone(), bad.clone(), long, good.clone(), old.clone(), old, good, bad], entries, dead: [], slow: names[3].clone() }
+        let z = Zone { roots: [bad.clone(), bad.clone(), long, good.clone(), old.clone(), old, good, bad], entries, dead: [], slow: stored_as("slow"), last: "" }
         // Two bad roots, a walk that takes two hours, a whole walk, two old roots, nothing new, and a bad root once more.
         let (log, known) = read_zone(z, [1, 2, 150, 30, 1, 2, 30, 1], 0)?
         let fault = "node list: the root at nodes.example is not signed with the list's key"
@@ -804,7 +823,7 @@ test "a node list whose entries do not come is a fault, and single ones are coun
         names.push(stored_as("gone too"))
         entries.push(branch_over(names))
         let (nothing, part) = (signed_root(gone, 5, 77)?, signed_root(stored_as(entries[4]), 5, 77)?)
-        let z = Zone { roots: [nothing.clone(), nothing.clone(), nothing.clone(), part.clone(), part, nothing], entries, dead: [], slow: "" }
+        let z = Zone { roots: [nothing.clone(), nothing.clone(), nothing.clone(), part.clone(), part, nothing], entries, dead: [], slow: "", last: "" }
         let (log, known) = read_zone(z, [1, 2, 4, 30, 30, 1], 0)?
         let fault = "node list: the root at nodes.example came, but none of its nodes"
         assert log == [fault.clone(), "node list: 4 nodes, 3 on this chain; 2 entries did not come", fault]
@@ -812,20 +831,36 @@ test "a node list whose entries do not come is a fault, and single ones are coun
     }
 }
 
-test "a walk ends early when the DNS server falls silent" {
+test "a walk goes on when only some names never come" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let entries = four_records()?
         let names = entries.map({ e => stored_as(e) })
         let dead: Vec<str> = []
-        for i in 0..6u64 { dead.push(stored_as("dead $i")) }
-        let below = [names[3].clone()].to_vec()
+        for i in 0..5u64 { dead.push(stored_as("dead $i")) }
+        let below = names.slice(0, 3)
         for d in dead { below.push(d.clone()) }
+        entries.push(branch_over(below))
+        let root = signed_root(stored_as(entries[4]), 5, 77)?
+        let z = Zone { roots: [root.clone(), root], entries, dead, slow: "", last: "" }
+        // In each walk five lookups for each of the five, and two lost ones for the root: almost three minutes.
+        let (log, known) = read_zone(z, [32, 32], 54)?
+        assert log == ["node list: 3 nodes, 2 on this chain; 5 entries did not come"]
+        assert known == 2
+    }
+}
+
+test "a walk ends early when the DNS server falls silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let entries = four_records()?
+        let names = entries.map({ e => stored_as(e) })
+        let below = [names[3].clone()].to_vec()
+        for i in 0..6u64 { below.push(stored_as("unheard $i")) }
         entries.push(branch_over(below))
         entries.push(branch_over(names.slice(0, 3)))
         let (cut, whole) = (signed_root(stored_as(entries[4]), 5, 77)?, signed_root(stored_as(entries[5]), 5, 77)?)
-        let z = Zone { roots: [cut.clone(), cut, whole], entries, dead, slow: "" }
-        // Twenty lookups take a little over two minutes.
-        let (log, known) = read_zone(z, [3, 4, 30], 40)?
+        let z = Zone { roots: [cut.clone(), cut, whole], entries, dead: [], slow: "", last: below[1].clone() }
+        // Twenty lookups and three for the root take about two and a half minutes.
+        let (log, known) = read_zone(z, [3, 4, 30], 46)?
         assert log.len() == 2 && log[0].starts_with("node list: 20 lookups in a row got no answer from the DNS server 127.0.0.1:")
         assert log[1] == "node list: 3 nodes, 2 on this chain"
         // The one found before the silence is kept.
