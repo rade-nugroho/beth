@@ -149,6 +149,39 @@ test "a stranger with two addresses does not push full nodes out of the list" {
     }
 }
 
+test "a list's address for a known node counts once a visit has failed" {
+    let (old, new) = (prospect(1, 0x08080801), prospect(1, 0x09090901))
+    let d = Dialer.new([], KEY)
+    // Discovery's address replaces the list's.
+    d.offer_listed(old, 0)
+    d.offer(new, 0)
+    d.offer_listed(old, 0)
+    assert d.next(0) is .Some(n) && n.ip == new.ip
+    // Neither a visit in progress nor one that reached the node gives the list its way.
+    d.offer_listed(old, 0)
+    let now: u64 = 0
+    for visit in [Visit.Served, .Full { served: false }, .Full { served: true }] {
+        d.done(new.id, visit, now)
+        d.offer_listed(old, now)
+        now += 3 * MINUTES
+        assert d.next(now) is .Some(n) && n.ip == new.ip
+    }
+    // It moved: the visit fails and the list's address is taken, but no sooner dialled.
+    d.done(new.id, .Failed, now)
+    d.offer_listed(Node { tcp: 30304, ..old.clone() }, now)
+    assert d.next(now + MINUTES - 1) is .None && d.next(now + MINUTES) is .Some(n) && n.ip == old.ip && n.tcp == 30304
+    now += MINUTES
+    d.done(new.id, .Failed, now)
+    // An answer heard after the failure counts again.
+    d.offer(new, now)
+    d.offer_listed(old, now)
+    assert d.next(now + 2 * MINUTES) is .Some(n) && n.ip == new.ip
+    d.done(new.id, .Useless, now)
+    d.offer_listed(old, now)
+    assert d.next(now + REDIAL_USELESS) is .Some(n) && n.ip == old.ip
+    assert d.tally().known == 1
+}
+
 test "the list of prospects is bounded, and those that failed make way" {
     let d = Dialer.new([], KEY)
     for n in 0..MAX_PROSPECTS { d.offer(prospect(n, 0x0a000000 + n.to_u32()), n) }

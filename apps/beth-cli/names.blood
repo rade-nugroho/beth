@@ -127,7 +127,7 @@ priv fn walk(mut l: beth.net.NodeList, source: ListSource, server: std.sys.Socke
                 if (try { beth.net.chain_tip()? }) is .Ok(tip) { head_time = tip.time }
                 if settings.listed(head_time, r, source.chosen) is .Some(n) {
                     fitting += 1
-                    Shared.with_mutex(dialer) { mut d => d.offer(n, millis_now()) }
+                    Shared.with_mutex(dialer) { mut d => d.offer_listed(n, millis_now()) }
                 }
             }
             .Nothing => {}

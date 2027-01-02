@@ -361,8 +361,8 @@ test "a list may name local addresses only if the user chose it" {
         assert s.listed(head_time, Record { fork: .None, ..r.clone() }, chosen) is .None
         assert s.listed(head_time, Record { ip: .None, ..r.clone() }, chosen) is .None
     }
-    // Loopback, the private ranges and link-local.
-    for ip in [0x7f000001u32, 0x0a000001, 0xac100001, 0xac1fffff, 0xc0a80001, 0xa9fe0001] {
+    // Loopback, the private ranges, link-local and a carrier's NAT.
+    for ip in [0x7f000001u32, 0x0a000001, 0xac100001, 0xac1fffff, 0xc0a80001, 0xa9fe0001, 0x64400001] {
         let near = Record { ip: .Some(ip), ..r.clone() }
         assert s.listed(head_time, near, true) is .Some(n) && n.ip == ip
         assert s.listed(head_time, near, false) is .None

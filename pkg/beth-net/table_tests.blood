@@ -80,3 +80,8 @@ test "addresses are relayed only where they mean something" {
     for ip in [0x7f000001u32, 0x0a000001, 0xac100001, 0xac1fffff, 0xc0a80001, 0xa9fe0001] { assert !may_relay(0x08080808, ip) }
     assert !may_relay(0x0a000001, 0x7f000001) && may_relay(0x08080808, 0xac200001)
 }
+
+test "addresses behind a carrier's NAT are local" {
+    for ip in [0x64400000u32, 0x647fffff] { assert is_local(ip) && !is_loopback(ip) && !may_relay(0x08080808, ip) && may_relay(0x0a000001, ip) }
+    for ip in [0x643fffffu32, 0x64800000] { assert !is_local(ip) && may_relay(0x08080808, ip) }
+}

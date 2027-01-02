@@ -22,8 +22,8 @@ pub struct Table { priv me: beth.primitives.B256, priv entries: Vec<Entry> }
 
 priv fn is_loopback(ip: u32) -> bool { ip >> 24 == 127 }
 
-/// Loopback, private and link-local addresses, which no stranger can claim.
-priv fn is_local(ip: u32) -> bool { is_loopback(ip) || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe }
+/// Loopback, private and link-local addresses and those behind a carrier's NAT (RFC 6598), which nobody on the internet can claim.
+priv fn is_local(ip: u32) -> bool { is_loopback(ip) || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe || ip >> 22 == 0x191 }
 
 /// Addresses that never belong to a node: unassigned, documentation, relay, benchmark, multicast and reserved ones.
 priv fn is_special(ip: u32) -> bool {

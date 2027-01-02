@@ -51,6 +51,8 @@ priv const GET_RECEIPTS: u64 = ETH + 15
 priv const RECEIPTS: u64 = ETH + 16
 
 priv const MAX_HEADERS: u64 = 1024
+/// Bytes kept of a peer's name.
+priv const MAX_CLIENT: u64 = 64
 priv const SOFT_REPLY: u64 = 2 * 1024 * 1024
 
 priv fn send(mut s: Session, id: u64, body: [u8]) needs { Wire } fails { Error } {
@@ -181,7 +183,8 @@ priv fn hello(id: Identity) -> Vec<u8> fails { beth.crypto.KeyError } {
     b
 }
 
-/// The peer's name, the best `eth` version both sides have, and whether the peer speaks `snap/2`.
+/// The peer's name, the best `eth` version both sides have, and whether the peer speaks `snap/2`. The name goes into the log,
+/// so it is cut short and has `?` in place of anything but printable ASCII.
 priv fn read_hello(body: [u8]) -> (str, u64, bool) fails { Error } {
     let best: u64 = 0
     let snap = false
@@ -190,7 +193,8 @@ priv fn read_hello(body: [u8]) -> (str, u64, bool) fails { Error } {
         let top = beth.rlp.Reader.new(body)
         let r = top.list()?
         let _ = r.u64()?
-        name = r.bytes()?.to_vec()
+        let given = r.bytes()?
+        name = given[0..std.num.min(given.len(), MAX_CLIENT)].map({ c => if c >= 0x20 && c <= 0x7e { c } else { '?' } })
         let caps = r.list()?
         while !caps.is_done() {
             let c = caps.list()?

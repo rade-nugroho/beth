@@ -1,10 +1,12 @@
 namespace beth.net
 
 /// A Hello body with these capabilities.
-priv fn hello_with(caps: Vec<(str, u64)>) -> Vec<u8> {
+priv fn hello_with(caps: Vec<(str, u64)>) -> Vec<u8> { hello_from(b"x", caps) }
+
+priv fn hello_from(client: [u8], caps: Vec<(str, u64)>) -> Vec<u8> {
     let b: Vec<u8> = []
     beth.rlp.put_u64(mut b, 5)
-    beth.rlp.put_bytes(mut b, b"x")
+    beth.rlp.put_bytes(mut b, client)
     let list = b.len()
     for c in caps {
         let at = b.len()
@@ -35,6 +37,23 @@ test "no other capability passes for snap/2" {
     // A version of 2^64 + 2 does not fit and is not cut down to 2.
     let huge = b"\xdb\x05x\xd6\xc5\x83eth\x45\xcf\x84snap\x89\x01\0\0\0\0\0\0\0\x02\x80\x80"
     assert (try { read_hello(huge)? }) is .Err(.Malformed)
+}
+
+test "a peer's name is kept short and printable" {
+    let long = "a".repeat(64)
+    let cases: Vec<(Vec<u8>, str)> = [
+        (b"Geth/v1.17.11-stable-8f1cb155/linux-amd64/go1.27.4".to_vec(), "Geth/v1.17.11-stable-8f1cb155/linux-amd64/go1.27.4")
+        ([], "")
+        (b" ~".to_vec(), " ~")
+        // A line break, an escape, and bytes that are not UTF-8 or not ASCII.
+        (b"a\npeer b joined\r\x1b[31m\0\x1f\x7f\xff\xc3\xa9".to_vec(), "a?peer b joined??[31m??????")
+        (std.bytes.of_str(long), long.clone())
+        (std.bytes.of_str("${long}b"), long.clone())
+        (std.bytes.of_str("a".repeat(1_000_000)), long.clone())
+        // Cut in the middle of a letter.
+        (std.bytes.of_str("${long[1..]}é"), "${long[1..]}?")
+    ]
+    for (sent, kept) in cases { assert read_hello(hello_from(sent, [("eth", 69)]))? == (kept.clone(), 69, false) }
 }
 
 /// One direction of a connection, kept in memory.

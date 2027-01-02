@@ -42,7 +42,16 @@ pub struct Tally {
     pub full: u64
 }
 
-priv struct Prospect { node: Node, open: bool, full: bool, failures: u64, tried: u64, not_before: u64 }
+priv struct Prospect {
+    node: Node
+    open: bool
+    full: bool
+    failures: u64
+    tried: u64
+    not_before: u64
+    /// Whether the last visit failed and the address was not offered again since.
+    stale: bool
+}
 
 pub struct Dialer {
     /// Ourselves and the nodes that are dialled anyway.
@@ -58,7 +67,7 @@ pub fn Dialer.offer(mut d: Dialer, node: Node, now: u64) {
     if node.tcp == 0 || is_special(node.ip) || d.named.find_index({ n => n.id == node.id }) is .Some(_) { return }
     if d.prospects.get_cloned(node.id) is .Some(p) {
         // A new address is no way around the wait, nor into a range that has its share.
-        if !p.open && (p.node.ip >> 8 == node.ip >> 8 || !d.is_crowded(node.ip)) { d.prospects.insert(node.id, Prospect { node: node.clone(), ..p }) }
+        if !p.open && (p.node.ip >> 8 == node.ip >> 8 || !d.is_crowded(node.ip)) { d.prospects.insert(node.id, Prospect { node: node.clone(), stale: false, ..p }) }
         return
     }
     if d.is_crowded(node.ip) { return }
@@ -71,7 +80,14 @@ pub fn Dialer.offer(mut d: Dialer, node: Node, now: u64) {
         let .Some(w) = worst else { return }
         let _ = d.prospects.remove(w.node.id)
     }
-    d.prospects.insert(node.id, Prospect { node: node.clone(), open: false, full: false, failures: 0, tried: 0, not_before: now })
+    d.prospects.insert(node.id, Prospect { node: node.clone(), open: false, full: false, failures: 0, tried: 0, not_before: now, stale: false })
+}
+
+/// Takes note of a node from a list. The address there may be older than the one already known, so it replaces that only
+/// if the last visit failed.
+pub fn Dialer.offer_listed(mut d: Dialer, node: Node, now: u64) {
+    if d.prospects.get_view(node.id) is .Some(p) && !p.stale { return }
+    d.offer(node, now)
 }
 
 /// Whether as many nodes of the /24 of `ip` are remembered as may be.
@@ -124,7 +140,7 @@ pub fn Dialer.done(mut d: Dialer, id: beth.primitives.B256, visit: Visit, now: u
         .Full { served: false } => p.failures
         .Failed | .Useless => p.failures + 1
     }
-    d.prospects.insert(id, Prospect { open: false, full: visit is .Full { .. }, failures, not_before: now + wait, ..p })
+    d.prospects.insert(id, Prospect { open: false, full: visit is .Full { .. }, failures, not_before: now + wait, stale: visit is .Failed | .Useless, ..p })
 }
 
 pub fn Dialer.tally(d: Dialer) -> Tally {
