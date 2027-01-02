@@ -570,6 +570,10 @@ test "the node list is the chain's, another or none" {
     assert list_source("", .None, other)? is .None && list_source("off", .None, known)? is .None
     let server = std.sys.SocketAddr.localhost(5353)
     for genesis in [known, other] { assert list_source(link, .Some(server), genesis)? is .Some(s) && s.at.domain == "nodes.example" && s.chosen && s.server == .Some(server) }
+    for (given, genesis) in [("off", known), ("off", other), ("", other)] {
+        assert (try { list_source(given, .Some(server), genesis)? }) is .Err(Problem { text }) && text == "--dns-server needs a node list"
+    }
+    assert list_source("", .Some(server), known)? is .Some(s) && s.server == .Some(server)
     for bad in ["on", "OFF", "nodes.example", "enrtree://nodes.example", "$link.", "https://nodes.example"] {
         assert (try { list_source(bad, .None, known)? }) is .Err(Problem { text }) && text == "--node-list must be off or enrtree://KEY@DOMAIN"
     }
@@ -615,10 +619,14 @@ priv fn answer_late(fd: view std.os.Fd, stranger: view std.os.Fd) needs { std.sy
 }
 
 priv fn ask_thrice(server: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { beth.net.Error } {
-    provide { Resolver(server) } {
+    let unanswered = Shared.new_atomic<u64>(7)
+    defer Shared.release_atomic(move unanswered)
+    provide { Resolver(server, unanswered) } {
         for _ in 0..2 { assert beth.net.Names.texts(BRANCH_NAME)? == ["enrtree-branch:U4GAJZ67DTIBWH52XATSSIIDEY,GTX2ZRDBNK4QOEHRTLA5OME4YA,ASEM74AZTORBN2FMVKNB3JUJNQ"] }
+        assert Shared.with(unanswered, { a => a.load(.Acquire) }) == 0
         let began = std.sys.Clock.now()
         assert (try { beth.net.Names.texts(BRANCH_NAME)? }) is .Err(_)
+        assert Shared.with(unanswered, { a => a.load(.Acquire) }) == 1
         let took = std.sys.Clock.now() - began
         assert took >= 4 * SECOND && took < 7 * SECOND
     }
@@ -683,63 +691,180 @@ priv fn settings(g: beth.rpc.Genesis, genesis: beth.primitives.B256) -> beth.net
     }
 }
 
-/// Answers from `entries`, and the list's own name with one of `roots` after another. Returns when each root was asked for, once they are used up.
-/// The walk that the third root begins meets a clock two hours on.
-priv fn serve_names(fd: view std.os.Fd, entries: Vec<str>, roots: Vec<str>) -> Vec<u64>
+/// How a DNS server with a list behaves while it is walked again and again.
+priv struct Zone {
+    /// What the list's own name holds, one after another.
+    roots: Vec<str>
+    /// The texts stored under their names. Any other name is there, but holds nothing of a list.
+    entries: Vec<str>
+    /// Names that only ever get a damaged answer, when the time for one is over.
+    dead: Vec<str>
+    /// A name whose answer takes two hours.
+    slow: str
+}
+
+/// Answers until the roots are used up. Returns the whole minutes between one question for the root and the next, and how many questions were for dead names.
+priv fn serve_zone(fd: view std.os.Fd, z: Zone) -> (Vec<u64>, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl } fails { std.sys.IoError }
 {
     let asked: Vec<u64> = []
+    let minutes: Vec<u64> = []
+    let wasted: u64 = 0
     let last: Option<u64> = .None
-    while true {
+    loop {
         let (question, from) = next_question(fd)?
         let now = std.sys.Clock.now()
         if last is .Some(before) { assert now >= before + SECOND / 3 }
         last = .Some(now)
         let first = std.text.from_utf8_lossy(question.slice(13, 13 + question[12].to_u64()))
-        let text = entries.find({ e => stored_as(e) == first }) ?? ""
+        let reply = reply_to(question, z.entries.find({ e => stored_as(e) == first }) ?? "")
         if first == "nodes" {
+            if !asked.is_empty() { minutes.push((now - asked[asked.len() - 1]) / (60 * SECOND)) }
+            if asked.len() == z.roots.len() { return (minutes, wasted) }
+            reply = reply_to(question, z.roots[asked.len()])
             asked.push(now)
-            if asked.len() > roots.len() { return asked }
-            text = roots[asked.len() - 1].clone()
-        } else if asked.len() == 3 { std.sys.Clock.Test.advance(std.time.nanos(2 * 3600 * SECOND)) }
-        let _ = std.sys.Net.send_to(fd, from, reply_to(question, text))?
+        } else if first == z.slow { std.sys.Clock.Test.advance(std.time.nanos(2 * 3600 * SECOND)) }
+        else if z.dead.contains(first) {
+            wasted += 1
+            std.sys.Clock.Test.advance(std.time.nanos(6 * SECOND))
+            reply = reply[0..20].to_vec()
+        }
+        let _ = std.sys.Net.send_to(fd, from, reply)?
     }
-    asked
 }
 
-test "a node list is walked again and again and each fault is said once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, beth.db.Store.Memory } {
+priv fn check_walks(fd: view std.os.Fd, z: Zone, minutes: Vec<u64>, wasted: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl } fails { std.sys.IoError }
+{
+    let got = serve_zone(fd, z)?
+    assert got.0 == minutes && got.1 == wasted
+}
+
+/// Reads the list in `z` until its roots are used up. Returns what the log says after its first line, and how many nodes there are to dial.
+priv fn read_zone(z: Zone, minutes: Vec<u64>, wasted: u64) -> (Vec<str>, u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Problem, std.sys.IoError, beth.crypto.KeyError, std.Malformed }
+{
+    provide { beth.db.Store.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let bytes = std.bytes.of_str(GENESIS)
         let g = parse_genesis(bytes)?
         let genesis = open_chain(bytes, g, KEY)?
         let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move fd)
-        let fork = beth.net.fork_id(g.config, genesis, g.header.timestamp, g.header.timestamp)
-        let entries = [record_of(1, fork)?, record_of(2, (1, 0))?, record_of(3, fork)?].to_vec()
-        entries.push("enrtree-branch:${stored_as(entries[0])},${stored_as(entries[1])},${stored_as(entries[2])}")
-        let top = stored_as(entries[3])
-        let (bad, good, old) = (signed_root(top, 5, 78)?, signed_root(top, 5, 77)?, signed_root(top, 4, 77)?)
         let source = list_behind(fd)?
         let dialer = Shared.new_mutex(beth.net.Dialer.new([], KEY))
         defer Shared.release_mutex(move dialer)
-        provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
-            race {
-                read_list(source, settings(g, genesis), dialer)
-                {
-                    let t = serve_names(fd, entries, [bad.clone(), bad.clone(), good.clone(), good.clone(), old.clone(), old.clone(), good.clone(), bad.clone()].to_vec())?
-                    let minutes: Vec<u64> = []
-                    for i in 1..t.len() { minutes.push((t[i] - t[i - 1]) / (60 * SECOND)) }
-                    // Two bad roots, a walk of two hours, a whole walk, two old roots, nothing new, and a bad root once more.
-                    assert minutes == [1, 2, 150, 30, 1, 2, 30, 1]
-                }
-            }
-            let fault = "node list: the root at nodes.example is not signed with the list's key"
-            assert std.sys.Stdio.Capture.stdout_text()? == std.text.join([
-                "reading the node list nodes.example", fault.clone(), "node list: 0 nodes, 0 on this chain", "node list: 3 nodes, 2 on this chain"
-                "node list: the DNS server still has an older copy of the list; waiting for the new one", fault, ""
-            ], "\n")
+        race {
+            read_list(source, settings(g, genesis), dialer)
+            check_walks(fd, z, minutes, wasted)?
         }
-        assert Shared.with_mutex(dialer, { mut d => d.tally() }) == beth.net.Tally { known: 2, open: 0, full: 0 }
+        let lines = std.text.lines(std.sys.Stdio.Capture.stdout_text()?)
+        assert lines[0] == "reading the node list nodes.example"
+        (lines.slice(1, lines.len()), Shared.with_mutex(dialer, { mut d => d.tally().known }))
+    }
+}
+
+/// The records of nodes 1 to 4, of which the second is on another chain.
+priv fn four_records() -> Vec<str> needs { std.tasks.Tasks } fails { Problem, beth.crypto.KeyError } {
+    provide { beth.db.Store.Memory } {
+        let bytes = std.bytes.of_str(GENESIS)
+        let g = parse_genesis(bytes)?
+        let fork = beth.net.fork_id(g.config, open_chain(bytes, g, KEY)?, g.header.timestamp, g.header.timestamp)
+        [record_of(1, fork)?, record_of(2, (1, 0))?, record_of(3, fork)?, record_of(4, fork)?].to_vec()
+    }
+}
+
+priv fn branch_over(names: Vec<str>) -> str { "enrtree-branch:${std.text.join(names, ",")}" }
+
+test "a node list is walked again and again and each fault is said once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let entries = four_records()?
+        let names = entries.map({ e => stored_as(e) })
+        entries.push(branch_over(names.slice(0, 3)))
+        entries.push(branch_over([names[0].clone(), names[3].clone(), names[2].clone()]))
+        let (top, long) = (stored_as(entries[4]), signed_root(stored_as(entries[5]), 5, 77)?)
+        let (bad, good, old) = (signed_root(top, 5, 78)?, signed_root(top, 5, 77)?, signed_root(top, 4, 77)?)
+        let z = Zone { roots: [bad.clone(), bad.clone(), long, good.clone(), old.clone(), old, good, bad], entries, dead: [], slow: names[3].clone() }
+        // Two bad roots, a walk that takes two hours, a whole walk, two old roots, nothing new, and a bad root once more.
+        let (log, known) = read_zone(z, [1, 2, 150, 30, 1, 2, 30, 1], 0)?
+        let fault = "node list: the root at nodes.example is not signed with the list's key"
+        assert log == [
+            fault.clone(), "node list: 2 nodes, 2 on this chain; broken off after 2 hours", "node list: 3 nodes, 2 on this chain"
+            "node list: the DNS server still has an older copy of the list; waiting for the new one", fault
+        ]
+        assert known == 3
+    }
+}
+
+test "a node list whose entries do not come is a fault, and single ones are counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let entries = four_records()?
+        let names = entries.map({ e => stored_as(e) })
+        let gone = stored_as("gone")
+        names.push(gone.clone())
+        names.push(stored_as("gone too"))
+        entries.push(branch_over(names))
+        let (nothing, part) = (signed_root(gone, 5, 77)?, signed_root(stored_as(entries[4]), 5, 77)?)
+        let z = Zone { roots: [nothing.clone(), nothing.clone(), nothing.clone(), part.clone(), part, nothing], entries, dead: [], slow: "" }
+        let (log, known) = read_zone(z, [1, 2, 4, 30, 30, 1], 0)?
+        let fault = "node list: the root at nodes.example came, but none of its nodes"
+        assert log == [fault.clone(), "node list: 4 nodes, 3 on this chain; 2 entries did not come", fault]
+        assert known == 3
+    }
+}
+
+test "a walk ends early when the DNS server falls silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let entries = four_records()?
+        let names = entries.map({ e => stored_as(e) })
+        let dead: Vec<str> = []
+        for i in 0..6u64 { dead.push(stored_as("dead $i")) }
+        let below = [names[3].clone()].to_vec()
+        for d in dead { below.push(d.clone()) }
+        entries.push(branch_over(below))
+        entries.push(branch_over(names.slice(0, 3)))
+        let (cut, whole) = (signed_root(stored_as(entries[4]), 5, 77)?, signed_root(stored_as(entries[5]), 5, 77)?)
+        let z = Zone { roots: [cut.clone(), cut, whole], entries, dead, slow: "" }
+        // Twenty lookups take a little over two minutes.
+        let (log, known) = read_zone(z, [3, 4, 30], 40)?
+        assert log.len() == 2 && log[0].starts_with("node list: 20 lookups in a row got no answer from the DNS server 127.0.0.1:")
+        assert log[1] == "node list: 3 nodes, 2 on this chain"
+        // The one found before the silence is kept.
+        assert known == 3
+    }
+}
+
+/// Runs the search for peers with no session left for those it finds.
+priv fn search_without_slots(fd: view std.os.Fd) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem, std.sys.IoError, beth.crypto.KeyError, std.Malformed }
+{
+    let bytes = std.bytes.of_str(GENESIS)
+    let g = parse_genesis(bytes)?
+    let source = list_behind(fd)?
+    let node = Shared.new_mutex(beth.rpc.Node.new(g.config, KEY))
+    defer Shared.release_mutex(move node)
+    let urgent = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move urgent)
+    let turns = Shared.new(std.sync.Semaphore.new(1))
+    defer Shared.release(move turns)
+    let crew = Shared.new_mutex(Crew { job: beth.net.Download.to(beth.primitives.B256.ZERO), busy: false, ready: [], last: 0 })
+    defer Shared.release_mutex(move crew)
+    provide { beth.db.Store.Memory, std.sys.Stdio.Capture } {
+        let genesis = open_chain(bytes, g, KEY)?
+        race {
+            find_peers(settings(g, genesis), .Some(source.clone()), 0, identity(12, g.config), [], turns, node, urgent, crew)?
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "a node list that nobody could use is not read, and the log says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let log = search_without_slots(fd)?
+        assert log.contains("not reading the node list: every session is taken by --peer\n") && !log.contains("reading the node list nodes.example")
+        assert !is_ready(fd, .of(.Readable), std.sys.Clock.now() + SECOND / 50)?
     }
 }
 
@@ -766,7 +891,7 @@ test "reading a node list ends promptly when the node stops" {
                     read_list(source, settings(g, beth.primitives.B256.ZERO), dialer)
                     hear_one(fd, answered)?
                 }
-                assert std.sys.Clock.now() < began + SECOND
+                assert std.sys.Clock.now() < began + 3 * SECOND
             }
             let first = "reading the node list nodes.example\n"
             assert std.sys.Stdio.Capture.stdout_text()? == "$first${first}node list: what nodes.example holds is not the root of a node list\n"

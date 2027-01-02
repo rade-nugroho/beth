@@ -25,7 +25,7 @@ pub struct NodeArgs {
     peer: Vec<str>,
     @cli.Command(help: "Node to start looking for peers from, instead of the built-in ones: enode://KEY@IP:PORT or enr:RECORD; may be repeated")
     bootnode: Vec<str>,
-    @cli.Command(help: "Whether to look for peers, on or off; on shows this node's IP address to strangers and asks your DNS resolver for a public node list", default: "off")
+    @cli.Command(help: "Whether to look for peers, on or off; on shows this node's IP address to strangers, and your DNS resolver, asked for the public node list, learns that this machine looks for Ethereum nodes and of which network; --node-list off avoids the latter", default: "off")
     discovery: str,
     @cli.Command(help: "Where else to look for peers with --discovery on: off or enrtree://KEY@DOMAIN; empty for the chain's public list", default: "")
     node_list: str,
@@ -192,7 +192,7 @@ priv fn run_node(a: NodeArgs)
         say("json-rpc http://127.0.0.1:$http_port (engine api secret: $jwt_path)")
         if p2p_port != 0 { say("enode://${std.enc.hex_str(public.bytes)}@${if a.external_ip.is_empty() { "127.0.0.1" } else { a.external_ip.clone() }}:$p2p_port") }
         let search: Option<beth.net.Settings> = if !searching { .None } else {
-            say("looking for peers from ${boot.len()} bootnodes, on UDP port $p2p_port")
+            say(if boot.is_empty() { "looking for peers on UDP port $p2p_port, without bootnodes" } else { "looking for peers from ${boot.len()} bootnodes, on UDP port $p2p_port" })
             .Some(beth.net.Settings {
                 secret, config: g.config.clone(), genesis, genesis_time: g.header.timestamp, external, port: p2p_port, boot
                 seed: entropy()?.nonce, key

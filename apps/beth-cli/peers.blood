@@ -389,8 +389,9 @@ priv fn find_peers(search: beth.net.Settings, list: Option<ListSource>, slots: u
     let _ = all {
         discover(search, fd, dialer, slots)?
         if slots > 0 { std.tasks.for_n_unordered(slots, slots) { i => seek(id, dialer, peers.len() + i, turns, node, urgent, crew) } }
-        // With no slots nobody would dial what the list holds.
-        if slots > 0 && list is .Some(source) { read_list(source, search, dialer) }
+        if list is .Some(source) {
+            if slots > 0 { read_list(source, search, dialer) } else { say("not reading the node list: every session is taken by --peer") }
+        }
     }
 }
 

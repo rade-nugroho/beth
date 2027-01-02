@@ -9,17 +9,20 @@ priv const ANSWER_IN: u64 = 5 * SECOND
 priv const LOOKUP_PAUSE: u64 = SECOND / 3
 /// Longest walk. A list full of names that do not exist could keep one going for a day.
 priv const MAX_WALK: u64 = 2 * 3600 * SECOND
-/// Pause after a walk, and after the first of several that found no root. That one doubles up to the other.
+/// Lookups in a row without a usable answer that end a walk: the resolver is likely gone.
+priv const MAX_UNANSWERED: u64 = 20
+/// Pause after a walk, and after the first of several that failed. That one doubles up to the other.
 priv const WALK_EVERY: u64 = 30 * 60 * SECOND
-priv const RETRY_ROOT: u64 = 60 * SECOND
+priv const RETRY_WALK: u64 = 60 * SECOND
 
 /// The node list to read. `chosen` says that the user named it, `server` which resolver to ask if not the system's.
 priv struct ListSource { at: beth.net.ListAddress, chosen: bool, server: Option<std.sys.SocketAddr> }
 
 /// What `--node-list` asks for on the chain that begins with `genesis`.
 priv fn list_source(given: str, server: Option<std.sys.SocketAddr>, genesis: beth.primitives.B256) -> Option<ListSource> fails { Problem } {
-    if given == "off" { return .None }
-    let .Some(link) = if given.is_empty() { beth.net.known_list(genesis) } else { Option.Some(given.clone()) } else { return .None }
+    let link: Option<str> = if given == "off" { .None } else if given.is_empty() { beth.net.known_list(genesis) } else { .Some(given.clone()) }
+    if link is .None && server is .Some(_) { fail Problem { text: "--dns-server needs a node list" } }
+    let .Some(link) = link else { return .None }
     let at = beth.net.parse_list(link) catch { _ => fail Problem { text: "--node-list must be off or enrtree://KEY@DOMAIN" } }
     .Some(ListSource { at, chosen: !given.is_empty(), server })
 }
@@ -70,8 +73,16 @@ priv fn look_up(server: std.sys.SocketAddr, name: str) -> Vec<str>
     fail beth.net.Error.Closed
 }
 
-priv layer Resolver(server: std.sys.SocketAddr): beth.net.Names needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn texts(name: str) -> Vec<str> fails { beth.net.Error } { look_up(server, name) catch { _ => fail .Closed } }
+/// Names looked up at `server`. `unanswered` counts the lookups without a usable answer since the last one that had one.
+priv layer Resolver(server: std.sys.SocketAddr, unanswered: view Shared<Atomic<u64>>): beth.net.Names needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn texts(name: str) -> Vec<str> fails { beth.net.Error } {
+        let found = look_up(server, name) catch { _ => {
+            let _ = Shared.with(unanswered) { a => a.fetch_add(1, .AcqRel) }
+            fail .Closed
+        } }
+        Shared.with(unanswered) { a => a.store(0, .Release) }
+        found
+    }
 }
 
 /// Sleeps for `time`, or until the scope is cancelled.
@@ -84,72 +95,84 @@ priv fn rest(time: u64) needs { std.sys.Clock } {
     }
 }
 
-/// Walks through the list once and hands the nodes that fit to `dialer`. Returns how many there are and how many fit, which is `before` if the list is still the same.
-priv fn walk(mut l: beth.net.NodeList, chosen: bool, settings: beth.net.Settings, dialer: view Shared<Mutex<beth.net.Dialer>>, before: Option<(u64, u64)>) -> (u64, u64)
-    needs { beth.net.Names, std.sys.Clock, beth.db.Store } fails { beth.net.RootFault }
+/// Walks once through the list and hands the nodes that fit to `dialer`. Returns what to say about it, which is `before` if the
+/// list is still the same. Fails with what was wrong when the walk should soon be made again.
+priv fn walk(mut l: beth.net.NodeList, source: ListSource, server: std.sys.SocketAddr, settings: beth.net.Settings, dialer: view Shared<Mutex<beth.net.Dialer>>, before: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, beth.db.Store } fails { Problem }
 {
+    let domain = source.at.domain.clone()
     let until = std.sys.Clock.now() + MAX_WALK
     let head_time = settings.genesis_time
     let (nodes, fitting) = (0u64, 0u64)
+    let unanswered = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move unanswered)
     l.restart()
-    while !std.tasks.scope_cancelled() && std.sys.Clock.now() < until {
-        match move l.step() {
+    while !std.tasks.scope_cancelled() {
+        if std.sys.Clock.now() >= until { return "$nodes nodes, $fitting on this chain; broken off after ${MAX_WALK / (3600 * SECOND)} hours" }
+        match move provide { Resolver(server, unanswered) } { l.step() } {
             .Node(r) => {
                 nodes += 1
                 // An unreadable store is for others to report; the last known head serves until then.
                 if (try { beth.net.chain_tip()? }) is .Ok(tip) { head_time = tip.time }
-                if settings.listed(head_time, r, chosen) is .Some(n) {
+                if settings.listed(head_time, r, source.chosen) is .Some(n) {
                     fitting += 1
                     Shared.with_mutex(dialer) { mut d => d.offer(n, millis_now()) }
                 }
             }
             .Nothing => {}
-            .Finished { nodes: 0, lost: 0 } => return before ?? (0, 0)
-            .Finished { .. } => break
-            .BadRoot(why) => fail why
+            .Finished { nodes: 0, lost: 0 } if !before.is_empty() => return before.clone()
+            .Finished { lost, .. } => {
+                if nodes == 0 && lost > 0 { fail Problem { text: "the root at $domain came, but none of its nodes" } }
+                let missing = if lost > 0 { "; $lost entries did not come" } else { "" }
+                return "$nodes nodes, $fitting on this chain$missing"
+            }
+            .BadRoot(why) => fail Problem { text: match why {
+                .NoAnswer => "no answer about $domain from the DNS server $server"
+                .Malformed => "what $domain holds is not the root of a node list"
+                .Signature => "the root at $domain is not signed with the list's key"
+                .Older => "the DNS server still has an older copy of the list; waiting for the new one"
+            } }
         }
+        if Shared.with(unanswered, { a => a.load(.Acquire) }) >= MAX_UNANSWERED { fail Problem { text: "$MAX_UNANSWERED lookups in a row got no answer from the DNS server $server" } }
         rest(LOOKUP_PAUSE)
     }
-    (nodes, fitting)
+    before.clone()
 }
 
 /// Walks through the list again and again and hands the nodes that fit to `dialer`.
 priv fn read_list(source: ListSource, settings: beth.net.Settings, dialer: view Shared<Mutex<beth.net.Dialer>>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, beth.db.Store }
 {
-    let domain = source.at.domain.clone()
-    say("reading the node list $domain")
+    say("reading the node list ${source.at.domain}")
     let l = beth.net.NodeList.new(source.at.clone())
-    let counts: Option<(u64, u64)> = .None
-    // What was wrong since the last walk that found a root.
-    let said: Vec<str> = []
-    let retry = RETRY_ROOT
+    let outcome = ""
+    // What was wrong since the last walk that worked.
+    let faults: Vec<str> = []
+    let retry = RETRY_WALK
     while !std.tasks.scope_cancelled() {
         // Read each time, since a laptop changes networks.
         let server = if source.server is .Some(_) { source.server } else { resolver_in(std.sys.Fs.read_text(RESOLV_CONF) ?? "") }
-        let fault = if server is .Some(addr) {
-            let walked = try { provide { Resolver(addr) } { walk(mut l, source.chosen, settings, dialer, counts)? } }
-            if std.tasks.scope_cancelled() { return }
-            match walked {
-                .Ok(now) => {
-                    if counts != .Some(now) { say("node list: ${now.0} nodes, ${now.1} on this chain") }
-                    counts = .Some(now)
-                    said.clear()
-                    retry = RETRY_ROOT
-                    rest(WALK_EVERY)
-                    continue
-                }
-                .Err(.NoAnswer) => "no answer about $domain from the DNS server $addr"
-                .Err(.Malformed) => "what $domain holds is not the root of a node list"
-                .Err(.Signature) => "the root at $domain is not signed with the list's key"
-                .Err(.Older) => "the DNS server still has an older copy of the list; waiting for the new one"
-            }
-        } else { "$RESOLV_CONF names no DNS server; name one with --dns-server" }
-        if !said.contains(fault) {
-            say("node list: $fault")
-            said.push(fault)
+        let walked = try {
+            let addr = server ?? fail Problem { text: "$RESOLV_CONF names no DNS server; name one with --dns-server" }
+            walk(mut l, source, addr, settings, dialer, outcome)?
         }
-        rest(retry)
-        retry = std.num.min(2 * retry, WALK_EVERY)
+        if std.tasks.scope_cancelled() { return }
+        match move walked {
+            .Ok(now) => {
+                if now != outcome { say("node list: $now") }
+                outcome = now
+                faults.clear()
+                retry = RETRY_WALK
+                rest(WALK_EVERY)
+            }
+            .Err(Problem { text }) => {
+                if !faults.contains(text) {
+                    say("node list: $text")
+                    faults.push(text)
+                }
+                rest(retry)
+                retry = std.num.min(2 * retry, WALK_EVERY)
+            }
+        }
     }
 }
