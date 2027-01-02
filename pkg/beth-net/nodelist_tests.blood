@@ -1,0 +1,352 @@
+namespace beth.net
+
+priv const LIST_DOMAIN: str = "nodes.example"
+priv const SIGNER: u64 = 77
+
+/// A zone in memory, and how it answers.
+priv struct ZoneFile {
+    texts: Map<str, Vec<str>>
+    /// How often each name fails before it answers.
+    misses: u64
+    /// A name that never answers.
+    dead: str
+    asked: Map<str, u64>
+    lookups: u64
+}
+
+priv layer Zone(file: view Shared<Mutex<ZoneFile>>): Names {
+    fn texts(name: str) -> Vec<str> fails { Error } {
+        Shared.with_mutex(file) { mut z =>
+            z.lookups += 1
+            let before = z.asked.lookup(name) ?? 0
+            z.asked.insert(name.clone(), before + 1)
+            if before < z.misses || name == z.dead { fail Error.Closed }
+            z.texts.lookup(name) ?? []
+        }
+    }
+}
+
+priv fn empty_zone() -> ZoneFile { ZoneFile { texts: Map.new(), misses: 0, dead: "", asked: Map.new(), lookups: 0 } }
+
+/// Puts a text under its name in the list's domain, and gives the name.
+priv fn ZoneFile.put(mut z: ZoneFile, text: str) -> str {
+    let name = entry_name(text)
+    z.texts.insert("$name.$LIST_DOMAIN", [text.clone()])
+    name
+}
+
+/// Puts branches over `names`, `width` to a branch, until one is left.
+priv fn ZoneFile.plant(mut z: ZoneFile, names: Vec<str>, width: u64) -> str {
+    let level = names.clone()
+    while level.len() > 1 {
+        let above: Vec<str> = []
+        for i in 0..(level.len() + width - 1) / width {
+            above.push(z.put("enrtree-branch:${std.text.join(level.slice(i * width, std.num.min((i + 1) * width, level.len())), ",")}"))
+        }
+        level = above
+    }
+    level[0].clone()
+}
+
+priv fn signed_root(signer: u64, text: str) -> str fails { beth.crypto.KeyError } {
+    let sig = beth.crypto.sign(beth.primitives.keccak(std.bytes.of_str(text)), uint.U256.from_u64(signer))?
+    let b: Vec<u8> = sig.r.to_be_bytes().to_vec()
+    b.push_bytes(sig.s.to_be_bytes())
+    b.push(sig.y_parity)
+    "$text sig=${std.enc.base64_str(b, .UrlNoPad)}"
+}
+
+priv fn ZoneFile.set_root(mut z: ZoneFile, top: str, seq: u64) fails { beth.crypto.KeyError } {
+    z.texts.insert(LIST_DOMAIN.clone(), [signed_root(SIGNER, "enrtree-root:v1 e=$top l=$top seq=$seq")?])
+}
+
+/// The record of node `n`, as a list holds it.
+priv fn leaf(n: u64) -> str fails { beth.crypto.KeyError } {
+    let secret = uint.U256.from_u64(1000 + n)
+    let r = Record { seq: 1, key: beth.crypto.public_key(secret)?, ip: .Some(0x08000000 + n.to_u32()), udp: PORT, tcp: PORT, fork: .None }
+    "enr:${std.enc.base64_str(write_record(secret, r)?, .UrlNoPad)}"
+}
+
+/// A zone with 300 records, 12 to a branch, and some branches named twice.
+/// Also gives the 25 branches right above the records.
+priv fn zone_of_300() -> (ZoneFile, Vec<str>) fails { beth.crypto.KeyError } {
+    let z = empty_zone()
+    let low: Vec<str> = []
+    for i in 0..25u64 {
+        let names: Vec<str> = []
+        for k in 0..12u64 { names.push(z.put(leaf(12 * i + k)?)) }
+        low.push(z.plant(names, 12))
+    }
+    let mid: Vec<str> = []
+    for i in 0..3u64 {
+        let names = low.slice(12 * i, std.num.min(12 * i + 12, 25))
+        names.push(low[0].clone())
+        mid.push(z.plant(names, 13))
+    }
+    let top = z.put("enrtree-branch:${mid[0]},${mid[1]},${mid[2]},${mid[1]},${low[3]}")
+    z.set_root(top, 5)?
+    (z, low)
+}
+
+priv fn list_signed_by(signer: u64) -> NodeList fails { beth.crypto.KeyError } {
+    NodeList.new(ListAddress { key: beth.crypto.public_key(uint.U256.from_u64(signer))?, domain: LIST_DOMAIN })
+}
+
+/// What a walk brought, and how it ended.
+priv struct Walk { ips: Vec<u32>, end: Found, lookups: u64 }
+
+priv fn walk(file: view Shared<Mutex<ZoneFile>>, mut l: NodeList) -> Walk {
+    Shared.with_mutex(file) { mut z =>
+        z.asked.clear()
+        z.lookups = 0
+    }
+    let ips: Vec<u32> = []
+    let steps: u64 = 0
+    provide { Zone(file) } {
+        loop {
+            let found = l.step()
+            let lookups = Shared.with_mutex(file) { mut z => z.lookups }
+            assert l.seen.len() <= 4096 && l.queue.len() <= 4096
+            match move found {
+                .Node(r) => ips.push(r.ip ?? 0)
+                .Nothing => {}
+                end => {
+                    assert lookups == steps || lookups == steps + 1
+                    // After the end there is nothing to look up.
+                    assert l.step() is .Finished { nodes: 0, lost: 0 }
+                    assert Shared.with_mutex(file, { mut z => z.lookups }) == lookups
+                    return Walk { ips, end, lookups }
+                }
+            }
+            steps += 1
+            assert lookups == steps
+        }
+    }
+}
+
+/// A text under the list's own name, and the fault the walk finds in it.
+priv fn fault_of(file: view Shared<Mutex<ZoneFile>>, mut l: NodeList, texts: Vec<str>) -> Option<RootFault> {
+    Shared.with_mutex(file) { mut z => z.texts.insert(LIST_DOMAIN.clone(), texts.clone()) }
+    l.restart()
+    let w = walk(file, mut l)
+    if w.end is .BadRoot(why) { .Some(why) } else { .None }
+}
+
+priv fn distinct(ips: Vec<u32>) -> u64 {
+    let s = Set.new<u32>()
+    for ip in ips { let _ = s.insert(ip) }
+    s.len()
+}
+
+test "the public roots carry go-ethereum's signature" {
+    let root = "enrtree-root:v1 e=WW7OVY6U3VNVPWB537MBMLYLT4 l=FDXN3SN67NA5DKA4J2GOK7BVQI seq=1798853444 sig=hkcQ3Z-WMhfvUKUo623RfNVQ1vNA63MlsIFvE19ApM40ga447whaTBpuxgeTrHLRVcIUhfe0491T0XWvI_bZLwE"
+    let at = parse_list(known_list(beth.primitives.HOODI_GENESIS) ?? "")?
+    assert at.domain == "all.hoodi.ethdisco.net"
+    assert read_root(root, at.key)? == ("WW7OVY6U3VNVPWB537MBMLYLT4", 1798853444)
+    assert entry_name("enrtree-branch:U4GAJZ67DTIBWH52XATSSIIDEY,GTX2ZRDBNK4QOEHRTLA5OME4YA,ASEM74AZTORBN2FMVKNB3JUJNQ") == "WW7OVY6U3VNVPWB537MBMLYLT4"
+
+    let mainnet = parse_list(known_list(beth.primitives.MAINNET_GENESIS) ?? "")?
+    assert mainnet.domain == "all.mainnet.ethdisco.net" && mainnet.key == at.key
+    assert known_list(beth.primitives.B256.ZERO) is .None
+
+    // 86 letters hold the first 64 bytes of the signature, the last of them with its upper bits.
+    let letters = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    let b = std.bytes.of_str(root)
+    let sig = root.find("sig=")? + 4
+    let changed: u64 = 0
+    for (from, to) in [(root.find("e=W")? + 2, root.find(" l=")?), (root.find("l=F")? + 2, root.find(" seq=")?), (root.find("seq=")? + 4, sig - 5), (sig, sig + 86)] {
+        for i in from..to {
+            let bad = b.clone()
+            bad[i] = if i >= sig { letters[(letters.find_index({ c => c == b[i] }) ?? 0) ^ 32] } else if b[i] == '2' { '3' } else { '2' }
+            assert bad[i] != b[i]
+            let text = std.text.from_utf8(bad)?
+            assert (try { read_root(text, at.key)? }) is .Err(.Signature | .Malformed)
+            changed += 1
+        }
+    }
+    assert changed == 26 + 26 + 10 + 86
+}
+
+test "a list's address holds a key and a domain" {
+    let key = "AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE"
+    assert parse_list("enrtree://$key@a.example")?.domain == "a.example"
+    for bad in ["", "enrtree://", "enrtree://$key", "enrtree://$key@", "enrtree://@a.example", "enr://$key@a.example", "enrtree://$key@a..example"
+        "enrtree://$key@a@b.example", "enrtree://${std.text.ascii_lower_str(key)}@a.example", "enrtree://${key[1..]}@a.example", "enrtree://A$key@a.example"
+        // A name under the domain would be too long.
+        "enrtree://$key@${"abcdefg.".repeat(28)}abc"] {
+        assert (try { parse_list(bad)? }) is .Err(.Malformed)
+    }
+    assert parse_list("enrtree://$key@${"abcdefg.".repeat(28)}ab")?.domain.len() == 226
+    // 33 bytes that are no point.
+    assert (try { parse_list("enrtree://${"A".repeat(53)}@a.example")? }) is .Err(.BadKey)
+}
+
+test "a walk finds every record once" {
+    let (z, low) = zone_of_300()?
+    // 300 records, 25 branches over them, 3 over those, the top and the root.
+    assert z.texts.len() == 330
+    let file = Shared.new_mutex(z)
+    defer Shared.release_mutex(move file)
+    let l = list_signed_by(SIGNER)?
+    let w = walk(file, mut l)
+    assert w.end is .Finished { nodes: 300, lost: 0 }
+    assert w.ips.len() == 300 && distinct(w.ips) == 300 && w.lookups == 330
+
+    // The same tree again, under the same number and a higher one.
+    let top = l.seen.items_view()[0].clone()
+    for seq in 5..7u64 {
+        Shared.with_mutex(file) { mut z => z.set_root(top, seq)? }
+        l.restart()
+        let again = walk(file, mut l)
+        assert again.end is .Finished { nodes: 0, lost: 0 }
+        assert again.ips.is_empty() && again.lookups == 1
+    }
+
+    // One branch replaced: its 12 records give way to 12 others.
+    Shared.with_mutex(file) { mut z =>
+        let names: Vec<str> = []
+        for n in 300..312u64 { names.push(z.put(leaf(n)?)) }
+        let branches = low.slice(0, 24)
+        branches.push(z.plant(names, 12))
+        let top = z.plant(branches, 12)
+        z.set_root(top, 7)?
+    }
+    l.restart()
+    let next = walk(file, mut l)
+    assert next.end is .Finished { nodes: 300, lost: 0 }
+    assert distinct(next.ips) == 300 && next.ips.contains(0x08000000 + 311) && !next.ips.contains(0x08000000 + 299)
+
+    // A walk that is broken off starts from the root.
+    let fresh = list_signed_by(SIGNER)?
+    provide { Zone(file) } { for _ in 0..100 { let _ = fresh.step() } }
+    fresh.restart()
+    assert walk(file, mut fresh).end is .Finished { nodes: 300, lost: 0 }
+}
+
+test "lost lookups are asked again at the end" {
+    let (z, low) = zone_of_300()?
+    z.misses = 2
+    let file = Shared.new_mutex(z)
+    defer Shared.release_mutex(move file)
+    let l = list_signed_by(SIGNER)?
+    let w = walk(file, mut l)
+    assert w.end is .Finished { nodes: 300, lost: 0 }
+    assert distinct(w.ips) == 300 && w.lookups == 3 * 330
+
+    // Without one branch: its 12 records are not known of.
+    let dead = "${low[5]}.$LIST_DOMAIN"
+    Shared.with_mutex(file) { mut z =>
+        z.misses = 0
+        z.dead = dead.clone()
+    }
+    let other = list_signed_by(SIGNER)?
+    let part = walk(file, mut other)
+    assert part.end is .Finished { nodes: 288, lost: 1 }
+    assert part.lookups == 330 - 12 + 4
+    assert Shared.with_mutex(file, { mut z => z.asked.lookup(dead) }) == .Some(5)
+    // That walk was not complete, so the same root is walked again.
+    Shared.with_mutex(file) { mut z => z.dead = "" }
+    other.restart()
+    assert walk(file, mut other).end is .Finished { nodes: 300, lost: 0 }
+}
+
+test "a bad list ends the walk or is stepped over" {
+    let z = empty_zone()
+    let good = z.put(leaf(1)?)
+    let file = Shared.new_mutex(z)
+    defer Shared.release_mutex(move file)
+    let l = list_signed_by(SIGNER)?
+    let fields = "e=$good l=$good seq=5"
+    let right = signed_root(SIGNER, "enrtree-root:v1 $fields")?
+
+    // No text, and no answer.
+    assert fault_of(file, mut l, []) == .Some(.NoAnswer)
+    assert Shared.with_mutex(file, { mut z => z.lookups }) == 5
+    Shared.with_mutex(file) { mut z => z.misses = 5 }
+    assert fault_of(file, mut l, [right.clone()]) == .Some(.NoAnswer)
+    assert Shared.with_mutex(file, { mut z => z.lookups }) == 5
+    Shared.with_mutex(file) { mut z => z.misses = 0 }
+
+    for text in ["enrtree-root:v2 $fields", "enrtree-root:v1  $fields", "enrtree-root:v1 $fields x=1", "enrtree-root:v1 l=$good e=$good seq=5"
+        "enrtree-root:v1 e=$good seq=5", "enrtree-root:v1 e=$good l=$good seq=+5", "enrtree-root:v1 e=$good l=$good seq=-5", "enrtree-root:v1 e=$good l=$good seq="
+        "enrtree-root:v1 e=$good l=$good seq=18446744073709551616", "enrtree-root:v1 e=$good l=x seq=5", "enrtree-root:v1 e=${good[1..]} l=$good seq=5"
+        "enrtree-root:v1 e=${std.text.ascii_lower_str(good)} l=$good seq=5", "enrtree-root:v1 e=${good[..25]}B l=$good seq=5", "enrtree-branch:$good"] {
+        assert fault_of(file, mut l, [signed_root(SIGNER, text)?]) == .Some(.Malformed)
+    }
+    for text in ["hello", "enrtree-root:v1 $fields", "$right ", "$right=", right[..right.len() - 2].clone(), "$right x", "enrtree-branch:", "enrtree-root:v1 $fields sig="] {
+        assert fault_of(file, mut l, [text.clone()]) == .Some(.Malformed)
+    }
+    // Another key, whose number is not remembered.
+    assert fault_of(file, mut l, [signed_root(SIGNER + 1, "enrtree-root:v1 e=$good l=$good seq=100")?]) == .Some(.Signature)
+    assert fault_of(file, mut l, ["v=spf1 -all", right.clone()]) is .None
+    assert fault_of(file, mut l, [signed_root(SIGNER, "enrtree-root:v1 e=$good l=$good seq=4")?]) == .Some(.Older)
+    assert fault_of(file, mut l, [right.clone()]) is .None
+
+    // One of each kind of bad entry between two good ones.
+    let bad: Vec<str> = []
+    let forged = Shared.with_mutex(file) { mut z =>
+        for text in ["enrtree-branch:$good,abc", "enrtree-branch:${std.text.ascii_lower_str(good)}", "enrtree-branch:$good,", "enrtree-branch:${good[..25]}B", "enr:AAAA", "enr:!"
+            "enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@a.example", right.clone(), "enrtree"] { bad.push(z.put(text)) }
+        let forged = entry_name("enr:x")
+        z.texts.insert("$forged.$LIST_DOMAIN", [leaf(3)?])
+        // No text that could be an entry.
+        let foreign = entry_name("hello")
+        z.texts.insert("$foreign.$LIST_DOMAIN", ["hello"])
+        let last = z.put(leaf(2)?)
+        // A branch named by many, and one that is empty.
+        let shared = z.put("enrtree-branch:$last")
+        let all: Vec<str> = [good.clone(), forged.clone(), foreign, z.put("enrtree-branch:")]
+        for name in bad { all.push(name.clone()) }
+        for name in [good.clone(), last, forged.clone()] { all.push(z.put("enrtree-branch:$shared,$name")) }
+        let top = z.plant(all, 30)
+        z.set_root(top, 6)?
+        forged
+    }
+    l.restart()
+    let w = walk(file, mut l)
+    assert w.end is .Finished { nodes: 2, lost: 11 }
+    assert w.ips.len() == 2 && distinct(w.ips) == 2
+    Shared.with_mutex(file) { mut z =>
+        for name in bad { assert z.asked.lookup("$name.$LIST_DOMAIN") == .Some(1) }
+        assert z.asked.lookup("$forged.$LIST_DOMAIN") == .Some(5)
+        // Two names were asked for five times, all the others once.
+        assert z.asked.len() + 8 == z.lookups
+    }
+}
+
+test "a walk of a tree without end stops" {
+    let z = empty_zone()
+    // Branches that each name the next one.
+    let name = z.put("enrtree-branch:")
+    for _ in 0..5000 { name = z.put("enrtree-branch:$name") }
+    z.set_root(name, 1)?
+    let file = Shared.new_mutex(z)
+    defer Shared.release_mutex(move file)
+    let l = list_signed_by(SIGNER)?
+    let w = walk(file, mut l)
+    assert w.end is .Finished { nodes: 0, lost: 0 }
+    assert w.lookups == 1 + 4096
+
+    // 421 branches, 20 names to each, over 8,000 entries of a kind nobody reads: 3,675 of them still have room.
+    Shared.with_mutex(file) { mut z =>
+        let names: Vec<str> = []
+        for i in 0..8000u64 { names.push(z.put("enrtree://$i")) }
+        let top = z.plant(names, 20)
+        z.set_root(top, 2)?
+    }
+    l.restart()
+    let wide = walk(file, mut l)
+    assert wide.end is .Finished { nodes: 0, lost: 3675 }
+    assert wide.lookups == 1 + 4096
+}
+
+test "a record fits with a fork of our chain, an IPv4 address and a TCP port" {
+    let s = settings(1, home_of(1), [])
+    let head_time = s.genesis_time
+    let r = Record { seq: 1, key: beth.crypto.public_key(s.secret)?, ip: .Some(home_of(2)), udp: 0, tcp: PORT, fork: .Some(fork_id(s.config, s.genesis, s.genesis_time, head_time)) }
+    assert s.fits(head_time, r)
+    assert !s.fits(head_time, Record { ip: .None, ..r.clone() })
+    assert !s.fits(head_time, Record { tcp: 0, ..r.clone() })
+    assert !s.fits(head_time, Record { fork: .None, ..r.clone() })
+    assert !s.fits(head_time, Record { fork: .Some((1, 0)), ..r.clone() })
+}

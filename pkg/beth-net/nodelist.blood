@@ -1,0 +1,183 @@
+namespace beth.net
+
+// Node lists in DNS (EIP-1459): a signed root names a tree of texts, each stored under the hash of its text, with
+// node records as leaves. Whoever answers can hold texts back, but not put in any the signer did not publish.
+
+/// Looks up names. The program provides it over a resolver.
+pub service Names {
+    /// The texts under `name`. Fails when no usable answer came.
+    fn texts(name: str) -> Vec<str> fails { Error };
+}
+
+/// Entries one walk looks up at most.
+priv const MAX_ENTRIES: u64 = 4096
+/// How often a name is asked for before it counts as lost.
+priv const MAX_TRIES: u64 = 5
+/// Letters of an entry's name: 16 bytes in base32.
+priv const NAME_LETTERS: u64 = 26
+priv const LINK_PREFIX: str = "enrtree://"
+priv const BRANCH_PREFIX: str = "enrtree-branch:"
+
+// The Ethereum Foundation's lists and the key that signs them, from go-ethereum's `params/bootnodes.go`. The Hoodi
+// list was signed with this key on 2 January 2027.
+priv const MAINNET_LIST: str = "enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@all.mainnet.ethdisco.net"
+priv const HOODI_LIST: str = "enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@all.hoodi.ethdisco.net"
+
+/// The public list of the chain that begins with `genesis`.
+pub fn known_list(genesis: beth.primitives.B256) -> Option<str> {
+    if genesis == beth.primitives.MAINNET_GENESIS { return .Some(MAINNET_LIST) }
+    if genesis == beth.primitives.HOODI_GENESIS { return .Some(HOODI_LIST) }
+    .None
+}
+
+/// A node list: who signs it and where it is.
+pub struct ListAddress { pub key: beth.crypto.PublicKey, pub domain: str }
+
+/// Reads `enrtree://KEY@DOMAIN`.
+pub fn parse_list(s: str) -> ListAddress fails { Error } {
+    if !s.starts_with(LINK_PREFIX) { fail .Malformed }
+    let parts = s[LINK_PREFIX.len()..].clone().split("@")
+    if parts.len() != 2 { fail .Malformed }
+    // The entries' names must fit in front of the domain.
+    let _ = question_of("${"A".repeat(NAME_LETTERS)}.${parts[1]}")?
+    let packed = std.enc.base32_decode_vec(std.bytes.of_str(parts[0]), .StandardNoPad) catch { _ => fail .Malformed }
+    if packed.len() != 33 { fail .Malformed }
+    ListAddress { key: beth.crypto.decompress(packed) catch { _ => fail .BadKey }, domain: parts[1].clone() }
+}
+
+/// What one lookup brought.
+pub enum Found {
+    Node(Record)
+    /// Nothing to report; there is more to look up.
+    Nothing
+    /// The walk is over. `lost` entries never came or could not be read.
+    Finished { nodes: u64, lost: u64 }
+    /// The root did not come, is not a root, has another signature, or is older than one seen before.
+    BadRoot(RootFault)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RootFault { NoAnswer, Malformed, Signature, Older }
+
+/// A walk through a list, and what is remembered from one walk to the next.
+pub struct NodeList {
+    priv at: ListAddress
+    /// The highest sequence number that came with a right signature.
+    priv seq: u64
+    /// The top of the tree in the last walk that lost nothing.
+    priv complete: Option<str>
+    /// Names met in this walk, the top of the tree first; empty until the root came.
+    priv seen: Set<str>
+    /// Places in `seen` still to look up, and how often each was tried.
+    priv queue: std.VecDeque<(u64, u64)>
+    priv root_tries: u64
+    priv nodes: u64
+    priv lost: u64
+    priv over: bool
+}
+
+pub fn NodeList.new(move at: ListAddress) -> NodeList {
+    NodeList { at, seq: 0, complete: .None, seen: Set.new(), queue: std.VecDeque.new(), root_tries: 0, nodes: 0, lost: 0, over: false }
+}
+
+/// Starts from the root again. What is known about the sequence number stays.
+pub fn NodeList.restart(mut l: NodeList) {
+    l.seen = Set.new()
+    l.queue = std.VecDeque.new()
+    l.root_tries = 0
+    l.nodes = 0
+    l.lost = 0
+    l.over = false
+}
+
+/// Makes one lookup, or none when nothing is left to look up.
+pub fn NodeList.step(mut l: NodeList) -> Found needs { Names } {
+    if l.over { return .Finished { nodes: 0, lost: 0 } }
+    if l.seen.is_empty() { return look_up_root(mut l) }
+    let .Some((i, tries)) = l.queue.pop_front() else {
+        l.over = true
+        if l.lost == 0 { l.complete = .Some(l.seen.items_view()[0].clone()) }
+        return .Finished { nodes: l.nodes, lost: l.lost }
+    }
+    let name = l.seen.items_view()[i].clone()
+    let texts = Names.texts("$name.${l.at.domain}") ?? []
+    if entry_among(texts) is .Some(text) && entry_name(text) == name {
+        // What fits its name will not change, so a bad entry is not asked for again.
+        return read_entry(mut l, text) ?? {
+            l.lost += 1
+            Found.Nothing
+        }
+    }
+    if tries + 1 < MAX_TRIES { l.queue.push_back((i, tries + 1)) } else { l.lost += 1 }
+    .Nothing
+}
+
+priv fn look_up_root(mut l: NodeList) -> Found needs { Names } {
+    let texts = Names.texts(l.at.domain) ?? []
+    if texts.is_empty() {
+        l.root_tries += 1
+        if l.root_tries < MAX_TRIES { return .Nothing }
+        l.over = true
+        return .BadRoot(.NoAnswer)
+    }
+    let (top, seq) = read_root(entry_among(texts) ?? "", l.at.key) catch { why => {
+        l.over = true
+        return .BadRoot(why)
+    } }
+    if seq < l.seq {
+        l.over = true
+        return .BadRoot(.Older)
+    }
+    l.seq = seq
+    if l.complete is .Some(done) && done == top {
+        l.over = true
+        return .Finished { nodes: 0, lost: 0 }
+    }
+    want(mut l, top)
+    .Nothing
+}
+
+/// Queues a name that was not met before, while there is room.
+priv fn want(mut l: NodeList, name: str) {
+    if l.seen.len() < MAX_ENTRIES && l.seen.insert(name.clone()) { l.queue.push_back((l.seen.len() - 1, 0)) }
+}
+
+priv fn read_entry(mut l: NodeList, text: str) -> Found fails { Error } {
+    if text.starts_with("enr:") {
+        let r = parse_record(text)?
+        l.nodes += 1
+        return .Node(r)
+    }
+    if !text.starts_with(BRANCH_PREFIX) { fail .Malformed }
+    let names = text[BRANCH_PREFIX.len()..].clone()
+    if names.is_empty() { return .Nothing }
+    let below = names.split(",")
+    for name in below { if !is_entry_name(name) { fail .Malformed } }
+    for name in below { want(mut l, name) }
+    .Nothing
+}
+
+/// The first text that could belong to a list; others may share its name.
+priv fn entry_among(texts: Vec<str>) -> Option<str> { texts.find({ t => t.starts_with("enrtree") || t.starts_with("enr:") }) }
+
+/// The name an entry is stored under.
+priv fn entry_name(text: str) -> str { std.enc.base32_str(beth.primitives.keccak(std.bytes.of_str(text)).bytes[0..16], .StandardNoPad) }
+
+priv fn is_entry_name(s: str) -> bool { s.len() == NAME_LETTERS && (try { std.enc.base32_decode_vec(std.bytes.of_str(s), .StandardNoPad)? }) is .Ok(_) }
+
+/// Reads `enrtree-root:v1 e=TOP l=LINKS seq=N sig=S` and checks that `key` signed it. Gives the top of the tree of records and the number; the lists that `l` leads to are not followed.
+priv fn read_root(text: str, key: beth.crypto.PublicKey) -> (str, u64) fails { RootFault } {
+    let parts = text.split(" ")
+    if parts.len() != 5 || parts[0] != "enrtree-root:v1" { fail .Malformed }
+    if !parts[1].starts_with("e=") || !parts[2].starts_with("l=") || !parts[3].starts_with("seq=") || !parts[4].starts_with("sig=") { fail .Malformed }
+    let top = parts[1][2..]
+    let number = parts[3][4..]
+    if !is_entry_name(top) || !is_entry_name(parts[2][2..]) || number.starts_with("+") { fail .Malformed }
+    let seq = std.num.parse_u64(number) catch { _ => fail .Malformed }
+    let sig = std.enc.base64_decode_vec(std.bytes.of_str(parts[4][4..]), .UrlNoPad) catch { _ => fail .Malformed }
+    if sig.len() != 65 { fail .Malformed }
+    // The last byte only helps to find the key, which is known here.
+    let signed = text[..text.len() - parts[4].len() - 1]
+    if !beth.crypto.verify(beth.primitives.keccak(std.bytes.of_str(signed)), word_of(sig[0..32]), word_of(sig[32..64]), key) { fail .Signature }
+    (top.clone(), seq)
+}

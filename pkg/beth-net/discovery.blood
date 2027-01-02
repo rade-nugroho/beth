@@ -68,6 +68,12 @@ pub struct Settings {
     pub key: std.crypto.SipKey
 }
 
+/// Whether a record names a fork of our chain.
+priv fn Settings.shares_chain(s: Settings, head_time: u64, r: Record) -> bool { r.fork is .Some(f) && accepts_fork(s.config, s.genesis, s.genesis_time, head_time, f) }
+
+/// Whether a record names a fork of our chain and a place to connect to.
+pub fn Settings.fits(s: Settings, head_time: u64, r: Record) -> bool { s.shares_chain(head_time, r) && r.ip is .Some(_) && r.tcp != 0 }
+
 /// A node that answered a ping.
 priv struct Contact {
     node: Node
@@ -403,7 +409,7 @@ priv fn Discovery.on_record(mut d: Discovery, from: Node, request: beth.primitiv
     if r.key != from.key { fail .BadSignature }
     let .Some(c) = d.contacts.get_cloned(from.id) else { return }
     c.seq = r.seq
-    c.fits = r.fork is .Some(f) && accepts_fork(d.s.config, d.s.genesis, d.s.genesis_time, d.head_time, f)
+    c.fits = d.s.shares_chain(d.head_time, r)
     let fits = c.fits
     d.contacts.insert(from.id, c)
     // The address is the one that answers, whatever the record says: a record may name someone else's.

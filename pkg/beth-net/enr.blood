@@ -147,11 +147,16 @@ pub fn parse_enode(s: str) -> (beth.crypto.PublicKey, std.sys.SocketAddr, u16) f
     (key_from(raw), addr, udp)
 }
 
+/// Reads a record in its text form, `enr:` and base64.
+priv fn parse_record(s: str) -> Record fails { Error } {
+    if !s.starts_with("enr:") { fail .Malformed }
+    read_record(std.enc.base64_decode_vec(std.bytes.of_str(s[4..]), .UrlNoPad) catch { _ => fail .Malformed })?
+}
+
 /// Reads a node to start discovery from: an `enode://` address or an `enr:` record with an IPv4 address and a UDP port.
 pub fn parse_node(s: str) -> Node fails { Error } {
     if s.starts_with("enr:") {
-        let raw = std.enc.base64_decode_vec(std.bytes.of_str(s[4..]), .UrlNoPad) catch { _ => fail .Malformed }
-        let r = read_record(raw)?
+        let r = parse_record(s)?
         let .Some(ip) = r.ip else { fail .Malformed }
         if r.udp == 0 { fail .Malformed }
         return Node.new(r.key, ip, r.udp, r.tcp)
